@@ -489,9 +489,20 @@ impl OpenSessionState {
 
     /// Whether nothing is lost when this session is gone.
     pub(super) fn is_unused(&self) -> bool {
-        self.has_no_messages()
-            && self.composer.text.trim().is_empty()
-            && self.attached_files.is_empty()
+        self.has_no_messages() && !self.has_draft()
+    }
+
+    fn has_draft(&self) -> bool {
+        !self.composer.text.trim().is_empty() || !self.attached_files.is_empty()
+    }
+
+    /// Move the message that is being written in `from` here, unless there is one already.
+    fn take_draft(&mut self, from: &mut Self) {
+        if from.has_draft() && !self.has_draft() {
+            self.composer = std::mem::replace(&mut from.composer, TextEdit::new(""));
+            self.attached_files = std::mem::take(&mut from.attached_files);
+            self.selected_skills = std::mem::take(&mut from.selected_skills);
+        }
     }
 
     /// Whether the agent has not got a message in this session.
@@ -516,7 +527,8 @@ impl ConnectionState {
 
     /// The sessions to load now that the agent is connected again, and those to forget: the agent
     /// starts every connection with a new session, and does not know the unused ones of earlier
-    /// connections. Sessions of delegations are loaded when the user opens them.
+    /// connections. One with a draft is tried, unless it is the active one: the new session takes
+    /// its place and its draft. Sessions of delegations are loaded when the user opens them.
     pub(super) fn lost_sessions(&self) -> (Vec<String>, Vec<String>) {
         let mut lost: Vec<String> = self
             .open_sessions
@@ -526,10 +538,43 @@ impl ConnectionState {
             .collect();
         lost.sort();
         lost.into_iter().partition(|id| {
-            self.active_session_id.as_ref() == Some(id)
-                || self.session_list.find(id).is_some()
-                || !self.open_sessions[id].is_unused()
+            !self.is_unknown_to_agent(id)
+                || (self.active_session_id.as_ref() != Some(id)
+                    && !self.open_sessions[id].is_unused())
         })
+    }
+
+    /// Whether the agent does not know this open session after it was stopped: it never got a
+    /// message there, and does not list it.
+    fn is_unknown_to_agent(&self, session_id: &str) -> bool {
+        self.session_list.find(session_id).is_none()
+            && self
+                .open_sessions
+                .get(session_id)
+                .is_some_and(|s| s.has_no_messages())
+    }
+
+    /// Whether the agent has to begin with a new session when it is started again, because the
+    /// one in use cannot be loaded.
+    pub(super) fn needs_new_session(&self) -> bool {
+        self.active_session_id
+            .as_deref()
+            .is_some_and(|id| self.is_unknown_to_agent(id))
+    }
+
+    /// Forget an open session the agent does not know any more. Its draft waits for the next one.
+    pub(super) fn forget_lost_session(&mut self, session_id: &str) {
+        if let Some(lost) = self.open_sessions.get_mut(session_id) {
+            self.fallback_session.take_draft(lost);
+        }
+        self.remove_open_session(session_id);
+    }
+
+    /// Move what was written before there was a session to the new one.
+    pub(super) fn take_waiting_draft(&mut self, session_id: &str) {
+        if let Some(session) = self.open_sessions.get_mut(session_id) {
+            session.take_draft(&mut self.fallback_session);
+        }
     }
 
     /// Load an open session again with its request from `requests`.

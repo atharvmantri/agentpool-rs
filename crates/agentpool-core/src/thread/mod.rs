@@ -166,6 +166,8 @@ pub struct AcpThread {
     /// Whether the agent has begun the turn itself or accepted its prompt. Until then the turn ends
     /// if a prompt is rejected.
     turn_accepted: bool,
+    /// Prompts of the turn the agent has neither accepted nor rejected.
+    unanswered_prompts: usize,
     is_replaying: bool,
     pending_permissions: Vec<PendingPermission>,
     pending_elicitations: Vec<PendingElicitation>,
@@ -237,6 +239,7 @@ impl AcpThread {
             status: ThreadStatus::Idle { stop_reason: None },
             running_since: None,
             turn_accepted: false,
+            unanswered_prompts: 0,
             is_replaying: false,
             pending_permissions: Vec::new(),
             pending_elicitations: Vec::new(),
@@ -790,7 +793,9 @@ impl AcpThread {
         if !self.status.is_running() {
             self.begin_turn();
             self.turn_accepted = false;
+            self.unanswered_prompts = 0;
         }
+        self.unanswered_prompts += 1;
         self.status = ThreadStatus::Running;
         self.prompt_suggestions.clear();
         let change = ThreadChange::Appended(ix..ix + 1);
@@ -1274,6 +1279,7 @@ impl AcpThread {
             }
             AgentEvent::PromptAccepted { message_id } => {
                 self.turn_accepted = true;
+                self.unanswered_prompts = self.unanswered_prompts.saturating_sub(1);
                 self.bind_prompt_message_id(message_id)
             }
             AgentEvent::UserMessageChunk { message_id, text } => {
@@ -1646,11 +1652,13 @@ impl AcpThread {
             AgentEvent::Error(err) | AgentEvent::PromptRejected { error: err, .. } => {
                 // Other requests (an option, a rename, a cancel) can fail while a turn runs on, and
                 // so can a prompt sent during the turn.
-                if matches!(event, AgentEvent::PromptRejected { .. })
-                    && !(self.is_running() && self.turn_accepted)
-                {
-                    self.status = ThreadStatus::Idle { stop_reason: None };
-                    self.is_replaying = false;
+                if matches!(event, AgentEvent::PromptRejected { .. }) {
+                    self.unanswered_prompts = self.unanswered_prompts.saturating_sub(1);
+                    let goes_on = self.turn_accepted || self.unanswered_prompts > 0;
+                    if !(self.is_running() && goes_on) {
+                        self.status = ThreadStatus::Idle { stop_reason: None };
+                        self.is_replaying = false;
+                    }
                 }
                 if self.session_id.is_some() {
                     let ix = self.entries.len();
@@ -3987,6 +3995,15 @@ mod tests {
 
         // The first prompt of the next turn.
         thread.push_user_message("next", vec![]);
+        thread.apply_event(&rejected());
+        assert!(!thread.is_running());
+
+        // The agent has not accepted the first prompt yet.
+        thread.push_user_message("next", vec![]);
+        thread.apply_event(&running());
+        thread.push_user_message("and this", vec![]);
+        thread.apply_event(&rejected());
+        assert!(thread.is_running());
         thread.apply_event(&rejected());
         assert!(!thread.is_running());
 

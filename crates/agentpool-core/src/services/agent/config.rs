@@ -179,20 +179,8 @@ fn file_uri(path: &Path) -> String {
     #[cfg(unix)]
     let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
     #[cfg(not(unix))]
-    let path = {
-        let path = path.to_string_lossy().replace('\\', "/");
-        // `canonicalize` returns `\\?\C:\dir` and `\\?\UNC\server\share`.
-        match path.strip_prefix("//?/UNC/") {
-            Some(share) => format!("//{share}"),
-            None => format!("/{}", path.strip_prefix("//?/").unwrap_or(&path)),
-        }
-        .into_bytes()
-    };
-    let mut uri = String::from(if path.starts_with(b"//") {
-        "file:"
-    } else {
-        "file://"
-    });
+    let path = windows_uri_path(&path.to_string_lossy()).into_bytes();
+    let mut uri = String::from("file://");
     for &byte in path.iter() {
         if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte) {
             uri.push(char::from(byte));
@@ -201,6 +189,21 @@ fn file_uri(path: &Path) -> String {
         }
     }
     uri
+}
+
+/// What follows `file://` in the URI of a Windows path: `/C:/dir`, or `server/share` of a network
+/// drive. `canonicalize` returns `\\?\C:\dir` and `\\?\UNC\server\share`.
+#[cfg(any(not(unix), test))]
+fn windows_uri_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(share) = path.strip_prefix("//?/UNC/") {
+        return share.to_string();
+    }
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    match path.strip_prefix("//") {
+        Some(share) => share.to_string(),
+        None => format!("/{path}"),
+    }
 }
 
 /// The path of a `file://` URI: the reverse of [`file_uri`]. A `%` that begins no escape stays, as
@@ -363,6 +366,24 @@ mod tests {
             assert_eq!(file_uri_path(&format!("{prefix}/{name}")), Some(path));
         }
         assert_eq!(file_uri_path("https://example.com/a"), None);
+    }
+
+    #[test]
+    fn paths_that_begin_with_two_slashes_keep_their_folders() {
+        for (path, uri_path) in [
+            (r"C:\work\a.md", "/C:/work/a.md"),
+            (r"\\?\C:\work\a.md", "/C:/work/a.md"),
+            (r"\\server\share\a.md", "server/share/a.md"),
+            (r"\\?\UNC\server\share\a.md", "server/share/a.md"),
+        ] {
+            assert_eq!(windows_uri_path(path), uri_path);
+        }
+        #[cfg(unix)]
+        {
+            let path = Path::new("//work/Plan.md");
+            assert_eq!(file_uri(path), "file:////work/Plan.md");
+            assert_eq!(file_uri_path(&file_uri(path)).as_deref(), Some(path));
+        }
     }
 
     #[test]

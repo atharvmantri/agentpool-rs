@@ -203,6 +203,9 @@ struct WorkerState {
     list_show_archived: bool,
     /// Pages of the session list that were loaded.
     list_pages: usize,
+    /// Number of the newest request for the session list, and whether it has no answer yet.
+    list_request: u64,
+    list_pending: bool,
     last_setup: SessionSetupOptions,
 }
 
@@ -260,23 +263,41 @@ impl ConnectionCtx {
         sid
     }
 
-    /// Load the page of the session list at `cursor`, or all pages loaded so far again.
+    /// Load the page of the session list at `cursor`, or all pages loaded so far again. A page
+    /// belongs to the list it was asked for: it is not loaded while another request is on its way,
+    /// and not added if the list was asked for again in the meantime.
     async fn refresh_session_list(&self, cursor: Option<String>) {
         let next_page = cursor.is_some();
-        let (filter_cwd, show_archived, pages) = {
-            let st = self.lock_state();
+        let (filter_cwd, show_archived, pages, request) = {
+            let mut st = self.lock_state();
+            if next_page && st.list_pending {
+                return;
+            }
+            st.list_pending = true;
+            st.list_request += 1;
             let pages = if next_page { 1 } else { st.list_pages };
-            (st.list_filter_cwd, st.list_show_archived, pages)
+            (
+                st.list_filter_cwd,
+                st.list_show_archived,
+                pages,
+                st.list_request,
+            )
         };
         let filter = filter_cwd.then_some(self.abs_cwd.as_path());
         let show_archived = show_archived && self.capabilities.can_archive_session;
-        let Some((sessions, next_cursor)) =
-            fetch_session_list(&self.connection, filter, cursor, pages, show_archived).await
-        else {
+        let listed =
+            fetch_session_list(&self.connection, filter, cursor, pages, show_archived).await;
+        let mut st = self.lock_state();
+        if st.list_request == request {
+            st.list_pending = false;
+        } else if next_page {
+            return;
+        }
+        let Some((sessions, next_cursor)) = listed else {
             return;
         };
         if next_page {
-            self.lock_state().list_pages += 1;
+            st.list_pages += 1;
         }
         let _ = self.event_tx.try_send(AgentEvent::SessionsListed {
             sessions,
@@ -1551,6 +1572,8 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                     default_session_id: None,
                     list_filter_cwd: false,
                     list_pages: 1,
+                    list_request: 0,
+                    list_pending: false,
                     list_show_archived: false,
                     last_setup: initial_setup,
                 })),

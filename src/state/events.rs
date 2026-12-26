@@ -141,9 +141,16 @@ impl AppState {
                             additional_directories: setup_dirs.clone(),
                             session_id: None,
                         });
+                        if !conn.open_sessions.is_empty() {
+                            conn.send(AgentRequest::ListSessions {
+                                filter_cwd: conn.session_list.filter_cwd(),
+                                cursor: None,
+                                show_archived: conn.session_list.show_archived(),
+                            });
+                        }
                         let (to_resume, to_forget) = conn.lost_sessions();
                         for sid in to_forget {
-                            conn.remove_open_session(&sid);
+                            conn.forget_lost_session(&sid);
                             removed_sessions.push(sid);
                         }
                         for sid in to_resume {
@@ -189,11 +196,6 @@ impl AppState {
                                 });
                         session.thread.set_capabilities(capabilities);
                         session.thread.set_session_id(Some(session_id.clone()));
-                        // Written before there was a session.
-                        if session.composer.text.is_empty() {
-                            let draft = &mut conn.fallback_session.composer;
-                            session.composer = std::mem::replace(draft, rune::TextEdit::new(""));
-                        }
                         session.needs_resume = false;
                         session.never_loaded = false;
                         if !config_options.is_empty() {
@@ -228,9 +230,10 @@ impl AppState {
                             conn.send(AgentRequest::ListProviders);
                         }
                         for sid in to_forget {
-                            conn.remove_open_session(&sid);
+                            conn.forget_lost_session(&sid);
                             removed_sessions.push(sid);
                         }
+                        conn.take_waiting_draft(&session_id);
                         for sid in to_resume {
                             if !conn.resume_lost_session(&sid, &mut reconnect_requests) {
                                 continue;
@@ -282,6 +285,7 @@ impl AppState {
                             created_delegated_sessions.push((did, session_id));
                         } else {
                             conn.active_session_id = Some(session_id.clone());
+                            conn.take_waiting_draft(&session_id);
                             created_user_sessions.push(session_id);
                         }
                     }
@@ -1241,25 +1245,114 @@ mod tests {
         (shown, next_prompt_session(s, sent))
     }
 
+    /// An agent that opens sessions only when they are needed: all but the default one.
     #[test]
-    fn stopping_and_starting_an_agent_keeps_its_sessions() {
-        let profile = AgentProfile::custom(
+    fn a_restored_message_goes_to_the_first_session_of_an_agent_started_without_one() {
+        let (mut s, _sent) = test_app(&["new"]);
+        s.connections[0].active_profile_id = Some("codex".into());
+        s.active_session_mut().composer = TextEdit::new("to begin with");
+        let layout = s.snapshot_workspace_layout();
+
+        let mut s = AppState::init();
+        s.connections[0].active_profile_id = Some("codex".into());
+        s.settings_store.settings_mut().workspace_layout = layout;
+        s.restore_saved_workspace_layout();
+        s.handle_agent_events_for(1, vec![initialized()]);
+        assert_eq!(s.active_session().composer.text, "to begin with");
+        for (id, delegation_id) in [("task", Some(1)), ("first", None), ("second", None)] {
+            let created = AgentEvent::SessionCreated {
+                session_id: id.into(),
+                cwd: None,
+                config_options: vec![],
+                available_commands: vec![],
+                delegation_id,
+            };
+            s.handle_agent_events_for(1, vec![created]);
+        }
+        let open = &s.connections[0].open_sessions;
+        let drafts = ["task", "first", "second"].map(|id| open[id].composer.text.as_str());
+        assert_eq!(drafts, ["", "to begin with", ""]);
+    }
+
+    fn claude() -> AgentProfile {
+        AgentProfile::custom(
             "claude",
             "Claude",
             "claude-agent-acp",
             vec![],
             Default::default(),
-        );
-        let ways: [fn(&mut AppState); 2] = [
-            |s| s.start_connection(1),
-            |s| s.start_agent_profile("claude"),
-        ];
-        for start in ways {
-            let (mut s, sent) = test_app(&["s1", "s2"]);
-            let conn = s.active_connection_mut();
-            conn.active_profile_id = Some("claude".into());
-            conn.last_connect_target = profile.to_launch_target().ok();
-            s.agent_profiles.upsert(profile.clone());
+        )
+    }
+
+    const WAYS_TO_START: [fn(&mut AppState); 2] = [
+        |s| s.start_connection(1),
+        |s| s.start_agent_profile("claude"),
+    ];
+
+    /// The agent `claude` with open sessions.
+    fn claude_app(sessions: &[&str]) -> (AppState, Receiver<AgentRequest>) {
+        let (mut s, sent) = test_app(sessions);
+        let conn = s.active_connection_mut();
+        conn.active_profile_id = Some("claude".into());
+        conn.last_connect_target = claude().to_launch_target().ok();
+        s.agent_profiles.upsert(claude());
+        (s, sent)
+    }
+
+    /// Whether the agent was asked to start without a session.
+    fn started_without_session(sent: &Receiver<AgentRequest>) -> bool {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .find_map(|r| match r {
+                AgentRequest::Connect { setup, .. } => Some(setup.defer_initial_session),
+                _ => None,
+            })
+            .expect("started")
+    }
+
+    #[test]
+    fn starting_an_agent_again_replaces_an_unused_session() {
+        for start in WAYS_TO_START {
+            let (mut s, sent) = claude_app(&["s1", "unused"]);
+            s.handle_agent_events_for(1, vec![said("s1", "one")]);
+            let session = s.active_session_mut();
+            session.composer = TextEdit::new("draft");
+            session.attached_files = vec!["/work/plan.md".into()];
+            s.stop_connection(1);
+            s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+            start(&mut s);
+            assert!(!started_without_session(&sent));
+
+            s.handle_agent_events_for(1, vec![connected("new")]);
+            assert_eq!(resumed_ids(&sent), ["s1"]);
+            let session = s.active_session();
+            assert_eq!(session.composer.text, "draft");
+            assert_eq!(session.attached_files, [PathBuf::from("/work/plan.md")]);
+            let new = Some("new".to_string());
+            assert_eq!(session_in_use(&mut s, &sent), (new.clone(), new));
+        }
+    }
+
+    #[test]
+    fn a_changed_agent_starts_with_a_session_if_the_old_one_had_any() {
+        for had_session in [true, false] {
+            let (mut s, sent) = claude_app(&["s1"]);
+            if !had_session {
+                s.active_connection_mut().remove_open_session("s1");
+            }
+            s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+            let mut profile = claude();
+            profile.source =
+                AgentProfile::custom("", "", "other", vec![], Default::default()).source;
+            s.agent_profiles.upsert(profile);
+            s.start_agent_profile("claude");
+            assert_eq!(started_without_session(&sent), !had_session);
+        }
+    }
+
+    #[test]
+    fn stopping_and_starting_an_agent_keeps_its_sessions() {
+        for start in WAYS_TO_START {
+            let (mut s, sent) = claude_app(&["s1", "s2"]);
             s.handle_agent_events_for(1, vec![said("s1", "one"), said("s2", "two")]);
             s.resume_or_switch_session("s1");
             s.active_session_mut().composer = TextEdit::new("draft");
@@ -1267,10 +1360,18 @@ mod tests {
             s.stop_connection(1);
             s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
             start(&mut s);
+            assert!(started_without_session(&sent));
             assert!(s.active_connection().is_connecting());
             assert_eq!(s.active_session().composer.text, "draft");
             s.handle_agent_events_for(1, vec![initialized()]);
-            assert_eq!(resumed_ids(&sent), ["s1", "s2"]);
+            let asked: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+            let listed = |r: &AgentRequest| matches!(r, AgentRequest::ListSessions { .. });
+            assert!(asked.iter().any(listed), "the list is up to date");
+            let resumed_now = asked.iter().filter_map(|r| match r {
+                AgentRequest::ResumeSession { session_id, .. } => Some(session_id.as_str()),
+                _ => None,
+            });
+            assert_eq!(resumed_now.collect::<Vec<_>>(), ["s1", "s2"]);
             s.handle_agent_events_for(1, resumed("s1"));
             let s1 = Some("s1".to_string());
             assert_eq!(session_in_use(&mut s, &sent), (s1.clone(), s1));
