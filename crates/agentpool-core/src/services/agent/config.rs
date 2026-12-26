@@ -173,6 +173,72 @@ pub async fn file_to_content_block_async(
     smol::unblock(move || file_to_content_block(&path, &caps)).await
 }
 
+/// The `file://` URI of a path. A space, `#`, `?`, `%` or a letter such as `ü` is percent-encoded:
+/// agents read the URI by its rules, so `Plan #2.md` would be the file `Plan ` for them.
+fn file_uri(path: &Path) -> String {
+    #[cfg(unix)]
+    let path = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    #[cfg(not(unix))]
+    let path = windows_uri_path(&path.to_string_lossy()).into_bytes();
+    let mut uri = String::from("file://");
+    for &byte in path.iter() {
+        if byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+/// What follows `file://` in the URI of a Windows path: `/C:/dir`, or `server/share` of a network
+/// drive. `canonicalize` returns `\\?\C:\dir` and `\\?\UNC\server\share`.
+#[cfg(any(not(unix), test))]
+fn windows_uri_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(share) = path.strip_prefix("//?/UNC/") {
+        return share.to_string();
+    }
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    match path.strip_prefix("//") {
+        Some(share) => share.to_string(),
+        None => format!("/{path}"),
+    }
+}
+
+/// The path of a `file://` URI: the reverse of [`file_uri`]. A `%` that begins no escape stays, as
+/// some agents put the path in as it is.
+pub(super) fn file_uri_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://").filter(|p| !p.is_empty())?;
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut rest = raw.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        if byte == b'%'
+            && let (Some(high), Some(low)) = (hex(tail.first()), hex(tail.get(1)))
+        {
+            bytes.push((high * 16 + low) as u8);
+            rest = &tail[2..];
+        } else {
+            bytes.push(byte);
+            rest = tail;
+        }
+    }
+    #[cfg(unix)]
+    let path = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes);
+    #[cfg(not(unix))]
+    let path = {
+        let path = String::from_utf8_lossy(&bytes).into_owned();
+        match path.strip_prefix('/') {
+            Some(drive) if drive.as_bytes().get(1) == Some(&b':') => drive.to_string(),
+            Some(_) => path,
+            // `server/share` of a network drive
+            None => format!("//{path}"),
+        }
+    };
+    Some(path.into())
+}
+
 fn read_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let cap = (max_bytes as u64).saturating_add(1);
@@ -194,7 +260,7 @@ where
     M: FnOnce(&Path) -> Option<u64>,
     R: FnOnce(&Path, usize) -> Option<Vec<u8>>,
 {
-    let uri = format!("file://{}", abs_path.display());
+    let uri = file_uri(abs_path);
     let mime_type = guess_mime_type(abs_path);
     let name = abs_path
         .file_name()
@@ -269,6 +335,55 @@ mod tests {
         let cfg = AcpLaunchConfig::parse(&[], Some("claude-code-acp"), PathBuf::from("/default"));
         assert_eq!(cfg.agent_command.as_deref(), Some("claude-code-acp"));
         assert_eq!(cfg.cwd, PathBuf::from("/default"));
+    }
+
+    #[test]
+    fn attached_files_have_a_valid_uri() {
+        let root = if cfg!(windows) { "C:/work" } else { "/work" };
+        let prefix = if cfg!(windows) {
+            "file:///C:/work"
+        } else {
+            "file:///work"
+        };
+        for (name, encoded) in [
+            ("src/main.rs", "src/main.rs"),
+            ("Plan #2.md", "Plan%20%232.md"),
+            ("100%25.txt", "100%2525.txt"),
+            ("Übersicht.csv", "%C3%9Cbersicht.csv"),
+            ("a+b (1)@x.txt", "a+b%20(1)@x.txt"),
+        ] {
+            let path = Path::new(root).join(name);
+            let block = file_to_content_block(&path, &PromptCapabilitiesInfo::default());
+            let ContentBlock::ResourceLink(link) = block else {
+                panic!("{name}: a link");
+            };
+            assert_eq!(link.uri, format!("{prefix}/{encoded}"));
+            assert_eq!(file_uri_path(&link.uri), Some(path));
+        }
+        // Not encoded by the agent.
+        for name in ["100%.txt", "Übersicht #1.csv"] {
+            let path = Path::new(root).join(name);
+            assert_eq!(file_uri_path(&format!("{prefix}/{name}")), Some(path));
+        }
+        assert_eq!(file_uri_path("https://example.com/a"), None);
+    }
+
+    #[test]
+    fn paths_that_begin_with_two_slashes_keep_their_folders() {
+        for (path, uri_path) in [
+            (r"C:\work\a.md", "/C:/work/a.md"),
+            (r"\\?\C:\work\a.md", "/C:/work/a.md"),
+            (r"\\server\share\a.md", "server/share/a.md"),
+            (r"\\?\UNC\server\share\a.md", "server/share/a.md"),
+        ] {
+            assert_eq!(windows_uri_path(path), uri_path);
+        }
+        #[cfg(unix)]
+        {
+            let path = Path::new("//work/Plan.md");
+            assert_eq!(file_uri(path), "file:////work/Plan.md");
+            assert_eq!(file_uri_path(&file_uri(path)).as_deref(), Some(path));
+        }
     }
 
     #[test]

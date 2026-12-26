@@ -6601,6 +6601,235 @@ fn prompt_to_unknown_session_emits_prompt_rejected_not_auth_required() {
     });
 }
 
+#[test]
+fn files_in_suggestions_are_shown_by_their_path() {
+    use agent_client_protocol::v2::schema::{
+        PromptSuggestion, PromptSuggestionsUpdate, ResourceLink,
+    };
+
+    let mut events = Vec::new();
+    let link = |name: &str| {
+        let link = ResourceLink::new(name, "file:///repo/Plan%20%232.md");
+        PromptSuggestion::new(vec![ContentBlock::ResourceLink(link)])
+    };
+    handle_session_update(
+        "s-1",
+        SessionUpdate::PromptSuggestionsUpdate(PromptSuggestionsUpdate::new(vec![
+            link("The plan"),
+            link(""),
+        ])),
+        &mut |event| events.push(event),
+    );
+    let [AgentEvent::PromptSuggestionsUpdated(items)] = events.as_slice() else {
+        panic!("{events:?}");
+    };
+    let path = PathBuf::from("/repo/Plan #2.md");
+    assert_eq!(items[0].resource_labels, ["The plan"]);
+    assert_eq!(items[0].resource_files, std::slice::from_ref(&path));
+    assert_eq!(items[1].resource_labels, [path.display().to_string()]);
+    assert_eq!(items[1].resource_files, [path]);
+}
+
+type SessionPage = Responder<agent_client_protocol::v2::schema::ListSessionsResponse>;
+
+/// Connects to an agent with three pages of a session each. With `held`, the answers for further
+/// pages are given by the test.
+fn connect_to_agent_with_pages(
+    held: Option<Sender<SessionPage>>,
+) -> (
+    Sender<AgentRequest>,
+    async_channel::Receiver<AgentEvent>,
+    [smol::Task<()>; 2],
+) {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, ListSessionsResponse, NewSessionRequest,
+        NewSessionResponse, SessionCapabilities, SessionInfo,
+    };
+
+    let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+    let created = std::sync::atomic::AtomicUsize::new(0);
+    let agent = smol::spawn(async move {
+        let _ = Agent
+            .v2()
+            .name("agent-with-pages")
+            .on_receive_request(
+                async move |_req: InitializeRequest,
+                            responder: Responder<InitializeResponse>,
+                            _cx: ConnectionTo<Client>| {
+                    let capabilities = AgentCapabilities::new().session(SessionCapabilities::new());
+                    responder.respond(
+                        InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("Pages", "1"),
+                        )
+                        .capabilities(capabilities),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_req: NewSessionRequest,
+                            responder: Responder<NewSessionResponse>,
+                            _cx: ConnectionTo<Client>| {
+                    let n = created.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    responder.respond(NewSessionResponse::new(format!("new-{n}")))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: ListSessionsRequest,
+                            responder: SessionPage,
+                            _cx: ConnectionTo<Client>| {
+                    if let Some(held) = held.as_ref().filter(|_| req.cursor.is_some()) {
+                        let _ = held.try_send(responder);
+                        return Ok(());
+                    }
+                    let page = req.cursor.map_or(1, |c| c.0.parse::<usize>().unwrap());
+                    let cwd = AbsolutePath::new(std::env::temp_dir());
+                    let session = SessionInfo::new(format!("page-{page}"), cwd);
+                    let next = (page < 3).then(|| SessionListCursor::new((page + 1).to_string()));
+                    responder.respond(ListSessionsResponse::new(vec![session]).next_cursor(next))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_to(agent_transport)
+            .await;
+    });
+    let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+    let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+    let client = smol::spawn(async move {
+        let _ = run_connection_with_transport(
+            client_transport,
+            "agent-with-pages",
+            Vec::new(),
+            std::env::temp_dir(),
+            SessionSetupOptions::default(),
+            &req_rx,
+            &ev_tx,
+        )
+        .await;
+    });
+    (req_tx, ev_rx, [agent, client])
+}
+
+#[test]
+fn a_page_is_only_added_to_the_list_it_was_asked_for() {
+    use agent_client_protocol::v2::schema::{ListSessionsResponse, SessionInfo};
+
+    smol::block_on(async {
+        let (held_tx, held) = async_channel::unbounded();
+        let (req_tx, ev_rx, _tasks) = connect_to_agent_with_pages(Some(held_tx));
+        let ask = async |filter_cwd, cursor: Option<&str>| {
+            let request = AgentRequest::ListSessions {
+                filter_cwd,
+                cursor: cursor.map(str::to_string),
+                show_archived: false,
+            };
+            req_tx.send(request).await.unwrap();
+        };
+        // The sessions listed next, and whether they are a further page.
+        let listed = async || loop {
+            if let AgentEvent::SessionsListed {
+                sessions, append, ..
+            } = ev_rx.recv().await.unwrap()
+            {
+                let ids = sessions.into_iter().map(|s| s.session_id);
+                return (ids.collect::<Vec<_>>(), append);
+            }
+        };
+        // All requests sent before are with the agent, and none of its answers is listed.
+        let settled = async || {
+            let request = AgentRequest::Authenticate {
+                method_id: "none".into(),
+                method_name: "None".into(),
+            };
+            req_tx.send(request).await.unwrap();
+            loop {
+                match ev_rx.recv().await.unwrap() {
+                    AgentEvent::AuthRequired { .. } => break,
+                    AgentEvent::SessionsListed { .. } => panic!("not asked for any more"),
+                    _ => {}
+                }
+            }
+        };
+        let answer = |page: SessionPage| {
+            let session = SessionInfo::new("page-2", AbsolutePath::new(std::env::temp_dir()));
+            let response = ListSessionsResponse::new(vec![session]);
+            page.respond(response.next_cursor(SessionListCursor::new("3")))
+                .unwrap();
+        };
+        let first = (vec!["page-1".to_string()], false);
+        assert_eq!(listed().await, first);
+
+        // The filter is changed while the page is on its way.
+        ask(false, Some("2")).await;
+        let late = held.recv().await.unwrap();
+        ask(true, None).await;
+        assert_eq!(listed().await, first);
+        answer(late);
+        settled().await;
+        ask(true, Some("2")).await;
+        let page = held.recv().await.unwrap();
+        // The button is pressed twice.
+        ask(true, Some("2")).await;
+        settled().await;
+        assert!(held.is_empty());
+        answer(page);
+        assert_eq!(listed().await, (vec!["page-2".to_string()], true));
+    });
+}
+
+#[test]
+fn a_new_session_keeps_the_pages_of_the_list() {
+    smol::block_on(async {
+        let (req_tx, ev_rx, _tasks) = connect_to_agent_with_pages(None);
+        let mut list = crate::thread::SessionListState::default();
+        let mut listed = async |request: Option<AgentRequest>| {
+            if let Some(request) = request {
+                req_tx.send(request).await.unwrap();
+            }
+            loop {
+                if let AgentEvent::SessionsListed {
+                    sessions,
+                    next_cursor,
+                    append,
+                } = ev_rx.recv().await.unwrap()
+                {
+                    list.apply_listed(sessions, next_cursor, append);
+                    let ids = list.sessions().iter().map(|s| s.session_id.clone());
+                    return (
+                        ids.collect::<Vec<_>>(),
+                        list.next_cursor().map(str::to_string),
+                    );
+                }
+            }
+        };
+        let page = |cursor: Option<&str>| {
+            Some(AgentRequest::ListSessions {
+                filter_cwd: false,
+                cursor: cursor.map(str::to_string),
+                show_archived: false,
+            })
+        };
+        let first = (vec!["page-1".to_string()], Some("2".to_string()));
+        let two = vec!["page-1".to_string(), "page-2".to_string()];
+        assert_eq!(listed(None).await, first);
+        assert_eq!(
+            listed(page(Some("2"))).await,
+            (two.clone(), Some("3".into()))
+        );
+
+        let new = AgentRequest::NewSession {
+            cwd: None,
+            setup: SessionSetupOptions::default(),
+            delegation_id: None,
+        };
+        assert_eq!(listed(Some(new)).await, (two, Some("3".into())));
+        // Another filter begins with its first page.
+        assert_eq!(listed(page(None)).await, first);
+    });
+}
+
 /// Connects to a remote agent that is offered `agentpool-local` and returns the results of the
 /// tool `calls` it makes on every prompt. `requests` are sent first, one after the other; each one
 /// has to open a session.

@@ -260,6 +260,12 @@ pub enum SavedWorkspaceTab {
         profile_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+        /// The folder of the session, to load it in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<PathBuf>,
+        /// The text of the message that was not sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<String>,
     },
     File {
         path: PathBuf,
@@ -1336,6 +1342,8 @@ mod tests {
                     tabs: vec![SavedWorkspaceTab::Session {
                         profile_id: Some("claude-code".into()),
                         session_id: Some("sess-1".into()),
+                        cwd: Some("/work/project".into()),
+                        draft: Some("and the tests".into()),
                     }],
                     active: 0,
                 },

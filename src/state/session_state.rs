@@ -17,7 +17,7 @@ use agentpool_core::{
         AcpThread, DebugDirection, DebugLog, LocalSkill, MessageQueue, PromptHistory,
         RowProjectionCache, SessionListState, ThreadEntry, TranscriptSearchMatch,
         outline::{OutlineCache, TurnOutline},
-        search_thread_entries,
+        search_thread_entries, update_search_matches,
     },
 };
 use async_channel::Sender;
@@ -77,6 +77,9 @@ pub struct OpenSessionState {
     pub search_cursor: usize,
     /// The query `search_matches` were computed for (Enter on it again steps to the next hit).
     pub search_query_applied: Option<String>,
+    /// The transcript `search_matches` are in (of a subagent, or the session itself), and its
+    /// entries revision then.
+    search_scope: (Option<String>, u64),
     /// Structured elicitation form field buffers keyed by field name.
     pub elicitation_request_id: Option<u64>,
     pub elicitation_texts: HashMap<String, TextEdit>,
@@ -122,6 +125,8 @@ pub struct OpenSessionState {
     /// The agent process or connection that had this session open is gone, or there was none when
     /// it was opened. It has to be loaded before the next prompt.
     pub needs_resume: bool,
+    /// Opened while the agent was not connected: empty because its history was not loaded yet.
+    pub never_loaded: bool,
 }
 
 impl OpenSessionState {
@@ -153,6 +158,7 @@ impl OpenSessionState {
             search_matches: Vec::new(),
             search_cursor: 0,
             search_query_applied: None,
+            search_scope: (None, 0),
             elicitation_request_id: None,
             elicitation_texts: HashMap::new(),
             elicitation_bools: HashMap::new(),
@@ -177,6 +183,7 @@ impl OpenSessionState {
             overview_trace_expanded: false,
             overview_hover_turn: None,
             needs_resume: false,
+            never_loaded: false,
         }
     }
 
@@ -378,11 +385,41 @@ impl OpenSessionState {
                 self.search_cursor = 0;
             }
             self.search_query_applied = Some(q.clone());
-            self.search_matches = search_thread_entries(self.thread_for(subagent_id), &q);
+            let thread = self.thread_for(subagent_id);
+            let revision = thread.entries_revision();
+            self.search_matches = search_thread_entries(thread, &q);
+            self.search_scope = (subagent_id.map(str::to_string), revision);
             if self.search_cursor >= self.search_matches.len() {
                 self.search_cursor = 0;
             }
         }
+    }
+
+    /// Bring the matches of an open search up to date with new and changed messages. The current hit
+    /// stays the same.
+    pub fn refresh_search(&mut self) {
+        let Some(query) = self
+            .search_query_applied
+            .clone()
+            .filter(|_| self.search_open)
+        else {
+            return;
+        };
+        let current = self.current_search_entry();
+        let mut matches = std::mem::take(&mut self.search_matches);
+        let seen = self.search_scope.1;
+        let thread = self.thread_for(self.search_scope.0.as_deref());
+        let revision = thread.entries_revision();
+        if revision != seen {
+            let since = (revision > seen).then_some(seen);
+            update_search_matches(thread, &query, since, &mut matches);
+        }
+        self.search_scope.1 = revision;
+        self.search_cursor = matches
+            .iter()
+            .position(|m| Some(m.entry_ix) == current)
+            .unwrap_or(0);
+        self.search_matches = matches;
     }
 }
 
@@ -435,11 +472,42 @@ pub struct ConnectionState {
 }
 
 impl OpenSessionState {
+    /// An open session whose history is still to be loaded, right now or as soon as the agent is
+    /// connected.
+    pub(super) fn to_load(
+        session_id: &str,
+        capabilities: SessionCapabilitiesInfo,
+        cwd: Option<PathBuf>,
+        connected: bool,
+    ) -> Self {
+        let mut session = Self::new(Some(session_id.to_string()), Some(capabilities));
+        session.thread.set_cwd(cwd);
+        session.needs_resume = !connected;
+        session.never_loaded = !connected;
+        session
+    }
+
     /// Whether nothing is lost when this session is gone.
-    fn is_unused(&self) -> bool {
-        self.thread.entries().is_empty()
-            && self.composer.text.trim().is_empty()
-            && self.attached_files.is_empty()
+    pub(super) fn is_unused(&self) -> bool {
+        self.has_no_messages() && !self.has_draft()
+    }
+
+    fn has_draft(&self) -> bool {
+        !self.composer.text.trim().is_empty() || !self.attached_files.is_empty()
+    }
+
+    /// Move the message that is being written in `from` here, unless there is one already.
+    fn take_draft(&mut self, from: &mut Self) {
+        if from.has_draft() && !self.has_draft() {
+            self.composer = std::mem::replace(&mut from.composer, TextEdit::new(""));
+            self.attached_files = std::mem::take(&mut from.attached_files);
+            self.selected_skills = std::mem::take(&mut from.selected_skills);
+        }
+    }
+
+    /// Whether the agent has not got a message in this session.
+    pub(super) fn has_no_messages(&self) -> bool {
+        !self.never_loaded && !self.thread.is_replaying() && self.thread.entries().is_empty()
     }
 }
 
@@ -459,7 +527,8 @@ impl ConnectionState {
 
     /// The sessions to load now that the agent is connected again, and those to forget: the agent
     /// starts every connection with a new session, and does not know the unused ones of earlier
-    /// connections. Sessions of delegations are loaded when the user opens them.
+    /// connections. One with a draft is tried, unless it is the active one: the new session takes
+    /// its place and its draft. Sessions of delegations are loaded when the user opens them.
     pub(super) fn lost_sessions(&self) -> (Vec<String>, Vec<String>) {
         let mut lost: Vec<String> = self
             .open_sessions
@@ -469,10 +538,60 @@ impl ConnectionState {
             .collect();
         lost.sort();
         lost.into_iter().partition(|id| {
-            self.active_session_id.as_ref() == Some(id)
-                || self.session_list.find(id).is_some()
-                || !self.open_sessions[id].is_unused()
+            !self.is_unknown_to_agent(id)
+                || (self.active_session_id.as_ref() != Some(id)
+                    && !self.open_sessions[id].is_unused())
         })
+    }
+
+    /// Whether the agent does not know this open session after it was stopped: it never got a
+    /// message there, and does not list it.
+    fn is_unknown_to_agent(&self, session_id: &str) -> bool {
+        self.session_list.find(session_id).is_none()
+            && self
+                .open_sessions
+                .get(session_id)
+                .is_some_and(|s| s.has_no_messages())
+    }
+
+    /// Whether the agent has to begin with a new session when it is started again, because the
+    /// one in use cannot be loaded.
+    pub(super) fn needs_new_session(&self) -> bool {
+        self.active_session_id
+            .as_deref()
+            .is_some_and(|id| self.is_unknown_to_agent(id))
+    }
+
+    /// Forget an open session the agent does not know any more. Its draft waits for the next one.
+    pub(super) fn forget_lost_session(&mut self, session_id: &str) {
+        if let Some(lost) = self.open_sessions.get_mut(session_id) {
+            self.fallback_session.take_draft(lost);
+        }
+        self.remove_open_session(session_id);
+    }
+
+    /// Move what was written before there was a session to the new one.
+    pub(super) fn take_waiting_draft(&mut self, session_id: &str) {
+        if let Some(session) = self.open_sessions.get_mut(session_id) {
+            session.take_draft(&mut self.fallback_session);
+        }
+    }
+
+    /// Load an open session again with its request from `requests`.
+    pub(super) fn resume_lost_session(
+        &mut self,
+        session_id: &str,
+        requests: &mut HashMap<String, AgentRequest>,
+    ) -> bool {
+        let Some(request) = requests.remove(session_id) else {
+            return false;
+        };
+        self.record_outgoing("session/resume", session_id);
+        self.send(request);
+        if let Some(session) = self.open_sessions.get_mut(session_id) {
+            session.needs_resume = false;
+        }
+        true
     }
 
     pub(super) fn reset_for_new_backend(&mut self, label: &str) {
@@ -539,6 +658,11 @@ impl ConnectionState {
         }
     }
 
+    /// The folder `workspace_files` and `local_skills` are from.
+    pub fn scanned_cwd(&self) -> &PathBuf {
+        self.workspace_files_cwd.as_ref().unwrap_or(&self.cwd)
+    }
+
     pub fn set_workspace_files(&mut self, files: Vec<String>) {
         let mut tree = FileTree::new()
             .key(format!("files-tree-{}", self.id))
@@ -557,12 +681,12 @@ impl ConnectionState {
     }
 
     pub fn apply_files_filter(&mut self) {
-        let query = self.files_search.text.trim().to_ascii_lowercase();
+        let query = self.files_search.text.trim().to_lowercase();
         if query.is_empty() {
             self.workspace_file_tree.clear_filter();
         } else {
             self.workspace_file_tree
-                .filter(|node| !node.dir && node.path.to_ascii_lowercase().contains(&query));
+                .filter(|node| !node.dir && node.path.to_lowercase().contains(&query));
         }
         self.workspace_file_tree_rev = self.workspace_file_tree_rev.wrapping_add(1);
     }

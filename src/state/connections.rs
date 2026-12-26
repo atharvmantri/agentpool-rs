@@ -322,6 +322,7 @@ impl AppState {
                 self.sidebar_connection_filter_id = None;
             }
             self.on_connection_closed_in_workspace(id);
+            self.on_delegation_connection_failed(id, "The target connection was closed.");
             self.sync_workspace_mcp_snapshot();
         }
     }
@@ -432,7 +433,8 @@ impl AppState {
         conn.send(AgentRequest::Disconnect);
     }
 
-    /// Restart a stopped temporary connection without opening a session or changing selection.
+    /// Restart a stopped temporary connection without changing the selection. Its open sessions
+    /// are loaded again; a new one is only started in place of an unused one.
     pub fn start_connection(&mut self, id: ConnectionId) {
         let Some(conn) = self.connections.iter().find(|conn| conn.id == id) else {
             return;
@@ -444,13 +446,14 @@ impl AppState {
             return;
         };
         let profile_id = conn.active_profile_id.clone();
+        let defer_initial_session = !conn.needs_new_session();
         let mut setup = self.connect_setup_for_profile(profile_id.as_deref());
-        setup.defer_initial_session = true;
+        setup.defer_initial_session = defer_initial_session;
         let cwd = self.cwd_for_setup(id, &setup);
         let Some(conn) = self.connection_mut(id) else {
             return;
         };
-        conn.reset_for_new_backend(&target.display_label());
+        conn.status = ConnectionStatus::Connecting(target.display_label());
         conn.active_profile_id = profile_id;
         conn.last_connect_target = Some(target.clone());
         conn.last_error = None;
@@ -458,7 +461,8 @@ impl AppState {
         conn.send(AgentRequest::Connect { target, cwd, setup });
     }
 
-    /// Start a saved agent's ACP connection for quota/status, without opening a session.
+    /// Start a saved agent's ACP connection for quota/status. A session is only started if the
+    /// one in use cannot be loaded again.
     pub fn start_agent_profile(&mut self, profile_id: &str) {
         let Some(profile) = self.agent_profiles.find(profile_id).cloned() else {
             return;
@@ -483,11 +487,17 @@ impl AppState {
             return;
         };
         let mut setup = self.connect_setup_for_profile(Some(profile_id));
-        setup.defer_initial_session = true;
         let Some(conn) = self.connection_mut(conn_id) else {
             return;
         };
-        conn.reset_for_new_backend(&profile.name);
+        if conn.last_connect_target.as_ref() == Some(&target) {
+            // The same agent as before: its open sessions are loaded again.
+            setup.defer_initial_session = !conn.needs_new_session();
+            conn.status = ConnectionStatus::Connecting(profile.name.clone());
+        } else {
+            setup.defer_initial_session = conn.open_sessions.is_empty();
+            conn.reset_for_new_backend(&profile.name);
+        }
         conn.active_profile_id = Some(profile.id);
         conn.last_connect_target = Some(target.clone());
         conn.last_error = None;
