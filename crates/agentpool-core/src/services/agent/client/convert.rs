@@ -36,6 +36,7 @@ use crate::services::agent::messages::{
     SessionSummary, SlashCommandUi, SystemPromptModeUi, TerminalExitInfo, TextFormat,
     TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, WorkspaceMcpTarget,
 };
+use crate::services::agent::profiles::find_in_path;
 use crate::services::workspace_mcp::WORKSPACE_MCP_SERVER_NAME;
 
 pub(super) fn convert_quota_pools(pools: Vec<QuotaPool>) -> Vec<QuotaPoolUi> {
@@ -75,6 +76,18 @@ pub(super) fn convert_quota_pools(pools: Vec<QuotaPool>) -> Vec<QuotaPoolUi> {
         .collect()
 }
 
+/// The absolute path of an MCP server's `command`, which the agent runs. A plain name is looked
+/// up in `PATH`, never in the current directory; it stays as it is if it is not found. Symlinks
+/// are kept: the `bin/python` of a virtualenv only works under that path.
+fn absolute_command(command: &Path) -> PathBuf {
+    let absolute = if command.components().count() > 1 {
+        std::path::absolute(command).ok()
+    } else {
+        find_in_path(command, std::env::var_os("PATH").as_deref())
+    };
+    absolute.unwrap_or_else(|| command.to_path_buf())
+}
+
 pub(super) fn convert_mcp_servers(
     servers: &[McpServerConfig],
     capabilities: &SessionCapabilitiesInfo,
@@ -98,9 +111,7 @@ pub(super) fn convert_mcp_servers(
                 {
                     return None;
                 }
-                let abs_cmd = AbsolutePath::new(
-                    std::fs::canonicalize(command).unwrap_or_else(|_| command.clone()),
-                );
+                let abs_cmd = AbsolutePath::new(absolute_command(command));
                 let env_vars: Vec<EnvVariable> = env
                     .iter()
                     .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
@@ -212,10 +223,12 @@ pub(super) fn convert_mcp_servers_with_workspace(
 /// Add the built-in `agentpool-local` server when the connection has one (its profile
 /// enabled it, see `run_connection_with_transport_and_bridge`) and the agent can reach it
 /// over MCP-over-ACP. It is never offered over loopback HTTP: a remote agent could not reach
-/// that, and a local one has its own tools. The session's directories become accessible.
+/// that, and a local one has its own tools.
+///
+/// The additional directories become accessible. The session's own directory does not, as the
+/// agent may have chosen it (its session list); the worker opens those chosen on this machine.
 fn append_local_tools(
     out: &mut Vec<McpServer>,
-    cwd: &Path,
     setup: &SessionSetupOptions,
     capabilities: &SessionCapabilitiesInfo,
     bridge: &McpAcpBridge,
@@ -223,8 +236,7 @@ fn append_local_tools(
     if !capabilities.can_mcp_acp {
         return;
     }
-    let dirs =
-        std::iter::once(cwd).chain(setup.additional_directories.iter().map(PathBuf::as_path));
+    let dirs = setup.additional_directories.iter().map(PathBuf::as_path);
     if let Some(server) = bridge.attach_local_tools(dirs) {
         out.push(McpServer::Acp(server));
     }
@@ -251,7 +263,7 @@ pub(super) fn build_new_session_request(
         capabilities,
         bridge,
     );
-    append_local_tools(&mut mcp_servers, abs_cwd, setup, capabilities, bridge);
+    append_local_tools(&mut mcp_servers, setup, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -332,7 +344,7 @@ pub(super) fn build_resume_session_request(
         capabilities,
         bridge,
     );
-    append_local_tools(&mut mcp_servers, resume_cwd, setup, capabilities, bridge);
+    append_local_tools(&mut mcp_servers, setup, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
@@ -371,7 +383,7 @@ pub(super) fn build_fork_session_request(
         capabilities,
         bridge,
     );
-    append_local_tools(&mut mcp_servers, fork_cwd, setup, capabilities, bridge);
+    append_local_tools(&mut mcp_servers, setup, capabilities, bridge);
     if !mcp_servers.is_empty() {
         req = req.mcp_servers(mcp_servers);
     }
