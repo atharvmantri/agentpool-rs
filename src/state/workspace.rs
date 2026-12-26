@@ -1840,6 +1840,7 @@ impl AppState {
     /// single-pane, single-default-session zero-chrome state.
     pub fn snapshot_workspace_layout(&self) -> Option<SavedWorkspaceLayout> {
         const MAX_SAVED_DIFF_BYTES: usize = 256 * 1024;
+        const MAX_SAVED_DRAFT_BYTES: usize = 256 * 1024;
 
         let root = self.workspace.layout.root()?;
         let mut saved_panes = Vec::new();
@@ -1866,7 +1867,11 @@ impl AppState {
                             .zip(session_id.as_deref())
                             .and_then(|(c, sid)| c.open_sessions.get(sid));
                         // The agent opens a session at every start and forgets it if unused.
-                        let unused = summary.is_none() && open.is_some_and(|s| s.is_unused());
+                        let unused = summary.is_none() && open.is_some_and(|s| s.has_no_messages());
+                        let draft = open
+                            .or(conn.map(|c| &c.fallback_session))
+                            .map(|s| &s.composer.text)
+                            .filter(|t| !t.trim().is_empty() && t.len() <= MAX_SAVED_DRAFT_BYTES);
                         Some(SavedWorkspaceTab::Session {
                             profile_id: conn.and_then(|c| c.active_profile_id.clone()),
                             session_id: session_id.clone().filter(|_| !unused),
@@ -1875,6 +1880,7 @@ impl AppState {
                                 .or(summary.map(|s| s.cwd.as_path()))
                                 .filter(|_| !unused)
                                 .map(Path::to_path_buf),
+                            draft: draft.cloned(),
                         })
                     }
                     WorkspaceTab::File { path } => {
@@ -1915,6 +1921,7 @@ impl AppState {
                 saved_panes[0].tabs[0],
                 SavedWorkspaceTab::Session {
                     session_id: None,
+                    draft: None,
                     ..
                 }
             )
@@ -1978,6 +1985,7 @@ impl AppState {
         let mut restored_panes: HashMap<PaneId, PaneGroup> = HashMap::new();
         let mut files_to_load: Vec<PathBuf> = Vec::new();
         let mut sessions_to_load: Vec<(ConnectionId, String, Option<PathBuf>)> = Vec::new();
+        let mut drafts: Vec<(ConnectionId, Option<String>, String)> = Vec::new();
         let mut max_pane_id: PaneId = INITIAL_PANE_ID;
 
         for saved_group in &saved.panes {
@@ -1990,6 +1998,7 @@ impl AppState {
                         profile_id,
                         session_id,
                         cwd,
+                        draft,
                     } => {
                         let conn_id = profile_id
                             .as_deref()
@@ -2002,6 +2011,9 @@ impl AppState {
                             .unwrap_or(fallback_conn_id);
                         if let Some(sid) = session_id.as_deref().filter(|s| !s.is_empty()) {
                             sessions_to_load.push((conn_id, sid.to_string(), cwd.clone()));
+                        }
+                        if let Some(draft) = draft {
+                            drafts.push((conn_id, session_id.clone(), draft.clone()));
                         }
                         Some(WorkspaceTab::session(conn_id, session_id.clone(), None))
                     }
@@ -2081,6 +2093,12 @@ impl AppState {
                 && session.thread.cwd().is_none()
             {
                 session.thread.set_cwd(cwd);
+            }
+        }
+        for (conn_id, sid, draft) in drafts {
+            if let Some(conn) = self.connection_mut(conn_id) {
+                let open = sid.and_then(|sid| conn.open_sessions.get_mut(&sid));
+                open.unwrap_or(&mut conn.fallback_session).composer = rune::TextEdit::new(draft);
             }
         }
         for path in files_to_load {

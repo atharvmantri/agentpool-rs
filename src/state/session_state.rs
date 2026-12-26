@@ -489,11 +489,14 @@ impl OpenSessionState {
 
     /// Whether nothing is lost when this session is gone.
     pub(super) fn is_unused(&self) -> bool {
-        !self.never_loaded
-            && !self.thread.is_replaying()
-            && self.thread.entries().is_empty()
+        self.has_no_messages()
             && self.composer.text.trim().is_empty()
             && self.attached_files.is_empty()
+    }
+
+    /// Whether the agent has not got a message in this session.
+    pub(super) fn has_no_messages(&self) -> bool {
+        !self.never_loaded && !self.thread.is_replaying() && self.thread.entries().is_empty()
     }
 }
 

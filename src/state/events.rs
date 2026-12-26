@@ -189,6 +189,11 @@ impl AppState {
                                 });
                         session.thread.set_capabilities(capabilities);
                         session.thread.set_session_id(Some(session_id.clone()));
+                        // Written before there was a session.
+                        if session.composer.text.is_empty() {
+                            let draft = &mut conn.fallback_session.composer;
+                            session.composer = std::mem::replace(draft, rune::TextEdit::new(""));
+                        }
                         session.needs_resume = false;
                         session.never_loaded = false;
                         if !config_options.is_empty() {
@@ -1189,6 +1194,42 @@ mod tests {
             let session = &s.connections[0].open_sessions["s2"];
             assert_eq!(session.thread.cwd(), Some(folder.as_path()));
         }
+    }
+
+    #[test]
+    fn messages_that_were_not_sent_are_back_after_a_restart() {
+        let (mut s, _sent) = test_app(&["s1", "s2", "new"]);
+        s.connections[0].active_profile_id = Some("claude".into());
+        s.handle_agent_events_for(1, vec![said("s1", "one"), said("s2", "two")]);
+        s.resume_or_switch_session("s1");
+        s.open_session_in_split(1, "s2".into());
+        s.open_session_in_split(1, "new".into());
+        for (id, text) in [("s1", "one\nmore"), ("s2", " "), ("new", "to begin with")] {
+            let open = &mut s.active_connection_mut().open_sessions;
+            open.get_mut(id).unwrap().composer = TextEdit::new(text);
+        }
+        let layout = s.snapshot_workspace_layout();
+
+        let mut s = AppState::init();
+        s.connections[0].active_profile_id = Some("claude".into());
+        s.settings_store.settings_mut().workspace_layout = layout.clone();
+        s.restore_saved_workspace_layout();
+        assert_eq!(
+            s.snapshot_workspace_layout(),
+            layout,
+            "quit before connected"
+        );
+        // The agent does not know the session without a message any more.
+        s.handle_agent_events_for(1, vec![connected("other")]);
+        s.handle_agent_events_for(1, resumed("s1"));
+        let open = &s.connections[0].open_sessions;
+        let draft = |id: &str| open[id].composer.text.as_str();
+        assert_eq!(
+            (draft("s1"), draft("s2"), draft("other")),
+            ("one\nmore", "", "to begin with")
+        );
+        assert!(!open.contains_key("new"));
+        assert!(s.connections[0].fallback_session.composer.text.is_empty());
     }
 
     /// The session of the pane in use, and the one the next message goes to.
