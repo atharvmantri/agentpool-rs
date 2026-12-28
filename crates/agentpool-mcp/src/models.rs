@@ -1,6 +1,7 @@
 //! What models.dev and OpenRouter know about the models of the agents, which say little more than
 //! a name.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 use agentpool_core::services::agent::default_cache_dir;
 use model_scores::Scores;
 use models_dev::{Catalog, Model, Status};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 /// Nobody waits longer for what is only an extra.
@@ -16,9 +17,15 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// Named once where scores are shown: OpenRouter asks for it.
-pub const SCORES_FROM: &str = "Artificial Analysis (https://artificialanalysis.ai) via OpenRouter: \
-    Coding Agent Index and Intelligence Index, higher is better, small differences mean little";
+/// Said once in an answer, where it shows such values. OpenRouter asks to name the sources.
+const INDEXES: &str = "`scores` are indexes of Artificial Analysis (https://artificialanalysis.ai) via \
+    OpenRouter: higher is better, small differences mean little.";
+const ELO: &str = "`design_arena_elo` is from Design Arena (https://www.designarena.ai) via \
+    OpenRouter, where people choose the better of two results: only comparable within a category.";
+const SPEED: &str = "`faster_than_percent` of the models on OpenRouter, by tokens per second there: a \
+    subscription can be faster or slower.";
+const MORE: &str =
+    "Some models have more scores: use a `search` that finds fewer models to see them.";
 
 /// What is known, loaded when it is first needed.
 #[derive(Default)]
@@ -87,19 +94,56 @@ pub fn find<'a>(catalog: &'a Catalog, value: &str, name: &str) -> Option<&'a Mod
     by_id.or_else(|| catalog.find_by_name(name))
 }
 
-/// The scores of the model an agent offers as `value` and calls `name`.
-pub fn scores(scores: &Scores, value: &str, name: &str) -> Option<Value> {
+/// What the model an agent offers as `value` and calls `name` can do, and how fast it is: `all`
+/// that is known, or what matters most. `notes` gets what has to be said about it.
+pub fn abilities(
+    scores: &Scores,
+    (value, name): (&str, &str),
+    all: bool,
+    notes: &mut BTreeSet<&'static str>,
+) -> Option<Map<String, Value>> {
     // One that is listed without scores has none, whatever its name is like.
     let by_id = scores.find(value);
     let model = by_id.or_else(|| scores.find_by_name(name))?;
-    let mut known = json!({});
-    if let Some(score) = model.coding_agent {
-        known["coding_agent"] = json!(score);
+    let mut about = Map::new();
+    let main = |index: &str| matches!(index, "coding_agent" | "intelligence");
+    let indexes = model.indexes.iter();
+    let shown = indexes.filter(|(index, _)| all || main(index));
+    let shown: Map<_, _> = shown
+        .map(|(index, score)| (index.clone(), number(*score)))
+        .collect();
+    if shown.len() < model.indexes.len() || !(all || model.elo.is_empty()) {
+        notes.insert(MORE);
     }
-    if let Some(score) = model.intelligence {
-        known["intelligence"] = json!(score);
+    if !shown.is_empty() {
+        notes.insert(INDEXES);
+        about.insert("scores".into(), shown.into());
     }
-    (known != json!({})).then_some(known)
+    if all && !model.elo.is_empty() {
+        notes.insert(ELO);
+        let arenas = model.elo.iter().map(|(arena, categories)| {
+            let elo = categories.iter();
+            let elo: Map<_, _> = elo
+                .map(|(category, elo)| (category.clone(), number(elo.round())))
+                .collect();
+            (arena.clone(), elo.into())
+        });
+        about.insert("design_arena_elo".into(), Value::Object(arenas.collect()));
+    }
+    if let Some(percent) = model.faster_than_percent {
+        notes.insert(SPEED);
+        about.insert("faster_than_percent".into(), percent.into());
+    }
+    Some(about)
+}
+
+/// `60` and not `60.0`.
+fn number(number: f64) -> Value {
+    if number.fract() == 0.0 {
+        json!(number as i64)
+    } else {
+        json!(number)
+    }
 }
 
 /// The kinds of content it takes.

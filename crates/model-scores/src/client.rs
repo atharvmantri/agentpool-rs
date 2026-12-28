@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::Scores;
+use crate::{Model, Scores};
 
-/// Where OpenRouter lists its models.
-pub const URL: &str = "https://openrouter.ai/api/v1/models";
+/// Where OpenRouter lists its models, the fastest first: it does not tell their speed without a key,
+/// but it sorts by it.
+pub const URL: &str = "https://openrouter.ai/api/v1/models?sort=throughput-high-to-low";
 
 /// It has 1 MB now.
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -55,8 +56,8 @@ impl Client {
     /// copy is better than nothing: it is then [outdated](Scores::is_outdated).
     pub fn load(&self) -> Result<Scores, Error> {
         let copy = fs::read(self.copy()).ok();
-        let copy = copy.and_then(|copy| Scores::from_json(&copy).ok());
-        match copy {
+        let copy = copy.and_then(|copy| serde_json::from_slice::<Vec<Model>>(&copy).ok());
+        match copy.filter(|models| !models.is_empty()).map(Scores::new) {
             Some(copy) if self.is_recent() => Ok(copy),
             Some(mut copy) => Ok(self.fetch().unwrap_or_else(|_| {
                 copy.outdated = true;
@@ -67,7 +68,7 @@ impl Client {
     }
 
     fn copy(&self) -> PathBuf {
-        self.folder.join("model-scores.json")
+        self.folder.join("model-benchmarks.json")
     }
 
     /// The server does not tell whether something has changed, so only the age counts.
@@ -99,9 +100,11 @@ impl Client {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         fs::create_dir_all(&self.folder)?;
-        let new = format!("model-scores.{}-{count}.tmp", std::process::id());
+        let new = format!("model-benchmarks.{}-{count}.tmp", std::process::id());
         let new = self.folder.join(new);
-        let kept = fs::write(&new, scores.to_json()).and_then(|()| fs::rename(&new, self.copy()));
+        let models: Vec<&Model> = scores.models().collect();
+        let kept = fs::write(&new, serde_json::to_vec(&models)?)
+            .and_then(|()| fs::rename(&new, self.copy()));
         if kept.is_err() {
             let _ = fs::remove_file(&new);
         }

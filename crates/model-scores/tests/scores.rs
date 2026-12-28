@@ -11,11 +11,11 @@ fn id(model: Option<&Model>) -> Option<&str> {
 }
 
 #[test]
-fn reads_the_two_scores() {
+fn reads_the_two_main_scores() {
     let scores = scores();
     let known = |id: &str| {
         let model = scores.find(id).unwrap();
-        (model.coding_agent, model.intelligence)
+        (model.coding_agent(), model.intelligence())
     };
     assert_eq!(known("anthropic/claude-opus-5.6"), (Some(60.0), Some(65.0)));
     assert_eq!(known("openai/gpt-6.1-sol"), (Some(52.0), None));
@@ -26,10 +26,39 @@ fn reads_the_two_scores() {
 }
 
 #[test]
+fn reads_all_that_tells_of_abilities() {
+    let scores = scores();
+    let opus = scores.find("anthropic/claude-opus-5.6").unwrap();
+    // The retired indexes are `null`, and openness is no ability.
+    let indexes = [
+        ("coding_agent", 60.0),
+        ("economics", 69.0),
+        ("engineering", 70.0),
+        ("finance_and_accounting", 70.0),
+        ("healthcare_and_medical", 70.0),
+        ("intelligence", 65.0),
+        ("legal", 69.0),
+        ("strategy_and_ops", 74.0),
+    ];
+    let known = opus.indexes.iter().map(|(name, score)| (&**name, *score));
+    assert!(known.eq(indexes), "{opus:?}");
+    assert_eq!(opus.elo["models"]["3d"], 1521.0);
+    assert_eq!(opus.faster_than_percent, None);
+    let older = scores.find("anthropic/claude-opus-5.5").unwrap();
+    assert_eq!(older.elo["models"]["3d"], 1422.0);
+    assert_eq!(older.elo["agents"]["androidnative"], 1370.0);
+}
+
+#[test]
 fn what_it_does_not_know_does_not_hurt() {
     let scores = scores();
     let odd = scores.find("odd/scores").unwrap();
-    assert_eq!((odd.coding_agent, odd.intelligence), (Some(7.0), None));
+    assert_eq!((odd.coding_agent(), odd.intelligence()), (Some(7.0), None));
+    let elo = odd
+        .elo
+        .iter()
+        .map(|(arena, elo)| (arena.as_str(), elo["smell"]));
+    assert!(elo.eq([("new", 1200.5)]), "{odd:?}");
     assert!(scores.find("odd/benchmarks").is_some());
     for no_list in ["[]", "{}", r#"{"data":[]}"#, r#"{"data":[1]}"#, "<html>"] {
         assert!(Scores::from_json(no_list.as_bytes()).is_err(), "{no_list}");
@@ -58,7 +87,7 @@ fn an_id_is_never_a_part_of_another() {
     let terra = Some("openai/gpt-6.1-terra");
     assert_eq!(id(scores.find("gpt-6.1-terra")), terra);
     let pro = scores.find("gpt-6.1-terra-pro").unwrap();
-    assert_eq!((pro.coding_agent, pro.intelligence), (None, None));
+    assert!(pro.indexes.is_empty() && pro.elo.is_empty());
     for other in [
         "gpt-6.1",
         "gpt-6.1-terra-healthcare",
@@ -125,5 +154,57 @@ fn a_name_with_a_version_can_lack_its_first_word() {
         "",
     ] {
         assert_eq!(named(other), None, "{other}");
+    }
+}
+
+/// A list in this order, and behind it `without` models that have no measurement.
+fn sorted(ids: &[&str], without: usize) -> Scores {
+    let ids = ids.iter().map(|id| (*id).to_owned());
+    // By the slug alone, the first of these two would come second.
+    let without = (0..without).map(|n| match n {
+        0 => "none/model-mini:batch".to_owned(),
+        1 => "none/model:batch".to_owned(),
+        n => format!("none/other-{n:03}"),
+    });
+    let entry = |id: String| {
+        let slug = id.split(':').next().unwrap_or_default();
+        format!(r#"{{"id": "{id}", "canonical_slug": "{slug}"}}"#)
+    };
+    let list: Vec<String> = ids.chain(without).map(entry).collect();
+    Scores::from_json(format!(r#"{{"data": [{}]}}"#, list.join(",")).as_bytes()).unwrap()
+}
+
+const BY_SPEED: [&str; 7] = [
+    "z-ai/glm-5.3:tee",
+    "openai/gpt-6.3-astra",
+    "~anthropic/claude-opus-latest",
+    "z-ai/glm-5.3",
+    "openai/gpt-5.6-sol",
+    "anthropic/claude-opus-5.6",
+    "anthropic/claude-opus-5",
+];
+
+#[test]
+fn the_order_tells_who_is_faster() {
+    let scores = sorted(&BY_SPEED, 20);
+    let speeds = scores.models().filter_map(|model| {
+        let percent = model.faster_than_percent?;
+        Some((model.id.as_str(), percent))
+    });
+    // The variant and the alias do not count, and the slowest looks like the first of those
+    // without a measurement.
+    assert!(speeds.eq([
+        ("openai/gpt-6.3-astra", 100),
+        ("z-ai/glm-5.3", 66),
+        ("openai/gpt-5.6-sol", 33),
+        ("anthropic/claude-opus-5.6", 0),
+    ]));
+}
+
+#[test]
+fn an_order_that_does_not_tell_who_was_measured_is_none() {
+    for (ids, without) in [(&BY_SPEED[..], 0), (&BY_SPEED[..], 9), (&[], 30)] {
+        let scores = sorted(ids, without);
+        assert!(scores.models().all(|m| m.faster_than_percent.is_none()));
     }
 }

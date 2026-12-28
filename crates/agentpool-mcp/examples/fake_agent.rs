@@ -48,12 +48,20 @@ fn idle(session: &str, reason: &str) {
 }
 
 fn options(model: &str, mode: &str) -> Value {
-    let select = |id: &str, current: &str, values: [&str; 2]| {
+    let select = |id: &str, current: &str, values: &[&str]| {
+        let options = values.iter();
+        let options: Vec<Value> = options
+            .map(|value| json!({ "value": value, "name": value }))
+            .collect();
         json!({
             "configId": id, "name": id, "category": id, "type": "select", "currentValue": current,
-            "options": values.map(|value| json!({ "value": value, "name": value })),
+            "options": options,
         })
     };
+    let mut models = vec!["small", "large"];
+    if std::env::args().nth(1).as_deref() == Some("many") {
+        models.extend(["3", "4", "5", "6", "7", "8", "9", "10", "11"]);
+    }
     // More than anyone wants to read at once.
     let voices: Vec<Value> = (1..=120)
         .map(|n| {
@@ -62,8 +70,8 @@ fn options(model: &str, mode: &str) -> Value {
         })
         .collect();
     json!([
-        select("model", model, ["small", "large"]),
-        select("mode", mode, ["edit", "read-only"]),
+        select("model", model, &models),
+        select("mode", mode, &["edit", "read-only"]),
         {
             "configId": "voice", "name": "Voice", "type": "select", "currentValue": "voice-1",
             "options": voices,

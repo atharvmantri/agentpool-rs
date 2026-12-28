@@ -1,6 +1,6 @@
 //! The MCP side: `agent_info` and `ask_agent`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use rmcp::service::{Peer, RequestContext, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler, schemars};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::agent::{Agent, Answer, Prompt, User, category_name};
@@ -35,6 +35,8 @@ const TASK_POLL_MS: u64 = 1000;
 const PAGE_SIZE: usize = 50;
 /// Some descriptions are whole prompts.
 const MAX_DESCRIPTION: usize = 200;
+/// Up to so many models are shown with all their scores.
+const FEW: usize = 10;
 
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
@@ -47,12 +49,13 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
 struct AgentInfo {
     /// Leave it out to see which agents there are. With it (ID or name): only this one, with the
     /// descriptions of its option values, what is known of its models (content they accept,
-    /// context, API prices, benchmark scores) and all it says of itself: version, logins,
+    /// context, API prices, benchmark scores, speed) and all it says of itself: version, logins,
     /// capabilities and extensions (`_meta`).
     agent: Option<String>,
     /// Only the option values that have all these words in their ID, name, description or the
     /// content they accept, e.g. "deepseek free" or "gemini video". Also without `agent`, to see
-    /// who has a model.
+    /// who has a model. Up to 10 models of an agent are shown with all their scores, not only the
+    /// main ones.
     search: Option<String>,
     /// Long lists come in pages, from 1. An agent with more values says its `next_page`.
     page: Option<usize>,
@@ -68,6 +71,8 @@ struct Selection {
     /// Only for the details.
     catalog: Option<Arc<Catalog>>,
     scores: Option<Arc<Scores>>,
+    /// What has to be said once about the values shown.
+    notes: Arc<std::sync::Mutex<BTreeSet<&'static str>>>,
 }
 
 impl Selection {
@@ -83,11 +88,19 @@ impl Selection {
         is_model.then(|| models::find(catalog, &choice.value, &choice.name))?
     }
 
-    /// The benchmark scores of a value of `option`.
-    fn scores(&self, option: &ConfigOptionUi, choice: &ConfigSelectOption) -> Option<Value> {
+    /// What a value of `option` can do; `all` that is known of it, or only the main things.
+    fn abilities(
+        &self,
+        option: &ConfigOptionUi,
+        choice: &ConfigSelectOption,
+        all: bool,
+    ) -> Option<Map<String, Value>> {
         let scores = self.scores.as_deref()?;
-        let is_model = option.category == ConfigCategoryUi::Model;
-        is_model.then(|| models::scores(scores, &choice.value, &choice.name))?
+        if option.category != ConfigCategoryUi::Model {
+            return None;
+        }
+        let mut notes = self.notes.lock().ok()?;
+        models::abilities(scores, (&choice.value, &choice.name), all, &mut notes)
     }
 
     fn has(&self, choice: &ConfigSelectOption, model: Option<&Model>) -> bool {
@@ -216,7 +229,9 @@ impl Agents {
             detailed,
             catalog,
             scores,
+            notes: Arc::default(),
         };
+        let notes = Arc::clone(&selection.notes);
         let cwd = std::env::current_dir().context("no working directory")?;
         let mut described = tokio::task::JoinSet::new();
         let count = profiles.len();
@@ -267,8 +282,10 @@ impl Agents {
             agents[index] = entry;
         }
         let mut list = json!({ "agents": agents });
-        if has_scores(&list) {
-            list["scores_from"] = json!(models::SCORES_FROM);
+        if let Ok(notes) = notes.lock()
+            && !notes.is_empty()
+        {
+            list["about_models"] = json!(*notes);
         }
         Ok(list)
     }
@@ -300,16 +317,6 @@ impl Agents {
         };
         agent.ask(prompt, user).await
     }
-}
-
-/// Whether a value in the list of agents is shown with scores.
-fn has_scores(list: &Value) -> bool {
-    fn all<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
-        value[key].as_array().into_iter().flatten()
-    }
-    let options = all(list, "agents").flat_map(|agent| all(agent, "options"));
-    let mut values = options.flat_map(|option| all(option, "values"));
-    values.any(|value| value.get("scores").is_some())
 }
 
 /// The kinds of content the agent takes in a prompt. It says so for itself, not for each model.
@@ -354,10 +361,11 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
                 .collect();
             let start = selection.page.saturating_mul(PAGE_SIZE);
             let page = found.iter().skip(start).take(PAGE_SIZE);
+            let few = page.len() <= FEW;
             let page: Vec<Value> = page
                 .map(|(choice, model)| {
-                    let scores = selection.scores(option, choice);
-                    describe_choice(choice, *model, scores, selection.detailed)
+                    let abilities = selection.abilities(option, choice, few);
+                    describe_choice(choice, *model, abilities, selection.detailed)
                 })
                 .collect();
             if page.is_empty() && !selection.is_all() {
@@ -377,7 +385,7 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
 fn describe_choice(
     choice: &ConfigSelectOption,
     model: Option<&Model>,
-    scores: Option<Value>,
+    abilities: Option<Map<String, Value>>,
     detailed: bool,
 ) -> Value {
     let mut entry = json!({ "value": choice.value });
@@ -393,13 +401,11 @@ fn describe_choice(
         }
         entry["description"] = json!(short);
     }
-    if let (Some(entry), Some(Value::Object(about))) =
-        (entry.as_object_mut(), model.map(models::describe))
-    {
-        entry.extend(about);
-    }
-    if let Some(scores) = scores {
-        entry["scores"] = scores;
+    if let Some(entry) = entry.as_object_mut() {
+        if let Some(Value::Object(about)) = model.map(models::describe) {
+            entry.extend(about);
+        }
+        entry.extend(abilities.unwrap_or_default());
     }
     if entry.as_object().is_some_and(|entry| entry.len() == 1) {
         return json!(choice.value);

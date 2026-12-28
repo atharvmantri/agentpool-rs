@@ -41,6 +41,7 @@ impl Client {
             profile("v1", example("fake_v1_agent"), &[]),
             profile("v1-echo", example("fake_v1_agent"), &["echo"]),
             profile("broken", folder.path().join("missing"), &[]),
+            profile("many", example("fake_agent"), &["many"]),
         ] });
         std::fs::write(&profiles, agents.to_string()).unwrap();
         // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -55,10 +56,12 @@ impl Client {
             },
         } } } });
         std::fs::write(models.join("models-dev.txt"), format!("\n{catalog}")).unwrap();
-        let scores = json!({ "data": [{ "id": "maker/large", "name": "Maker: Large", "benchmarks": {
-            "artificial_analysis": { "coding_agent_index": 60, "intelligence_index": null },
-        } }, { "id": "maker/small", "name": "Maker: Small" }] });
-        std::fs::write(models.join("model-scores.json"), scores.to_string()).unwrap();
+        let benchmarks = json!([
+            { "id": "maker/large", "name": "Maker: Large", "indexes": { "coding_agent": 60, "legal": 7.5 },
+              "elo": { "agents": { "webapps": 1200.4 } }, "faster_than_percent": 75 },
+            { "id": "maker/small", "name": "Maker: Small", "indexes": {}, "elo": {} },
+        ]);
+        std::fs::write(models.join("model-benchmarks.json"), benchmarks.to_string()).unwrap();
 
         let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"))
             .arg("--agents")
@@ -181,7 +184,7 @@ fn lists_models_modes_and_quota_and_says_what_is_broken() {
     let mut client = Client::with_tasks();
     let (text, _) = texts(&client.call("agent_info", json!({})));
     let list: Value = serde_json::from_str(&text).unwrap();
-    let [fake, v1, v1_echo, broken] = list["agents"].as_array().unwrap().as_slice() else {
+    let [fake, v1, v1_echo, broken, _] = list["agents"].as_array().unwrap().as_slice() else {
         panic!("{list}");
     };
     assert_eq!(fake["id"], "fake");
@@ -255,24 +258,41 @@ fn models_are_described_with_what_the_catalog_knows() {
     let mut models = |arguments: Value| {
         let (text, _) = texts(&client.call("agent_info", arguments));
         let list: Value = serde_json::from_str(&text).unwrap();
+        // What is said about the values belongs to those that are shown.
+        let notes = list["about_models"].to_string();
+        let agents = list["agents"].to_string();
+        for (source, value) in [
+            ("Artificial Analysis", "scores"),
+            ("Design Arena", "design_arena_elo"),
+            ("a subscription", "faster_than_percent"),
+        ] {
+            assert_eq!(notes.contains(source), agents.contains(value), "{list}");
+        }
         let values = list["agents"][0]["options"][0]["values"].clone();
-        // Who measured the scores is said wherever there are some.
-        let source = list["scores_from"].as_str().unwrap_or_default();
-        let has_scores = values.to_string().contains("scores");
-        assert_eq!(source.contains("Artificial Analysis"), has_scores, "{list}");
-        values
+        (values, notes.contains("more scores"))
     };
-    let large = json!({
+    let mut large = json!({
         "value": "large", "description": "Sees everything", "accepts": ["text", "video"],
         "context": 1000, "api_usd_per_mtok": {
             "input": 3.0, "output": 15.5,
             "long_context": [{ "over_tokens": 500, "input": 6.0, "output": 20.0 }],
         },
-        "scores": { "coding_agent": 60.0 },
+        "scores": { "coding_agent": 60, "legal": 7.5 },
+        "design_arena_elo": { "agents": { "webapps": 1200 } }, "faster_than_percent": 75,
     });
-    assert_eq!(models(json!({ "agent": "fake" })), json!(["small", large]));
-    assert_eq!(models(json!({ "search": "video" })), json!([large]));
-    assert_eq!(models(json!({})), json!(["small", "large"]));
+    let all = models(json!({ "agent": "fake" }));
+    assert_eq!(all, (json!(["small", large]), false));
+    assert_eq!(
+        models(json!({ "search": "video" })),
+        (json!([large]), false)
+    );
+    assert_eq!(models(json!({})), (json!(["small", "large"]), false));
+
+    // Among many models only the main things.
+    large["scores"] = json!({ "coding_agent": 60 });
+    large.as_object_mut().unwrap().remove("design_arena_elo");
+    let (values, more) = models(json!({ "agent": "many" }));
+    assert_eq!((&values[1], more), (&large, true));
 }
 
 #[test]
