@@ -129,12 +129,6 @@ Looked at in the code (2026-12-28):
 2. Events, `onQuestion`.
 3. Docs page with tested examples; the comparison below.
 
-### Is it worth it
-
-Three real tasks, each once with a script and once without: several models and a vote; build, review, fix until the review is
-clean; wait for something that takes long, then act. Compared: tokens, time, and whether agents write it right at the
-first try. A client with code mode of its own can do the first two itself, so the third counts most.
-
 ### Decided while building
 
 - **One new tool.** Listing and cancelling are in `running_prompts` and `cancel_prompt`: an agent that wants to know what runs
