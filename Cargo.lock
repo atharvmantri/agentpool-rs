@@ -129,6 +129,7 @@ dependencies = [
  "agentpool-core",
  "anyhow",
  "async-channel",
+ "chrono",
  "model-scores",
  "models-dev",
  "rmcp",

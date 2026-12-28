@@ -8,6 +8,8 @@ profiles of the agentpool-rs app.
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
+| `running_prompts` | the prompts that agents work on right now, and the agents that have a process |
+| `cancel_prompt` | cancels one of them, marked as destructive |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
 
 There are no roles and no built-in prompts: the caller writes the prompt.
@@ -119,8 +121,33 @@ An agent that is turned off, in the app or with `set_agent_enabled`, has `"disab
 It is not offered; `agent_info` only names it under `turned_off`. The app reads the file when it starts,
 and writes its own state when something changes there: turn agents on and off in the app while it runs.
 
-An agent starts when it is first needed and runs until the client ends the server. A turn that is
-still running then ends too.
+An agent starts when it is first needed. If it was not used for 10 minutes, it ends and starts again when
+it is needed; `--idle SECONDS` changes that time, and with `--idle 0` it runs until the client ends the
+server. A turn that is still running then ends too.
+
+That an agent has ended does not show: a `session` is opened again in its folder, with the `meta` it
+was started with and the options that were set. The same goes for an agent that crashed or whose
+profile was changed. An agent that can't open earlier sessions (some that speak ACP v1) keeps its
+process once it was asked something.
+
+## Running prompts
+
+`running_prompts` shows what is going on, oldest first:
+
+```json
+{
+  "prompts": [{
+    "agent": "codex", "session": "01a2b3", "client": "claude-code", "cwd": "/home/me/project",
+    "since": "2026-12-28T14:03:11+01:00", "seconds": 312, "waits_for_answer": true,
+    "prompt": "Review the last commit. Look for races and for…"
+  }],
+  "agents": [{"id": "codex"}, {"id": "gemini", "idle_seconds": 95}]
+}
+```
+
+`waits_for_answer` means that the agent has asked the client's user something. A prompt without a
+`session` is still being started. `cancel_prompt` takes the `agent` and the `session`; whoever asked
+gets an error that says so, and can go on in the session.
 
 ## Limits
 

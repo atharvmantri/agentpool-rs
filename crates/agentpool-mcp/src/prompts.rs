@@ -1,0 +1,179 @@
+//! The prompts running now, of all clients: who asked, where, and a way to cancel them.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use chrono::{DateTime, Local, SecondsFormat};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::agent::User;
+use crate::questions::Question;
+
+/// So much of a prompt is shown.
+const START: usize = 100;
+
+#[derive(Default)]
+pub struct Prompts {
+    running: Mutex<(u64, BTreeMap<u64, Entry>)>,
+}
+
+struct Entry {
+    agent: String,
+    /// `None` until it is open.
+    session: Option<String>,
+    client: Option<String>,
+    cwd: PathBuf,
+    since: DateTime<Local>,
+    started: Instant,
+    waits: bool,
+    start: String,
+    cancel: Arc<Notify>,
+}
+
+impl Prompts {
+    /// List a prompt of `client` for `agent`, whose questions go to `user`.
+    pub fn add<'a, U>(
+        &'a self,
+        agent: String,
+        client: Option<String>,
+        cwd: PathBuf,
+        prompt: &str,
+        user: &'a U,
+    ) -> Listed<'a, U> {
+        let cancel = Arc::new(Notify::new());
+        let entry = Entry {
+            agent,
+            session: None,
+            client,
+            cwd,
+            since: Local::now(),
+            started: Instant::now(),
+            waits: false,
+            start: start_of(prompt),
+            cancel: Arc::clone(&cancel),
+        };
+        let mut running = self.lock();
+        running.0 += 1;
+        let id = running.0;
+        running.1.insert(id, entry);
+        Listed {
+            prompts: self,
+            id,
+            cancel,
+            user,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<u64, Entry>)> {
+        self.running.lock().expect("running prompts")
+    }
+
+    /// Oldest first.
+    pub fn describe(&self) -> Vec<Value> {
+        let running = self.lock();
+        let entries = running.1.values().map(|entry| {
+            let mut about = json!({
+                "agent": entry.agent,
+                "cwd": entry.cwd,
+                "since": entry.since.to_rfc3339_opts(SecondsFormat::Secs, false),
+                "seconds": entry.started.elapsed().as_secs(),
+                "prompt": entry.start,
+            });
+            if let Some(session) = &entry.session {
+                about["session"] = json!(session);
+            }
+            if let Some(client) = &entry.client {
+                about["client"] = json!(client);
+            }
+            if entry.waits {
+                about["waits_for_answer"] = json!(true);
+            }
+            about
+        });
+        entries.collect()
+    }
+
+    /// Whether there was one.
+    pub fn cancel(&self, agent: &str, session: &str) -> bool {
+        let running = self.lock();
+        let mut entries = running.1.values();
+        let found =
+            entries.find(|entry| entry.agent == agent && entry.session.as_deref() == Some(session));
+        if let Some(entry) = found {
+            entry.cancel.notify_one();
+        }
+        found.is_some()
+    }
+}
+
+/// One line without the rest.
+fn start_of(prompt: &str) -> String {
+    let words: Vec<&str> = prompt.split_whitespace().collect();
+    let line = words.join(" ");
+    let mut start: String = line.chars().take(START).collect();
+    if start.len() < line.len() {
+        start.push('…');
+    }
+    start
+}
+
+/// A running prompt and its user. Dropped, it is no longer listed.
+pub struct Listed<'a, U> {
+    prompts: &'a Prompts,
+    id: u64,
+    cancel: Arc<Notify>,
+    user: &'a U,
+}
+
+impl<U> Listed<'_, U> {
+    /// Returns when somebody cancels it.
+    pub async fn cancelled(&self) {
+        self.cancel.notified().await;
+    }
+
+    pub fn session(&self) -> Option<String> {
+        self.prompts.lock().1.get(&self.id)?.session.clone()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Entry)) {
+        if let Some(entry) = self.prompts.lock().1.get_mut(&self.id) {
+            change(entry);
+        }
+    }
+}
+
+impl<U> Drop for Listed<'_, U> {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.prompts.running.lock() {
+            running.1.remove(&self.id);
+        }
+    }
+}
+
+/// Marks a prompt as waiting, also when the agent takes its question back.
+struct Waiting<'a, 'b, U>(&'a Listed<'b, U>);
+
+impl<U> Drop for Waiting<'_, '_, U> {
+    fn drop(&mut self) {
+        self.0.change(|entry| entry.waits = false);
+    }
+}
+
+impl<U: User> User for Listed<'_, U> {
+    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+        self.change(|entry| entry.waits = true);
+        let _waiting = Waiting(self);
+        self.user.ask(agent, question).await
+    }
+
+    fn progress(&self, message: &str) {
+        self.user.progress(message);
+    }
+
+    fn session(&self, session: &str) {
+        self.change(|entry| entry.session = Some(session.to_owned()));
+    }
+}

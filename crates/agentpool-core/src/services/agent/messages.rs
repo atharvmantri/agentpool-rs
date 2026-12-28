@@ -966,6 +966,8 @@ pub struct SessionCursorUi {
 pub struct SessionCapabilitiesInfo {
     pub can_delete_session: bool,
     pub can_fork_session: bool,
+    /// ACP v2 agents open earlier sessions; not every v1 agent does.
+    pub can_resume_session: bool,
     pub can_set_title: bool,
     pub can_archive_session: bool,
     pub can_session_status: bool,

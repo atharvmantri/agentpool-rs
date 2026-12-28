@@ -1,8 +1,9 @@
-//! The MCP side: `agent_info` and `ask_agent`.
+//! The MCP side: the tools and what they do with the agents.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
@@ -21,14 +22,19 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
-use crate::agent::{Agent, Answer, Offer, Prompt, User, category_name, find_option};
+use crate::agent::{
+    Agent, Answer, InUse, Offer, Prompt, Sessions, User, category_name, find_option,
+};
 use crate::models::{self, Models};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
+use crate::prompts::Prompts;
 use crate::questions::Question;
 
 const AGENT_INFO: &str = "agent_info";
 const ASK_AGENT: &str = "ask_agent";
 const SET_ENABLED: &str = "set_agent_enabled";
+const RUNNING_PROMPTS: &str = "running_prompts";
+const CANCEL_PROMPT: &str = "cancel_prompt";
 
 /// A result stays readable for a day after the call, and so does a question.
 const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -77,6 +83,18 @@ struct SetEnabled {
     /// The agent's ID or name.
     agent: String,
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RunningPrompts {}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CancelPrompt {
+    /// The agent's ID or name.
+    agent: String,
+    session: String,
 }
 
 /// The option values a call asks for.
@@ -165,19 +183,50 @@ struct AskAgent {
     meta: Option<Map<String, Value>>,
 }
 
-/// The agents of a profile file, started when they are needed and kept running.
+/// The agents of a profile file, started when they are needed and ended when they are not used for
+/// a while.
 pub struct Agents {
     profiles: PathBuf,
     running: Mutex<HashMap<String, Arc<Agent>>>,
+    /// By agent, whether it runs or not.
+    sessions: std::sync::Mutex<HashMap<String, Sessions>>,
+    prompts: Prompts,
     models: Models,
 }
 
 impl Agents {
-    pub fn new(profiles: PathBuf) -> Self {
-        Self {
+    /// With an `idle` time of 0, agents run until the server ends.
+    pub fn start(profiles: PathBuf, idle: Duration) -> Arc<Self> {
+        let agents = Arc::new(Self {
             profiles,
             running: Mutex::default(),
+            sessions: std::sync::Mutex::default(),
+            prompts: Prompts::default(),
             models: Models::default(),
+        });
+        if !idle.is_zero() {
+            tokio::spawn(Self::end_idle(Arc::downgrade(&agents), idle));
+        }
+        agents
+    }
+
+    /// End agents that nobody has used for `idle`. Their sessions are opened again when asked for.
+    async fn end_idle(agents: Weak<Self>, idle: Duration) {
+        let pause = (idle / 4).clamp(Duration::from_millis(10), Duration::from_secs(30));
+        loop {
+            tokio::time::sleep(pause).await;
+            let Some(agents) = agents.upgrade() else {
+                return;
+            };
+            // Whoever wants an agent gets it under this lock: either it is counted here, or the
+            // agent is gone from the map and another one is started.
+            let mut running = agents.running.lock().await;
+            let idle = running.extract_if(|_, agent| {
+                Arc::strong_count(agent) == 1 && agent.unused_for() >= idle && agent.is_idle()
+            });
+            let idle: Vec<_> = idle.map(|(_, agent)| agent).collect();
+            drop(running);
+            shut_down(idle).await;
         }
     }
 
@@ -222,7 +271,7 @@ impl Agents {
     }
 
     /// The running agent of `profile`; started (again) if there is none or its profile changed.
-    async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<Arc<Agent>> {
+    async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<InUse> {
         let mut running = self.running.lock().await;
         // It may have been turned off since `profile` was read.
         self.find(&profile.id)?;
@@ -230,21 +279,50 @@ impl Agents {
             && !agent.is_over()
             && *agent.profile() == profile
         {
-            return Ok(Arc::clone(agent));
+            return Ok(InUse::new(agent));
         }
         let id = profile.id.clone();
-        let agent = Arc::new(Agent::start(profile, cwd).await?);
-        running.insert(id, Arc::clone(&agent));
-        Ok(agent)
+        let sessions = {
+            let mut sessions = self.sessions.lock().expect("sessions");
+            sessions.entry(id.clone()).or_default().clone()
+        };
+        let agent = Arc::new(Agent::start(profile, cwd, sessions).await?);
+        let in_use = InUse::new(&agent);
+        running.insert(id, agent);
+        Ok(in_use)
     }
 
     async fn shut_down(&self) {
-        let agents: Vec<_> = self.running.lock().await.drain().collect();
-        let mut ending = tokio::task::JoinSet::new();
-        for (_, agent) in agents {
-            ending.spawn(async move { agent.shut_down().await });
+        let agents = std::mem::take(&mut *self.running.lock().await);
+        shut_down(agents.into_values()).await;
+    }
+
+    /// What is going on, of all clients.
+    async fn overview(&self) -> Value {
+        let running = self.running.lock().await;
+        let mut agents: Vec<_> = running.iter().filter(|(_, a)| a.has_process()).collect();
+        agents.sort_by_key(|(id, _)| *id);
+        let agents: Vec<Value> = agents
+            .into_iter()
+            .map(|(id, agent)| {
+                let mut about = json!({ "id": id });
+                if Arc::strong_count(agent) == 1 {
+                    about["idle_seconds"] = json!(agent.unused_for().as_secs());
+                }
+                about
+            })
+            .collect();
+        json!({ "prompts": self.prompts.describe(), "agents": agents })
+    }
+
+    fn cancel(&self, request: &CancelPrompt) -> Result<String> {
+        let CancelPrompt { agent, session } = request;
+        // Its profile can be gone while it still works.
+        let id = find_profile(&self.store(), agent).map_or_else(|_| agent.clone(), |p| p.id);
+        if !self.prompts.cancel(&id, session) {
+            bail!("No prompt runs in the session `{session}` of `{id}`, see `{RUNNING_PROMPTS}`.");
         }
-        while ending.join_next().await.is_some() {}
+        Ok(format!("Cancelled the prompt of `{id}` in `{session}`."))
     }
 
     /// What `profiles` offer in `cwd`, all asked at once, in the same order.
@@ -450,7 +528,12 @@ impl Agents {
     }
 
     /// The answer, and who was picked for it.
-    async fn ask(&self, request: AskAgent, user: &impl User) -> Result<(Answer, Option<String>)> {
+    async fn ask(
+        &self,
+        request: AskAgent,
+        client: Option<String>,
+        user: &impl User,
+    ) -> Result<(Answer, Option<String>)> {
         let profiles = match (&request.agent, &request.pick) {
             (Some(agent), None) => vec![self.find(agent)?],
             (None, Some(pick)) => {
@@ -484,7 +567,7 @@ impl Agents {
         }
         let mut options = request.options;
         let mut choice = None;
-        let agent = if let Some(pick) = &request.pick {
+        let (profile, picked) = if let Some(pick) = &request.pick {
             let made = self.choose(pick, profiles, &request.cwd).await?;
             // The option has an ID of the agent's own, which the caller can name too.
             if let Some(id) = made.model_option().filter(|id| options.contains_key(*id)) {
@@ -494,11 +577,13 @@ impl Agents {
             let agent = made.agent().context("the picked agent is gone")?;
             user.progress(&format!("Picked {}", made.best()));
             choice = Some(made);
-            agent
+            (agent.profile().clone(), Some(agent))
         } else {
-            let profile = profiles.into_iter().next().context("no agent")?;
-            self.running(profile, &request.cwd).await?
+            (profiles.into_iter().next().context("no agent")?, None)
         };
+        let cwd = request.cwd.clone();
+        let prompts = &self.prompts;
+        let user = prompts.add(profile.id.clone(), client, cwd, &request.prompt, user);
         let prompt = Prompt {
             text: request.prompt,
             files,
@@ -507,7 +592,24 @@ impl Agents {
             options,
             meta: request.meta,
         };
-        let answer = agent.ask(prompt, user).await;
+        let asking = async {
+            let agent = match picked {
+                Some(agent) => agent,
+                None => self.running(profile, &prompt.cwd).await?,
+            };
+            agent.ask(prompt, &user).await
+        };
+        let answer = tokio::select! {
+            biased;
+            () = user.cancelled() => {
+                let session = user.session().unwrap_or_default();
+                Err(anyhow!(
+                    "The prompt was cancelled with `{CANCEL_PROMPT}`. Its session `{session}` can \
+                     still be asked."
+                ))
+            }
+            answer = asking => answer,
+        };
         match choice {
             Some(choice) => {
                 let answer = answer.with_context(|| format!("Picked {}", choice.best()))?;
@@ -516,6 +618,14 @@ impl Agents {
             None => Ok((answer?, None)),
         }
     }
+}
+
+async fn shut_down(agents: impl IntoIterator<Item = Arc<Agent>>) {
+    let mut ending = tokio::task::JoinSet::new();
+    for agent in agents {
+        ending.spawn(async move { agent.shut_down().await });
+    }
+    while ending.join_next().await.is_some() {}
 }
 
 /// By ID, or else by name, also if it is turned off. Of two with the same name, the one that is
@@ -540,7 +650,7 @@ fn is_remote(profile: &AgentProfile) -> bool {
 struct Asked {
     profile: AgentProfile,
     /// `None` if it could not be started.
-    agent: Option<Arc<Agent>>,
+    agent: Option<InUse>,
     offer: Result<Offer>,
 }
 
@@ -564,7 +674,7 @@ impl Choice {
         asked.find(|asked| asked.profile.id == self.best().agent)
     }
 
-    fn agent(&self) -> Option<Arc<Agent>> {
+    fn agent(&self) -> Option<InUse> {
         self.asked()?.agent.clone()
     }
 
@@ -896,9 +1006,9 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(agents: Agents) -> Self {
+    pub fn new(agents: Arc<Agents>) -> Self {
         Self {
-            agents: Arc::new(agents),
+            agents,
             tasks: TaskManager::new(),
         }
     }
@@ -968,9 +1078,25 @@ impl ServerHandler for Server {
                 .destructive(true)
                 .idempotent(true),
         );
+        let running = Tool::new(
+            RUNNING_PROMPTS,
+            "The prompts that agents work on right now, with the client they came from, and the \
+             agents that have a process. One with `waits_for_answer` waits for its user.",
+            schema_for_type::<RunningPrompts>(),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true));
+        let cancel = Tool::new(
+            CANCEL_PROMPT,
+            "Cancel one of the `running_prompts`, whoever asked it. What the agent has done so far \
+             stays, and so does the session.",
+            schema_for_type::<CancelPrompt>(),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
         Ok(ListToolsResult::with_all_items(vec![
             list,
             ask,
+            running,
+            cancel,
             set_enabled,
         ]))
     }
@@ -990,8 +1116,17 @@ impl ServerHandler for Server {
                 let request: SetEnabled = arguments(request.arguments)?;
                 Ok(text_result(self.agents.set_enabled(request).await).into())
             }
+            RUNNING_PROMPTS => {
+                let RunningPrompts {} = arguments(request.arguments)?;
+                Ok(text_result(Ok(self.agents.overview().await.to_string())).into())
+            }
+            CANCEL_PROMPT => {
+                let request: CancelPrompt = arguments(request.arguments)?;
+                Ok(text_result(self.agents.cancel(&request)).into())
+            }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;
+                let name = context.client_info().map(|client| client.name);
                 let capabilities = context.client_capabilities().unwrap_or_default();
                 let supports_tasks = capabilities.supports_tasks();
                 let client = move |way: Way| match capabilities.elicitation {
@@ -1008,7 +1143,7 @@ impl ServerHandler for Server {
                         () = context.ct.cancelled() => {
                             Err(ErrorData::internal_error("cancelled", None))
                         }
-                        answer = self.agents.ask(ask, &client) => Ok(answer_result(answer).into()),
+                        answer = self.agents.ask(ask, name, &client) => Ok(answer_result(answer).into()),
                     };
                 }
                 let agents = Arc::clone(&self.agents);
@@ -1021,7 +1156,7 @@ impl ServerHandler for Server {
                         tokio::select! {
                             biased;
                             () = task.cancelled() => Err(TaskExit::Cancelled),
-                            answer = agents.ask(ask, &client) => Ok(answer_result(answer)),
+                            answer = agents.ask(ask, name, &client) => Ok(answer_result(answer)),
                         }
                     })
                 });

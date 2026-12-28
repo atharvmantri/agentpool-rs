@@ -20,6 +20,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 
 use super::generate_idempotency_key;
+pub(super) use translate::cannot_resume;
 use translate::{Abilities, Object, Options, field, object};
 
 /// A transport to an agent of either version, seen by the client as one to a v2 agent.

@@ -150,6 +150,7 @@ fn demo_capabilities() -> SessionCapabilitiesInfo {
     SessionCapabilitiesInfo {
         can_delete_session: true,
         can_fork_session: true,
+        can_resume_session: true,
         can_set_title: true,
         can_archive_session: true,
         can_session_status: true,

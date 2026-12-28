@@ -77,6 +77,14 @@ impl Abilities {
     }
 }
 
+/// v2 has no word for an agent that can't open earlier sessions, as all of them have to.
+const CANNOT_RESUME: &str = "agentpool-rs/cannotResume";
+
+/// Whether the `_meta` of an agent's session capabilities says that it can't open earlier sessions.
+pub(in super::super) fn cannot_resume(meta: Option<&Object>) -> bool {
+    meta.is_some_and(|meta| meta.contains_key(CANNOT_RESUME))
+}
+
 /// Whether the answer to `initialize` is v1. Some v1 agents repeat the version they were asked for.
 pub(super) fn is_v1(result: &Value) -> bool {
     match field(result, "protocolVersion").and_then(Value::as_u64) {
@@ -157,6 +165,9 @@ pub(super) fn initialize_result(result: &Value) -> (Abilities, Value) {
     }
     if abilities.antigravity_prompt() {
         set_default(&mut session, "systemPrompt", json!({}));
+    }
+    if !abilities.session("resume") && !abilities.agent("loadSession") {
+        session.insert("_meta".into(), json!({ CANNOT_RESUME: true }));
     }
     // Without the method, the adapter asks a session of its own.
     session.insert("options".into(), json!({}));

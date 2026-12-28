@@ -1,5 +1,6 @@
 //! The ACP v1 counterpart of `fake_agent`: a prompt is answered at the end of its turn, the model
-//! and mode are lists beside the options. With `echo` as argument it claims to speak v2.
+//! and mode are lists beside the options. With `echo` as argument it claims to speak v2, with
+//! `forgets` it can't open earlier sessions.
 //!
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled, `fail`
 //! fails, anything else is echoed.
@@ -102,7 +103,7 @@ fn main() {
                         "protocolVersion": version,
                         "agentInfo": { "name": "fake-v1", "version": "1" },
                         "agentCapabilities": {
-                            "loadSession": true,
+                            "loadSession": !std::env::args().any(|arg| arg == "forgets"),
                             "sessionCapabilities": { "delete": {} },
                         },
                     }),

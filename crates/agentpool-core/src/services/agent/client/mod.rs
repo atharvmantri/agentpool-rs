@@ -1508,6 +1508,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
             let capabilities = SessionCapabilitiesInfo {
                 can_delete_session: session_caps.delete.is_some(),
                 can_fork_session: session_caps.fork.is_some(),
+                can_resume_session: !v1_compat::cannot_resume(session_caps.meta.as_ref()),
                 can_set_title: session_caps.title.is_some(),
                 can_archive_session: session_caps.archive.is_some(),
                 can_session_status: session_caps.status.is_some(),

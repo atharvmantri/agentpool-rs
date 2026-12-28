@@ -28,6 +28,15 @@ fn example(name: &str) -> PathBuf {
 
 impl Client {
     fn new(capabilities: Value) -> Self {
+        Self::with_arguments(capabilities, &[])
+    }
+
+    /// A server that ends agents soon.
+    fn with_idle(seconds: &str) -> Self {
+        Self::with_arguments(can_all(), &["--idle", seconds])
+    }
+
+    fn with_arguments(capabilities: Value, arguments: &[&str]) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let profiles = folder.path().join("agents.json");
         let profile = |id: &str, command: PathBuf, args: &[&str]| {
@@ -47,6 +56,7 @@ impl Client {
             profile("many", example("fake_agent"), &["many"]),
             profile("quota", example("fake_agent"), &["quota"]),
             profile("in-session", example("fake_agent"), &["in-session"]),
+            profile("forgets", example("fake_v1_agent"), &["forgets"]),
         ] });
         std::fs::write(&profiles, agents.to_string()).unwrap();
         // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -71,6 +81,7 @@ impl Client {
         let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"))
             .arg("--agents")
             .arg(&profiles)
+            .args(arguments)
             .env("XDG_CACHE_HOME", folder.path())
             .env("LOCALAPPDATA", folder.path())
             .stdin(Stdio::piped())
@@ -97,10 +108,7 @@ impl Client {
 
     /// A client with background tasks whose user can be asked.
     fn with_tasks() -> Self {
-        Self::new(json!({
-            "elicitation": { "form": {} },
-            "extensions": { "io.modelcontextprotocol/tasks": {} },
-        }))
+        Self::new(can_all())
     }
 
     fn request(&mut self, method: &str, mut params: Value) -> Value {
@@ -160,12 +168,50 @@ impl Client {
         }
     }
 
+    /// The answer to a prompt that has to fail.
+    fn failure(&mut self, prompt: &str, more: Value) -> String {
+        let task = self.start(prompt, more);
+        let state = self.wait(&task);
+        assert_eq!(state["result"]["isError"], true, "{state}");
+        texts(&state["result"]).0
+    }
+
+    fn overview(&mut self) -> Value {
+        let (text, _) = texts(&self.call("running_prompts", json!({})));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// The overview once it is as wanted.
+    fn overview_when(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        let start = Instant::now();
+        loop {
+            let overview = self.overview();
+            if wanted(&overview) {
+                return overview;
+            }
+            assert!(start.elapsed() < PATIENCE, "{overview}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_for_end_of_agents(&mut self) {
+        self.overview_when(|overview| overview["agents"] == json!([]));
+    }
+
     fn finish(&mut self, prompt: &str, more: Value) -> (String, String) {
         let task = self.start(prompt, more);
         let state = self.wait(&task);
         assert_eq!(state["status"], "completed", "{state}");
         texts(&state["result"])
     }
+}
+
+/// What a client with background tasks and a user says of itself.
+fn can_all() -> Value {
+    json!({
+        "elicitation": { "form": {} },
+        "extensions": { "io.modelcontextprotocol/tasks": {} },
+    })
 }
 
 impl Drop for Client {
@@ -739,4 +785,136 @@ fn cancelling_a_v1_agent_leaves_the_session() {
             assert!(start.elapsed() < PATIENCE);
         }
     }
+}
+
+#[test]
+fn an_agent_that_is_not_used_ends_and_its_sessions_go_on() {
+    let mut client = Client::with_idle("0.2");
+    let meta = json!({ "fake": { "tools": ["Read"] } });
+    let options = json!({ "mode": "read-only", "model": "large" });
+    let first = client.finish("pid", json!({ "meta": meta, "options": options }));
+    assert_eq!(first.1, "session: session-1");
+    client.wait_for_end_of_agents();
+
+    let sub = client.folder.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    // The session is still that of its first folder.
+    let more = json!({ "session": "session-1", "cwd": sub });
+    let (answer, _) = client.finish("hello", more.clone());
+    assert_eq!(answer, "hello (prompt 2, large, read-only)");
+    client.wait_for_end_of_agents();
+    let (answer, _) = client.finish("meta", more.clone());
+    assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), meta);
+    client.wait_for_end_of_agents();
+    assert_ne!(client.finish("pid", more.clone()).0, first.0);
+
+    client.wait_for_end_of_agents();
+    let mut other = more.clone();
+    other["meta"] = json!({});
+    let error = client.failure("hello", other);
+    assert!(
+        error.contains("only counts when a session is opened"),
+        "{error}"
+    );
+    let mut other = more;
+    other["options"] = json!({ "model": "small" });
+    let (answer, _) = client.finish("hello", other);
+    assert_eq!(answer, "hello (prompt 5, small, read-only)");
+}
+
+#[test]
+fn a_session_goes_on_after_a_crash_or_a_change_of_the_profile() {
+    let mut client = Client::with_tasks();
+    let options = json!({ "options": { "model": "large" } });
+    client.finish("hello", options);
+    // The caller has not set the mode, so it is the agent's to keep.
+    let more = json!({ "session": "session-1" });
+    client.failure("crash", more.clone());
+    let (answer, _) = client.finish("hello", more.clone());
+    assert_eq!(answer, "hello (prompt 3, large, edit)");
+
+    let set = json!({ "session": "session-1", "options": { "mode": "edit" } });
+    client.finish("careful", set);
+    let (pid, _) = client.finish("pid", more.clone());
+    let profiles = client.folder.path().join("agents.json");
+    let text = std::fs::read_to_string(&profiles).unwrap();
+    std::fs::write(&profiles, text.replace("The fake", "The changed")).unwrap();
+    assert_ne!(client.finish("pid", more.clone()).0, pid);
+    let (answer, _) = client.finish("hello", more);
+    assert_eq!(answer, "hello (prompt 7, large, read-only)");
+}
+
+#[test]
+fn an_agent_does_not_end_while_it_works() {
+    let mut client = Client::with_idle("0.1");
+    client.start("hang", json!({}));
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-1");
+    std::thread::sleep(Duration::from_millis(500));
+    let overview = client.overview();
+    assert_eq!(overview["prompts"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["agents"], json!([{ "id": "fake" }]));
+
+    let cancel = json!({ "agent": "The fake", "session": "session-1" });
+    client.call("cancel_prompt", cancel);
+    client.wait_for_end_of_agents();
+}
+
+#[test]
+fn an_agent_that_can_not_open_sessions_again_keeps_its_process() {
+    let mut client = Client::with_idle("0.1");
+    client.call("agent_info", json!({ "agent": "forgets" }));
+    client.wait_for_end_of_agents();
+    let more = json!({ "agent": "forgets" });
+    let (_, about) = client.finish("hello", more);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(client.overview()["agents"][0]["id"], "forgets");
+    let session = about.strip_prefix("session: ").unwrap();
+    let more = json!({ "agent": "forgets", "session": session });
+    let (answer, _) = client.finish("hello", more);
+    assert!(answer.starts_with("hello (prompt 2"), "{answer}");
+}
+
+#[test]
+fn running_prompts_are_listed_and_can_be_cancelled() {
+    let mut client = Client::with_tasks();
+    assert_eq!(client.overview(), json!({ "prompts": [], "agents": [] }));
+    let hang = client.start("hang", json!({}));
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-1");
+    client.start("permission", json!({}));
+    let mut overview =
+        client.overview_when(|overview| overview["prompts"][1]["waits_for_answer"] == true);
+    let first = overview["prompts"][0].as_object_mut().unwrap();
+    assert!(first.remove("seconds").unwrap().is_u64());
+    assert!(first.remove("since").unwrap().as_str().unwrap().len() >= 20);
+    let expected = json!({
+        "agent": "fake", "session": "session-1", "client": "test", "cwd": client.folder.path(),
+        "prompt": "hang",
+    });
+    assert_eq!(overview["prompts"][0], expected);
+    assert_eq!(overview["prompts"][1]["session"], "session-2");
+    assert_eq!(overview["agents"], json!([{ "id": "fake" }]));
+
+    let mut cancel = |session: &str| {
+        let cancel = json!({ "agent": "fake", "session": session });
+        texts(&client.call("cancel_prompt", cancel)).0
+    };
+    assert!(cancel("session-3").contains("see `running_prompts`"));
+    assert_eq!(
+        cancel("session-1"),
+        "Cancelled the prompt of `fake` in `session-1`."
+    );
+    let state = client.wait(&hang);
+    let (error, _) = texts(&state["result"]);
+    assert!(
+        error.contains("session `session-1` can still be asked"),
+        "{state}"
+    );
+    let cancelled = client.folder.path().join("cancelled");
+    let start = Instant::now();
+    while !cancelled.exists() {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let overview = client.overview();
+    assert_eq!(overview["prompts"].as_array().unwrap().len(), 1);
 }

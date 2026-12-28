@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentpool_core::delegation::extract_turn_outcome;
 use agentpool_core::secrets;
@@ -35,6 +35,27 @@ pub trait User: Sync {
     fn ask(&self, agent: &str, question: &Question) -> impl Future<Output = Option<Value>> + Send;
     /// What the agent does right now.
     fn progress(&self, message: &str);
+    /// The session the prompt runs in, once it is open.
+    fn session(&self, _session: &str) {}
+}
+
+/// What a session was opened with, to open it the same way in another process of the agent.
+#[derive(Clone, Default)]
+struct Opened {
+    cwd: PathBuf,
+    meta: Option<Map<String, Value>>,
+    /// The options that were set, by ID, with the values they had after the last turn.
+    options: Vec<(String, Value)>,
+}
+
+/// The sessions an agent was asked in. They outlive its process.
+#[derive(Clone, Default)]
+pub struct Sessions(Arc<Mutex<HashMap<String, Opened>>>);
+
+impl Sessions {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Opened>> {
+        self.0.lock().expect("sessions")
+    }
 }
 
 /// One prompt for an agent.
@@ -79,8 +100,38 @@ pub struct Agent {
     quota_needs_session: tokio::sync::Mutex<Option<bool>>,
 }
 
+/// An agent somebody uses: while there is one of these, the agent is not idle.
+#[derive(Clone)]
+pub struct InUse(Arc<Agent>);
+
+impl InUse {
+    pub fn new(agent: &Arc<Agent>) -> Self {
+        Self(Arc::clone(agent))
+    }
+}
+
+impl std::ops::Deref for InUse {
+    type Target = Arc<Agent>;
+
+    fn deref(&self) -> &Arc<Agent> {
+        &self.0
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.last_used = Instant::now();
+        }
+    }
+}
+
 struct State {
     conn: HeadlessConnection,
+    last_used: Instant,
+    known: Sessions,
+    /// Sessions that were opened again and may not have their options yet.
+    unset: HashSet<String>,
     /// Sessions asked for, by request.
     created: HashMap<u64, Result<String, String>>,
     requests: u64,
@@ -100,7 +151,7 @@ struct State {
 }
 
 enum Resume {
-    Waiting,
+    Waiting(Opened),
     Open,
     Failed(String),
 }
@@ -126,7 +177,8 @@ struct Turn {
 
 impl Agent {
     /// Start the agent of `profile`. Returns at once; its answers wait until it is up.
-    pub async fn start(profile: AgentProfile, cwd: &Path) -> Result<Self> {
+    /// `known` are the sessions of its earlier processes.
+    pub async fn start(profile: AgentProfile, cwd: &Path, known: Sessions) -> Result<Self> {
         let mut request = AgentRequest::Connect {
             target: profile.to_launch_target()?,
             cwd: cwd.to_path_buf(),
@@ -158,6 +210,9 @@ impl Agent {
 
         let state = Arc::new(Mutex::new(State {
             conn,
+            last_used: Instant::now(),
+            known,
+            unset: HashSet::new(),
             created: HashMap::new(),
             requests: 0,
             resumed: HashMap::new(),
@@ -217,6 +272,30 @@ impl Agent {
     /// Whether the agent has ended, or needs a login before it can be used.
     pub fn is_over(&self) -> bool {
         self.lock().over.is_some()
+    }
+
+    /// Whether its process still runs.
+    pub fn has_process(&self) -> bool {
+        !matches!(self.lock().conn.status, ConnectionStatus::Disconnected)
+    }
+
+    pub fn unused_for(&self) -> Duration {
+        self.lock().last_used.elapsed()
+    }
+
+    /// Whether the agent can be ended without anyone noticing.
+    pub fn is_idle(&self) -> bool {
+        let state = self.lock();
+        if state.over.is_some() {
+            return true;
+        }
+        let sessions = &state.conn.sessions;
+        if !state.turns.is_empty() || sessions.values().any(AcpThread::is_running) {
+            return false;
+        }
+        // Without a way to open them again, its sessions would be lost.
+        let was_asked = |session: &String| sessions.contains_key(session);
+        state.conn.capabilities.can_resume_session || !state.known.lock().keys().any(was_asked)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -367,7 +446,13 @@ impl Agent {
                 session
             }
             None => {
-                let session = self.create(&prompt.cwd, prompt.meta).await?;
+                let session = self.create(&prompt.cwd, prompt.meta.clone()).await?;
+                let opened = Opened {
+                    cwd: prompt.cwd,
+                    meta: prompt.meta,
+                    options: Vec::new(),
+                };
+                self.lock().known.lock().insert(session.clone(), opened);
                 for (key, value) in &self.profile.default_config_options {
                     // The app saved them for this agent: one that is gone is no reason to stop.
                     if !prompt.options.contains_key(key) {
@@ -378,7 +463,10 @@ impl Agent {
             }
         };
 
+        user.session(&session);
+
         let running = RunningTurn::claim(self, &session)?;
+        self.set_again(&session, &prompt.options).await?;
         // The model first: which modes and levels there are can depend on it.
         let mut options: Vec<_> = prompt.options.iter().collect();
         options.sort_by_key(|(key, _)| key.as_str() != "model");
@@ -499,13 +587,15 @@ impl Agent {
     ) -> Result<()> {
         {
             let mut state = self.lock();
+            let known = state.known.lock().get(session).cloned();
             let is_open = match state.resumed.get(session) {
                 Some(resume) => matches!(resume, Resume::Open),
                 None => state.thread(session).is_some(),
             };
-            // Another call may be opening it right now, with its own `meta` or none.
-            let is_opening = matches!(state.resumed.get(session), Some(Resume::Waiting));
-            if meta.is_some() && (is_open || is_opening) {
+            // Another call may be opening it right now, with its own `meta` or none. And one that
+            // only lost its process is open for the caller.
+            let is_opening = matches!(state.resumed.get(session), Some(Resume::Waiting(_)));
+            if meta.is_some() && (is_open || is_opening || known.is_some()) {
                 bail!(
                     "`meta` only counts when a session is opened, and `{session}` is open: \
                      leave it out, or start a new session."
@@ -515,12 +605,19 @@ impl Agent {
                 return Ok(());
             }
             match state.resumed.get(session) {
-                Some(Resume::Open | Resume::Waiting) => {}
+                Some(Resume::Open | Resume::Waiting(_)) => {}
                 None | Some(Resume::Failed(_)) => {
-                    state.resumed.insert(session.to_owned(), Resume::Waiting);
+                    let opened = known.unwrap_or_else(|| Opened {
+                        cwd: cwd.to_path_buf(),
+                        meta,
+                        options: Vec::new(),
+                    });
+                    let (cwd, meta) = (opened.cwd.clone(), opened.meta.clone());
+                    let waiting = Resume::Waiting(opened);
+                    state.resumed.insert(session.to_owned(), waiting);
                     state.conn.send(AgentRequest::ResumeSession {
                         session_id: session.to_owned(),
-                        cwd: cwd.to_path_buf(),
+                        cwd,
                         title: None,
                         cursor: None,
                         setup: SessionSetupOptions {
@@ -535,12 +632,44 @@ impl Agent {
             REQUEST_TIMEOUT,
             "open the session again",
             |state| match state.resumed.get(session)? {
-                Resume::Waiting => None,
+                Resume::Waiting(_) => None,
                 Resume::Open => Some(Ok(())),
                 Resume::Failed(error) => Some(Err(anyhow!("{error}"))),
             },
         )
         .await?
+    }
+
+    /// Set the options that `session` had in an earlier process, or else a restriction such as a
+    /// read-only mode would be gone. An error, unless `wanted` sets the option anyway.
+    async fn set_again(&self, session: &str, wanted: &BTreeMap<String, Value>) -> Result<()> {
+        let (options, replaced) = {
+            let state = self.lock();
+            if !state.unset.contains(session) {
+                return Ok(());
+            }
+            let options = state
+                .thread(session)
+                .map_or(&[][..], |t| t.config_options());
+            let id = |key: &str| find_option(options, key).map(|option| option.id.clone());
+            let replaced: HashSet<String> = wanted.keys().filter_map(|key| id(key)).collect();
+            let model = id("model");
+            let known = state.known.lock();
+            let mut set = known.get(session).map_or(Vec::new(), |s| s.options.clone());
+            set.sort_by_key(|(id, _)| Some(id) != model.as_ref());
+            (set, replaced)
+        };
+        for (id, value) in options {
+            if let Err(error) = self.set_option(session, &id, &value).await
+                && !replaced.contains(&id)
+            {
+                return Err(error.context(format!(
+                    "`{session}` was opened again, but not all its options could be set"
+                )));
+            }
+        }
+        self.lock().unset.remove(session);
+        Ok(())
     }
 
     /// Set a session option and wait until the agent has confirmed it. A turn must not run with
@@ -562,6 +691,7 @@ impl Agent {
             })?;
             let value = option_value(option, wanted)?;
             if is_set(option, wanted) {
+                state.keep_option(session, &option.id, wanted);
                 return Ok(());
             }
             state.errors.remove(session);
@@ -577,7 +707,11 @@ impl Agent {
                 return Some(Err(anyhow!("{key}: {error}")));
             }
             let option = find_option(state.thread(session)?.config_options(), &id)?;
-            is_set(option, wanted).then_some(Ok(()))
+            if !is_set(option, wanted) {
+                return None;
+            }
+            state.keep_option(session, &id, wanted);
+            Some(Ok(()))
         })
         .await?
     }
@@ -640,6 +774,7 @@ impl Drop for RunningTurn<'_> {
         for question in &turn.questions {
             state.respond(question.id(), question.cancelled());
         }
+        state.keep_values(self.session);
         if turn.sent && turn.end.is_none() {
             if !turn.begun {
                 // This `cancel` can overtake the prompt: another one follows when it has arrived.
@@ -695,6 +830,35 @@ impl State {
         self.conn.sessions.get(session)
     }
 
+    /// Remember an option that was set.
+    fn keep_option(&self, session: &str, id: &str, value: &Value) {
+        if let Some(opened) = self.known.lock().get_mut(session) {
+            opened.options.retain(|(known, _)| known != id);
+            opened.options.push((id.to_owned(), value.clone()));
+        }
+    }
+
+    /// Remember the options that were set as they are now: another model can have changed the
+    /// level, or the agent its mode.
+    fn keep_values(&self, session: &str) {
+        let (Some(thread), None) = (self.thread(session), &self.over) else {
+            return;
+        };
+        if self.unset.contains(session) {
+            return;
+        }
+        if let Some(opened) = self.known.lock().get_mut(session) {
+            let options = thread.config_options();
+            opened.options.retain_mut(|(id, value)| {
+                let option = options.iter().find(|option| option.id == *id);
+                option.is_some_and(|option| {
+                    *value = current_value(option);
+                    true
+                })
+            });
+        }
+    }
+
     fn last_tool_call(&self, session: &str, since: usize) -> Option<&str> {
         let entries = self.conn.sessions.get(session)?.entries().get(since..)?;
         entries.iter().rev().find_map(|entry| match entry {
@@ -739,7 +903,11 @@ impl State {
                 session_id: None, ..
             } => self.options = Loading::Done,
             AgentEvent::SessionResumed { session_id, .. } => {
-                self.resumed.insert(session_id.clone(), Resume::Open);
+                let before = self.resumed.insert(session_id.clone(), Resume::Open);
+                if let Some(Resume::Waiting(opened)) = before {
+                    self.known.lock().insert(session_id.clone(), opened);
+                    self.unset.insert(session_id.clone());
+                }
             }
             // One that could not be opened is closed too, before the error tells why.
             AgentEvent::SessionClosed { session_id } => {
@@ -790,7 +958,7 @@ impl State {
             self.options = Loading::Failed(error.to_owned());
         }
         for (session, resume) in &mut self.resumed {
-            if matches!(resume, Resume::Waiting) && error.contains(&format!("`{session}`")) {
+            if matches!(resume, Resume::Waiting(_)) && error.contains(&format!("`{session}`")) {
                 *resume = Resume::Failed(error.to_owned());
             }
         }
@@ -923,5 +1091,12 @@ fn is_set(option: &ConfigOptionUi, wanted: &Value) -> bool {
     match &option.kind {
         ConfigOptionKindUi::Select { current_value, .. } => wanted == current_value,
         ConfigOptionKindUi::Boolean { current_value } => wanted == &Value::Bool(*current_value),
+    }
+}
+
+fn current_value(option: &ConfigOptionUi) -> Value {
+    match &option.kind {
+        ConfigOptionKindUi::Select { current_value, .. } => Value::from(current_value.as_str()),
+        ConfigOptionKindUi::Boolean { current_value } => Value::Bool(*current_value),
     }
 }

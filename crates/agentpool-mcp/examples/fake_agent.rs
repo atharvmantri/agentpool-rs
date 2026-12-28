@@ -3,13 +3,18 @@
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled,
 //! `fail` ends with an error, `short` is over before it was told that it runs, `form` asks
 //! something that belongs to no session, `files` tells what is attached, `meta` the `_meta` its
-//! session was opened with, anything else is echoed with the session's options.
+//! session was opened with, `pid` its process, `crash` ends it, `careful` has it change its own mode,
+//! anything else is echoed with the session's options.
+//!
+//! How many prompts a session had is kept in a file in its folder, so that another process can go on
+//! with it. It keeps neither the options nor the `_meta`.
 //!
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -18,6 +23,7 @@ struct Session {
     mode: String,
     prompts: usize,
     meta: Value,
+    folder: PathBuf,
 }
 
 fn send(message: &Value) {
@@ -56,6 +62,12 @@ fn is(kind: &str) -> bool {
     std::env::args().nth(1).as_deref() == Some(kind)
 }
 
+/// Where a session's prompts are counted.
+fn store(folder: &Path, session: &str) -> PathBuf {
+    let kind = std::env::args().nth(1).unwrap_or_default();
+    folder.join(format!("{kind}{session}"))
+}
+
 fn options(model: &str, mode: &str) -> Value {
     let select = |id: &str, current: &str, values: &[&str]| {
         let options = values.iter();
@@ -90,14 +102,15 @@ fn options(model: &str, mode: &str) -> Value {
 
 fn main() {
     let mut sessions: HashMap<String, Session> = HashMap::new();
-    let new_session = || Session {
+    let new_session = |params: &Value| Session {
         model: "small".into(),
         mode: "edit".into(),
         prompts: 0,
-        meta: Value::Null,
+        meta: params["_meta"].clone(),
+        folder: params["cwd"].as_str().unwrap().into(),
     };
     let mut used = 0.0;
-    let mut folder = std::path::PathBuf::new();
+    let mut folder = PathBuf::new();
     let mut hanging: Option<String> = None;
     let mut asking: Option<(String, usize)> = None;
 
@@ -152,16 +165,26 @@ fn main() {
             "session/new" => {
                 folder = params["cwd"].as_str().unwrap().into();
                 let session = format!("session-{}", sessions.len() + 1);
-                let mut opened = new_session();
-                opened.meta = params["_meta"].clone();
-                sessions.insert(session.clone(), opened);
+                sessions.insert(session.clone(), new_session(params));
                 respond(json!({
                     "sessionId": session, "configOptions": options("small", "edit"),
                 }));
             }
-            "session/resume" if session == "stored" => {
-                let mut opened = new_session();
-                opened.meta = params["_meta"].clone();
+            "session/resume" => {
+                let mut opened = new_session(params);
+                let prompts = std::fs::read_to_string(store(&opened.folder, &session));
+                match prompts {
+                    Ok(prompts) => opened.prompts = prompts.parse().unwrap(),
+                    Err(_) if session == "stored" => {}
+                    Err(_) => {
+                        send(&json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": { "code": -32602, "message": "no such session" },
+                        }));
+                        continue;
+                    }
+                }
+                folder = opened.folder.clone();
                 sessions.insert(session, opened);
                 respond(json!({ "configOptions": options("small", "edit") }));
             }
@@ -178,6 +201,7 @@ fn main() {
                 let open = sessions.get_mut(&session).unwrap();
                 open.prompts += 1;
                 let prompt = open.prompts;
+                std::fs::write(store(&open.folder, &session), prompt.to_string()).unwrap();
                 let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
                 if text == "short" {
                     say(&session, prompt, "done");
@@ -258,6 +282,20 @@ fn main() {
                     }
                     "meta" => {
                         say(&session, prompt, &open.meta.to_string());
+                        idle(&session, "end_turn");
+                    }
+                    "pid" => {
+                        say(&session, prompt, &std::process::id().to_string());
+                        idle(&session, "end_turn");
+                    }
+                    "crash" => return,
+                    "careful" => {
+                        open.mode = "read-only".into();
+                        let options = options(&open.model, &open.mode);
+                        update(
+                            &session,
+                            json!({ "sessionUpdate": "config_option_update", "configOptions": options }),
+                        );
                         idle(&session, "end_turn");
                     }
                     "hang" => hanging = Some(session),
