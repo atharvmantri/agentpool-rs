@@ -113,6 +113,15 @@ impl Agents {
         Ok(agent)
     }
 
+    async fn shut_down(&self) {
+        let agents: Vec<_> = self.running.lock().await.drain().collect();
+        let mut ending = tokio::task::JoinSet::new();
+        for (_, agent) in agents {
+            ending.spawn(async move { agent.shut_down().await });
+        }
+        while ending.join_next().await.is_some() {}
+    }
+
     async fn list(&self, only: Option<&str>) -> Result<Value> {
         let profiles = match only {
             Some(agent) => vec![self.find(agent)?],
@@ -251,11 +260,17 @@ fn without_nulls(mut value: Value) -> Value {
     value
 }
 
-/// How the client's user is asked, depending on how the tool runs.
-enum Client {
+/// The client's user, and what they can be asked.
+struct Client {
+    way: Way,
+    can: ElicitationCapability,
+}
+
+/// How a question gets to the user, depending on how the tool runs.
+enum Way {
     /// In a background task: the question becomes the task's state.
     Task(TaskContext),
-    /// During a normal call: a request to the client.
+    /// During a normal call: a request to the client (which MCP 2026-07-28 has no more).
     Call(Peer<RoleServer>),
     /// The client can't ask anyone.
     Nobody,
@@ -263,25 +278,33 @@ enum Client {
 
 impl User for Client {
     async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+        let can_answer = if question.is_link() {
+            self.can.supports_url()
+        } else {
+            self.can.supports_form()
+        };
+        if !can_answer {
+            return None;
+        }
         let params = question.params(agent);
-        match self {
-            Self::Task(task) => {
+        match &self.way {
+            Way::Task(task) => {
                 let request = json!({ "method": "elicitation/create", "params": params });
                 let request: InputRequest = serde_json::from_value(request).ok()?;
                 let key = format!("question-{}", question.id());
                 task.request_input(key, request).await.ok()
             }
-            Self::Call(peer) => {
+            Way::Call(peer) => {
                 let params: ElicitRequestParams = serde_json::from_value(params).ok()?;
                 let result = peer.create_elicitation(params).await.ok()?;
                 serde_json::to_value(result).ok()
             }
-            Self::Nobody => None,
+            Way::Nobody => None,
         }
     }
 
     fn progress(&self, message: &str) {
-        if let Self::Task(task) = self {
+        if let Way::Task(task) = &self.way {
             task.set_status_message(message);
         }
     }
@@ -318,6 +341,12 @@ impl Server {
             agents: Arc::new(agents),
             tasks: TaskManager::new(),
         }
+    }
+
+    /// Cancel all turns and end all agents.
+    pub async fn shut_down(&self) {
+        self.tasks.shutdown();
+        self.agents.shut_down().await;
     }
 }
 
@@ -386,14 +415,18 @@ impl ServerHandler for Server {
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;
                 let capabilities = context.client_capabilities().unwrap_or_default();
-                let can_answer = capabilities.elicitation.is_some();
-                if !capabilities.supports_tasks() {
-                    let client = if can_answer {
-                        Client::Call(context.peer.clone())
-                    } else {
-                        Client::Nobody
-                    };
+                let supports_tasks = capabilities.supports_tasks();
+                let client = move |way: Way| match capabilities.elicitation {
+                    Some(can) => Client { way, can },
+                    None => Client {
+                        way: Way::Nobody,
+                        can: ElicitationCapability::default(),
+                    },
+                };
+                if !supports_tasks {
+                    let client = client(Way::Call(context.peer.clone()));
                     return tokio::select! {
+                        biased;
                         () = context.ct.cancelled() => {
                             Err(ErrorData::internal_error("cancelled", None))
                         }
@@ -405,12 +438,10 @@ impl ServerHandler for Server {
                 options.poll_interval_ms = Some(TASK_POLL_MS);
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
-                        let client = if can_answer {
-                            Client::Task(task.clone())
-                        } else {
-                            Client::Nobody
-                        };
+                        let client = client(Way::Task(task.clone()));
+                        // Cancelling also ends the open question, which is no answer to it.
                         tokio::select! {
+                            biased;
                             () = task.cancelled() => Err(TaskExit::Cancelled),
                             answer = agents.ask(ask, &client) => Ok(answer_result(answer)),
                         }

@@ -710,6 +710,7 @@ mod tests {
                         option_id: "allow".into(),
                         name: "Allow".into(),
                         is_allow: true,
+                        refuses_once: false,
                     }],
                     tool_call_id: None,
                     command: Some(PermissionCommand {
@@ -843,6 +844,7 @@ mod tests {
                         option_id: "allow".into(),
                         name: "Allow".into(),
                         is_allow: true,
+                        refuses_once: false,
                     }],
                     tool_call_id: None,
                     command: None,

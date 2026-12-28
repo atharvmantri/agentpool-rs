@@ -12,7 +12,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 struct Client {
     server: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     messages: Receiver<Value>,
     requests: u64,
     capabilities: Value,
@@ -49,7 +49,7 @@ impl Client {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin = server.stdin.take().unwrap();
+        let stdin = server.stdin.take();
         let stdout = BufReader::new(server.stdout.take().unwrap());
         let (tx, messages) = channel();
         std::thread::spawn(move || {
@@ -85,7 +85,7 @@ impl Client {
         let request = json!({
             "jsonrpc": "2.0", "id": self.requests, "method": method, "params": params,
         });
-        writeln!(self.stdin, "{request}").unwrap();
+        writeln!(self.stdin.as_mut().unwrap(), "{request}").unwrap();
         loop {
             let message = self.messages.recv_timeout(PATIENCE).expect("an answer");
             if message["id"] == self.requests {
@@ -227,11 +227,49 @@ fn a_turn_that_ends_with_an_error_is_one() {
 }
 
 #[test]
+fn a_turn_can_be_over_before_the_prompt_is_answered() {
+    let mut client = Client::with_tasks();
+    assert_eq!(client.finish("short", json!({})).0, "done");
+    let more = json!({ "session": "session-1" });
+    assert_eq!(client.finish("short", more).0, "done");
+}
+
+#[test]
+fn a_question_without_a_session_reaches_the_user() {
+    let mut client = Client::with_tasks();
+    let task = client.start("form", json!({}));
+    let state = client.wait(&task);
+    assert_eq!(state["status"], "input_required", "{state}");
+    let key = state["inputRequests"].as_object().unwrap().keys().next();
+    let answer = json!({ key.unwrap(): { "action": "accept", "content": { "name": "this" } } });
+    client.request(
+        "tasks/update",
+        json!({ "taskId": task, "inputResponses": answer }),
+    );
+    let state = client.wait(&task);
+    assert_eq!(texts(&state["result"]).0, "answer: \"this\"", "{state}");
+}
+
+#[test]
+fn when_the_client_goes_the_turn_is_cancelled() {
+    let mut client = Client::with_tasks();
+    client.finish("hello", json!({}));
+    client.start("hang", json!({ "session": "session-1" }));
+    // The turn runs once another prompt is refused.
+    let busy = client.finish("hello", json!({ "session": "session-1" }));
+    assert!(busy.0.contains("busy"), "{busy:?}");
+    drop(client.stdin.take());
+    assert!(client.server.wait().unwrap().success());
+    let cancelled = client.folder.path().join("cancelled");
+    assert_eq!(std::fs::read_to_string(cancelled).unwrap(), "session-1");
+}
+
+#[test]
 fn a_permission_is_the_users_to_give() {
     let mut client = Client::with_tasks();
     for (action, content, outcome) in [
-        ("accept", json!({ "decision": "yes" }), "\"yes\""),
-        ("decline", Value::Null, "\"no\""),
+        ("accept", json!({ "decision": "yes" }), "yes"),
+        ("decline", Value::Null, "no"),
     ] {
         let task = client.start("permission", json!({}));
         let state = client.wait(&task);
@@ -257,7 +295,7 @@ fn a_permission_is_the_users_to_give() {
 fn without_a_user_to_ask_the_answer_is_no() {
     let mut client = Client::new(json!({}));
     let result = client.ask("permission", json!({}));
-    assert_eq!(texts(&result).0, "permission: \"no\"", "{result}");
+    assert_eq!(texts(&result).0, "permission: no", "{result}");
 }
 
 #[test]

@@ -137,18 +137,37 @@ impl Question {
         }
     }
 
-    /// The answer when nobody can be asked or the user says no: one refusal, not a lasting rule.
+    /// The answer when nobody can be asked or the user says no: one refusal, not a lasting rule,
+    /// and never an option whose meaning is not known.
     pub fn refusal(&self) -> Reply {
         match self {
             Self::Permission(permission) => {
-                // Agents list "no" before "never"; the first refusal is the smallest one.
-                let refusal = permission.options.iter().find(|option| !option.is_allow);
+                let refusal = permission.options.iter().find(|option| option.refuses_once);
                 Reply::Permission(refusal.map_or(PermissionDecision::Cancelled, |option| {
                     PermissionDecision::Selected(option.option_id.clone())
                 }))
             }
             Self::Elicitation(_) => Reply::Elicitation(ElicitationDecision::Decline),
         }
+    }
+
+    /// The answer when the turn is cancelled.
+    pub fn cancelled(&self) -> Reply {
+        match self {
+            Self::Permission(_) => Reply::Permission(PermissionDecision::Cancelled),
+            Self::Elicitation(_) => Reply::Elicitation(ElicitationDecision::Cancel),
+        }
+    }
+
+    /// Whether answering means to open a link, not to fill in a form.
+    pub fn is_link(&self) -> bool {
+        matches!(
+            self,
+            Self::Elicitation(PendingElicitation {
+                mode: ElicitationModeUi::Url { .. },
+                ..
+            })
+        )
     }
 }
 
@@ -320,16 +339,17 @@ mod tests {
             option_id: id.into(),
             name: id.to_uppercase(),
             is_allow,
+            refuses_once: id == "no",
         };
         Question::Permission(PendingPermission {
             request_id: 7,
             title: "Run a command".into(),
             description: None,
             options: vec![
-                option("always", true),
+                option("unknown kind", false),
                 option("once", true),
-                option("no", false),
                 option("never", false),
+                option("no", false),
             ],
             tool_call_id: None,
             command: None,
@@ -359,6 +379,18 @@ mod tests {
         }
         assert!(matches!(
             answer(json!({ "action": "cancel" })),
+            Reply::Permission(PermissionDecision::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn without_a_plain_no_the_request_is_cancelled() {
+        let mut question = permission();
+        if let Question::Permission(permission) = &mut question {
+            permission.options.retain(|option| option.option_id != "no");
+        }
+        assert!(matches!(
+            question.refusal(),
             Reply::Permission(PermissionDecision::Cancelled)
         ));
     }

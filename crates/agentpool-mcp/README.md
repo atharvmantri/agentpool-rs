@@ -55,6 +55,8 @@ still running then ends too.
 ## Limits
 
 - ACP v2 only. Agents that still speak v1 are listed as `unavailable`.
+- On MCP 2026-07-28, only clients with tasks can be asked. Without them the agent's permission
+  requests are refused.
 - `claude -p` cancels a background task that asks something.
 - `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. To use the subscription, give the
   profile's `source` an `"env": {"ANTHROPIC_API_KEY": ""}`.

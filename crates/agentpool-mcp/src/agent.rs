@@ -12,7 +12,7 @@ use agentpool_core::services::agent::{
     ConfigOptionValueUi, ConnectionStatus, QuotaPoolUi, SessionActivity, SessionSetupOptions,
     run_acp_worker,
 };
-use agentpool_core::thread::{ThreadEntry, ToolCallEntry};
+use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
@@ -25,6 +25,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(180);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The quota comes without being asked for, right after the handshake.
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long an `idle` that came before the agent took the prompt has to stand to be its end.
+const SETTLE_TIME: Duration = Duration::from_secs(2);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Who answers an agent's questions: gets the question and returns the client's `ElicitResult`,
 /// or `None` when nobody can be asked.
@@ -64,6 +67,7 @@ pub struct Agent {
     profile: AgentProfile,
     state: Arc<Mutex<State>>,
     changed: Arc<watch::Sender<()>>,
+    worker: Mutex<Option<smol::Task<()>>>,
 }
 
 struct State {
@@ -71,21 +75,40 @@ struct State {
     /// Sessions asked for, by request.
     created: HashMap<u64, Result<String, String>>,
     requests: u64,
-    resumed: HashSet<String>,
-    closed: Option<String>,
-    options_loaded: bool,
+    /// Sessions of earlier processes that were asked for.
+    resumed: HashMap<String, Resume>,
+    options: Loading,
     /// The turn running in a session.
     turns: HashMap<String, Turn>,
+    /// Sessions whose turn was cancelled before the agent had its prompt.
+    doomed: HashSet<String>,
     /// The last error of a session outside its turn, e.g. of an option that could not be set.
     errors: HashMap<String, String>,
     /// Why the agent can't be used any more.
     over: Option<String>,
 }
 
+enum Resume {
+    Waiting,
+    Open,
+    Failed(String),
+}
+
+enum Loading {
+    Waiting,
+    Done,
+    Failed(String),
+}
+
 #[derive(Default)]
 struct Turn {
-    /// Set once the agent has taken the prompt: an `idle` before is about something else.
+    /// The prompt is on its way: nothing before is about it.
+    sent: bool,
+    /// The agent has taken the prompt.
     begun: bool,
+    /// An `idle` from before that, with its reason. The prompt's response and the session's
+    /// updates come in any order, so this is either the end of a very short turn or old news.
+    early_end: Option<Option<String>>,
     end: Option<Result<Option<String>, String>>,
     questions: VecDeque<Question>,
 }
@@ -118,7 +141,7 @@ impl Agent {
 
         let (request_tx, request_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
-        smol::spawn(run_acp_worker(request_rx, event_tx)).detach();
+        let worker = smol::spawn(run_acp_worker(request_rx, event_tx));
         let mut conn = HeadlessConnection::new(1, &profile.name, cwd.to_path_buf(), request_tx);
         conn.connect(target, setup);
 
@@ -126,10 +149,10 @@ impl Agent {
             conn,
             created: HashMap::new(),
             requests: 0,
-            resumed: HashSet::new(),
-            closed: None,
-            options_loaded: false,
+            resumed: HashMap::new(),
+            options: Loading::Waiting,
             turns: HashMap::new(),
+            doomed: HashSet::new(),
             errors: HashMap::new(),
             over: None,
         }));
@@ -150,7 +173,28 @@ impl Agent {
             profile,
             state,
             changed,
+            worker: Mutex::new(Some(worker)),
         })
+    }
+
+    /// Cancel what runs and end the agent, with everything it has started.
+    pub async fn shut_down(&self) {
+        {
+            let mut state = self.lock();
+            let sessions: Vec<String> = state.turns.drain().map(|(session, _)| session).collect();
+            for session in sessions {
+                state.conn.send(AgentRequest::Cancel {
+                    session_id: Some(session),
+                });
+            }
+            state.conn.send(AgentRequest::Disconnect);
+            state.conn.request_tx.close();
+        }
+        let worker = self.worker.lock().expect("agent worker").take();
+        if let Some(worker) = worker {
+            // Past the limit the worker is dropped, which kills a local agent.
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, worker).await;
+        }
     }
 
     pub fn profile(&self) -> &AgentProfile {
@@ -214,7 +258,7 @@ impl Agent {
             let mut state = self.lock();
             let queries = state.conn.capabilities.can_session_options;
             if queries {
-                state.options_loaded = false;
+                state.options = Loading::Waiting;
                 state.conn.send(AgentRequest::QuerySessionOptions {
                     cwd: cwd.to_path_buf(),
                     additional_directories: Vec::new(),
@@ -225,11 +269,13 @@ impl Agent {
         };
         let options = if queries {
             self.within(REQUEST_TIMEOUT, "tell its options", |state| {
-                state
-                    .options_loaded
-                    .then(|| state.conn.pre_session_options.clone())
+                match &state.options {
+                    Loading::Waiting => None,
+                    Loading::Done => Some(Ok(state.conn.pre_session_options.clone())),
+                    Loading::Failed(error) => Some(Err(anyhow!("{error}"))),
+                }
             })
-            .await?
+            .await??
         } else {
             // Without `session/options` the core has opened a first session, which tells them.
             self.lock().conn.active_thread().config_options().to_vec()
@@ -275,6 +321,9 @@ impl Agent {
         let before = {
             let mut state = self.lock();
             let before = state.thread(&session).map_or(0, |t| t.entries().len());
+            if let Some(turn) = state.turns.get_mut(&session) {
+                turn.sent = true;
+            }
             state
                 .conn
                 .prompt(Some(session.clone()), prompt.text, Vec::new(), Vec::new());
@@ -296,14 +345,29 @@ impl Agent {
                         }
                         return Some(Step::Question(question));
                     }
+                    let settling = turn.begun && turn.early_end.is_some();
                     state
                         .last_tool_call(&session, before)
                         .filter(|title| *title != doing)
                         .map(|title| Step::Doing(title.to_owned()))
+                        .or(settling.then_some(Step::Settle))
                 })
                 .await?;
             match step {
                 Step::End(end) => break end,
+                Step::Settle => {
+                    let goes_on = self.until(|state| {
+                        let turn = state.turns.get(&session)?;
+                        (turn.early_end.is_none() || turn.end.is_some()).then_some(())
+                    });
+                    if let Ok(gone) = tokio::time::timeout(SETTLE_TIME, goes_on).await {
+                        gone?;
+                    } else if let Some(turn) = self.lock().turns.get_mut(&session)
+                        && let Some(reason) = turn.early_end.take()
+                    {
+                        turn.end = Some(Ok(reason));
+                    }
+                }
                 Step::Doing(title) => {
                     user.progress(&title);
                     doing = title;
@@ -312,7 +376,7 @@ impl Agent {
             }
         };
         let (text, _, error) = {
-            let mut state = self.lock();
+            let state = self.lock();
             let entries = state.thread(&session).map_or(&[][..], |t| t.entries());
             extract_turn_outcome(entries, before, None)
         };
@@ -360,25 +424,31 @@ impl Agent {
     async fn resume(&self, session: &str, cwd: &Path) -> Result<()> {
         {
             let mut state = self.lock();
-            if state.thread(session).is_some() {
-                return Ok(());
+            match state.resumed.get(session) {
+                Some(Resume::Open) => return Ok(()),
+                Some(Resume::Waiting) => {}
+                None if state.thread(session).is_some() => return Ok(()),
+                None | Some(Resume::Failed(_)) => {
+                    state.resumed.insert(session.to_owned(), Resume::Waiting);
+                    state.conn.send(AgentRequest::ResumeSession {
+                        session_id: session.to_owned(),
+                        cwd: cwd.to_path_buf(),
+                        title: None,
+                        cursor: None,
+                        setup: SessionSetupOptions::default(),
+                    });
+                }
             }
-            state.errors.remove(session);
-            state.resumed.remove(session);
-            state.conn.send(AgentRequest::ResumeSession {
-                session_id: session.to_owned(),
-                cwd: cwd.to_path_buf(),
-                title: None,
-                cursor: None,
-                setup: SessionSetupOptions::default(),
-            });
         }
-        self.within(REQUEST_TIMEOUT, "open the session again", |state| {
-            if let Some(error) = state.errors.remove(session) {
-                return Some(Err(anyhow!("{error}")));
-            }
-            state.resumed.contains(session).then_some(Ok(()))
-        })
+        self.within(
+            REQUEST_TIMEOUT,
+            "open the session again",
+            |state| match state.resumed.get(session)? {
+                Resume::Waiting => None,
+                Resume::Open => Some(Ok(())),
+                Resume::Failed(error) => Some(Err(anyhow!("{error}"))),
+            },
+        )
         .await?
     }
 
@@ -444,6 +514,7 @@ impl Agent {
 }
 
 enum Step {
+    Settle,
     End(Result<Option<String>, String>),
     Question(Question),
     Doing(String),
@@ -459,7 +530,7 @@ impl<'a> RunningTurn<'a> {
     fn claim(agent: &'a Agent, session: &'a str) -> Result<Self> {
         let mut state = agent.lock();
         let busy = state.thread(session).is_some_and(|t| t.is_running());
-        if busy || state.turns.contains_key(session) {
+        if busy || state.turns.contains_key(session) || state.doomed.contains(session) {
             bail!("Session `{session}` is still busy with another prompt.");
         }
         state.turns.insert(session.to_owned(), Turn::default());
@@ -475,10 +546,13 @@ impl Drop for RunningTurn<'_> {
         let Some(turn) = state.turns.remove(self.session) else {
             return;
         };
-        let running = state.thread(self.session).is_some_and(|t| t.is_running());
-        if turn.end.is_none() && running {
-            for question in turn.questions {
-                state.respond(question.id(), question.refusal());
+        for question in &turn.questions {
+            state.respond(question.id(), question.cancelled());
+        }
+        if turn.sent && turn.end.is_none() {
+            if !turn.begun {
+                // This `cancel` can overtake the prompt: another one follows when it has arrived.
+                state.doomed.insert(self.session.to_owned());
             }
             state.conn.send(AgentRequest::Cancel {
                 session_id: Some(self.session.to_owned()),
@@ -487,8 +561,46 @@ impl Drop for RunningTurn<'_> {
     }
 }
 
+impl Turn {
+    /// Follow the turn's own session (not its subagents) after the prompt was sent.
+    fn follow(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::PromptRejected { error, .. } => self.end = Some(Err(error.clone())),
+            // The agent repeats the prompt to say that it is in the session now.
+            AgentEvent::PromptAccepted { .. }
+            | AgentEvent::UserMessageChunk { .. }
+            | AgentEvent::UserMessagePatch { .. } => self.begun = true,
+            AgentEvent::SessionState(SessionActivity::Idle { stop_reason }) => {
+                if self.begun {
+                    self.end = Some(Ok(stop_reason.clone()));
+                } else {
+                    self.early_end = Some(stop_reason.clone());
+                }
+            }
+            AgentEvent::SessionState(_)
+            | AgentEvent::AgentMessageChunk { .. }
+            | AgentEvent::AgentMessagePatch { .. }
+            | AgentEvent::AgentThoughtChunk { .. }
+            | AgentEvent::ToolCallUpdate { .. } => self.early_end = None,
+            _ => {}
+        }
+    }
+}
+
+/// A tool call of `thread` or of a subagent under it.
+fn find_call<'a>(thread: &'a AcpThread, id: &str) -> Option<&'a ToolCallEntry> {
+    let own = thread.entries().iter().rev().find_map(|entry| match entry {
+        ThreadEntry::ToolCall(call) if call.id == id => Some(call),
+        _ => None,
+    });
+    own.or_else(|| {
+        let mut subagents = thread.subagents().values();
+        subagents.find_map(|subagent| find_call(subagent, id))
+    })
+}
+
 impl State {
-    fn thread(&mut self, session: &str) -> Option<&agentpool_core::thread::AcpThread> {
+    fn thread(&self, session: &str) -> Option<&AcpThread> {
         self.conn.sessions.get(session)
     }
 
@@ -506,11 +618,7 @@ impl State {
             return None;
         };
         let id = permission.tool_call_id.as_deref()?;
-        let entries = self.conn.sessions.get(session)?.entries();
-        entries.iter().rev().find_map(|entry| match entry {
-            ThreadEntry::ToolCall(call) if call.id == id => Some(call),
-            _ => None,
-        })
+        find_call(self.conn.sessions.get(session)?, id)
     }
 
     fn respond(&mut self, id: u64, reply: Reply) {
@@ -538,15 +646,31 @@ impl State {
             }
             AgentEvent::SessionOptionsLoaded {
                 session_id: None, ..
-            } => self.options_loaded = true,
+            } => self.options = Loading::Done,
             AgentEvent::SessionResumed { session_id, .. } => {
-                self.resumed.insert(session_id.clone());
+                self.resumed.insert(session_id.clone(), Resume::Open);
             }
-            // A session that can't be opened again: `SessionClosed`, then why.
-            AgentEvent::SessionClosed { session_id } => self.closed = Some(session_id.clone()),
-            AgentEvent::Error(error) => {
-                if let Some(session) = self.closed.take() {
-                    self.errors.insert(session, error.clone());
+            // One that could not be opened is closed too, before the error tells why.
+            AgentEvent::SessionClosed { session_id } => {
+                if matches!(self.resumed.get(session_id), Some(Resume::Open)) {
+                    self.resumed.remove(session_id);
+                }
+            }
+            AgentEvent::Error(error) => self.note_error(error),
+            // Not about a session, or about one the core does not know: whose turn it belongs to
+            // is only clear if there is just one.
+            AgentEvent::PermissionRequested(_) | AgentEvent::ElicitationRequested(_) => {
+                let mut sessions = self.turns.keys();
+                let session = match (sessions.next(), sessions.next()) {
+                    (Some(session), None) => session.clone(),
+                    _ => String::new(),
+                };
+                unasked = self.note(&session, &event);
+            }
+            AgentEvent::PermissionCancelled { request_id }
+            | AgentEvent::ElicitationCancelled { request_id } => {
+                for turn in self.turns.values_mut() {
+                    turn.questions.retain(|open| open.id() != *request_id);
                 }
             }
             AgentEvent::SessionEvent { session_id, event } => {
@@ -568,9 +692,21 @@ impl State {
         }
     }
 
+    /// The core tells failed requests as text that names what was asked for.
+    fn note_error(&mut self, error: &str) {
+        if matches!(self.options, Loading::Waiting) && error.contains("session options") {
+            self.options = Loading::Failed(error.to_owned());
+        }
+        for (session, resume) in &mut self.resumed {
+            if matches!(resume, Resume::Waiting) && error.contains(&format!("`{session}`")) {
+                *resume = Resume::Failed(error.to_owned());
+            }
+        }
+    }
+
     /// Follow the turn of `session`. Returns a question nobody waits for.
     fn note(&mut self, session: &str, event: &AgentEvent) -> Option<Question> {
-        let mut turn = self.turns.get_mut(session);
+        let turn = self.turns.get_mut(session);
         // A subagent's questions are the turn's too; the rest of what it does is its own.
         let mut inner = event;
         while let AgentEvent::SubagentEvent { event, .. } = inner {
@@ -587,27 +723,20 @@ impl State {
                 return None;
             }
             _ => {
-                match (event, &mut turn) {
-                    (AgentEvent::PromptRejected { error, .. }, Some(turn)) => {
-                        turn.end = Some(Err(error.clone()));
-                    }
-                    (
-                        AgentEvent::SessionState(SessionActivity::Idle { stop_reason }),
-                        Some(turn),
-                    ) => {
-                        if turn.begun {
-                            turn.end = Some(Ok(stop_reason.clone()));
-                        }
-                    }
-                    (
-                        AgentEvent::PromptAccepted { .. }
-                        | AgentEvent::SessionState(_)
-                        | AgentEvent::AgentMessageChunk { .. }
-                        | AgentEvent::ToolCallUpdate { .. },
-                        Some(turn),
-                    ) => turn.begun = true,
-                    (AgentEvent::Error(error), _) => {
+                if let Some(turn) = turn.filter(|turn| turn.sent) {
+                    turn.follow(event);
+                }
+                match event {
+                    AgentEvent::Error(error) => {
                         self.errors.insert(session.to_owned(), error.clone());
+                    }
+                    AgentEvent::PromptAccepted { .. } if self.doomed.remove(session) => {
+                        self.conn.send(AgentRequest::Cancel {
+                            session_id: Some(session.to_owned()),
+                        });
+                    }
+                    AgentEvent::PromptRejected { .. } => {
+                        self.doomed.remove(session);
                     }
                     _ => {}
                 }

@@ -42,6 +42,8 @@ async fn main() -> Result<()> {
         }
     }
     let server = server::Server::new(server::Agents::new(profiles));
-    server.serve(stdio()).await?.waiting().await?;
+    let ended = server.clone().serve(stdio()).await?.waiting().await;
+    server.shut_down().await;
+    ended?;
     Ok(())
 }

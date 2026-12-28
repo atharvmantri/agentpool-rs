@@ -1,7 +1,8 @@
 //! A small ACP v2 agent for the tests: line-delimited JSON-RPC on stdio, no model.
 //!
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled,
-//! `fail` ends with an error, anything else is echoed with the session's options.
+//! `fail` ends with an error, `short` is over before it was told that it runs, `form` asks
+//! something that belongs to no session, anything else is echoed with the session's options.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -66,6 +67,7 @@ fn main() {
         mode: "edit".into(),
         prompts: 0,
     };
+    let mut folder = std::path::PathBuf::new();
     let mut hanging: Option<String> = None;
     let mut asking: Option<(String, usize)> = None;
 
@@ -81,12 +83,12 @@ fn main() {
         let Some(method) = message["method"].as_str() else {
             // The answer to our permission request.
             if let Some((session, prompt)) = asking.take() {
-                let outcome = &message["result"]["outcome"];
-                say(
-                    &session,
-                    prompt,
-                    &format!("permission: {}", outcome["optionId"]),
-                );
+                let result = &message["result"];
+                let text = match result["outcome"]["optionId"].as_str() {
+                    Some(option) => format!("permission: {option}"),
+                    None => format!("answer: {}", result["content"]["name"]),
+                };
+                say(&session, prompt, &text);
                 idle(&session, "end_turn");
             }
             continue;
@@ -103,6 +105,7 @@ fn main() {
             }] })),
             "session/options" => respond(json!({ "configOptions": options("small", "edit") })),
             "session/new" => {
+                folder = params["cwd"].as_str().unwrap().into();
                 let session = format!("session-{}", sessions.len() + 1);
                 sessions.insert(session.clone(), new_session());
                 respond(json!({
@@ -126,13 +129,40 @@ fn main() {
                 let open = sessions.get_mut(&session).unwrap();
                 open.prompts += 1;
                 let prompt = open.prompts;
+                let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+                if text == "short" {
+                    say(&session, prompt, "done");
+                    idle(&session, "end_turn");
+                    respond(json!({ "messageId": format!("prompt-{prompt}") }));
+                    continue;
+                }
                 respond(json!({ "messageId": format!("prompt-{prompt}") }));
+                update(
+                    &session,
+                    json!({
+                        "sessionUpdate": "user_message", "messageId": format!("prompt-{prompt}"),
+                        "content": params["prompt"],
+                    }),
+                );
                 update(
                     &session,
                     json!({ "sessionUpdate": "state_update", "state": "running" }),
                 );
-                let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
                 match text {
+                    "form" => {
+                        asking = Some((session.clone(), prompt));
+                        send(&json!({
+                            "jsonrpc": "2.0", "id": 1000 + prompt,
+                            "method": "elicitation/create",
+                            "params": {
+                                "requestId": id, "mode": "form", "message": "Which one?",
+                                "requestedSchema": {
+                                    "type": "object",
+                                    "properties": { "name": { "type": "string" } },
+                                },
+                            },
+                        }));
+                    }
                     "permission" => {
                         asking = Some((session.clone(), prompt));
                         send(&json!({
@@ -150,6 +180,7 @@ fn main() {
                                     },
                                 },
                                 "options": [
+                                    { "optionId": "all", "name": "All", "kind": "_allow_all" },
                                     { "optionId": "yes", "name": "Yes", "kind": "allow_once" },
                                     { "optionId": "no", "name": "No", "kind": "reject_once" },
                                 ],
@@ -174,6 +205,8 @@ fn main() {
                 }
             }
             "session/cancel" => {
+                // Seen by a test after the server is gone.
+                std::fs::write(folder.join("cancelled"), &session).unwrap();
                 if let Some(session) = hanging.take() {
                     idle(&session, "cancelled");
                 }
