@@ -112,7 +112,13 @@ The command says what it wants with its exit code or with JSON on stdout:
 
 - MCP events are to be a second source later: the engine (filter, command, answer) stays apart from the ACP
   wrapper that feeds it.
-- `jaq` (jq in Rust: `jaq-core`, `jaq-std`, `jaq-json`) is not measured yet: the filters run for every
-  chunk of text. The state is only worth keeping while there are hooks.
-- A filter that never ends would stop the connection; whether jaq can be interrupted has to be looked up.
+- `jaq` can be stopped, tracestore 0.4.0 does it (`crates/tracestore/src/jq/`): its data type checks a deadline,
+  a cancel flag and the depth of the stack at every step and leaves by unwinding, so the program can't have
+  `panic = "abort"`; jaq's own `range` had to be replaced. Not stoppable, and the end of the process: one step
+  that needs huge memory (`"x" * 1e13`) and values nested a million levels deep. Fine for the user's own
+  filters. Compile a filter once, share it between threads, give it a deadline. To decide: use tracestore's
+  `Jq` or a small copy.
+- Not measured yet: the filters on every chunk of text. The state is only worth keeping while there are hooks.
+- Filters can be tried on real history: tracestore turns past sessions into ACP v2 messages (`acp::replay`).
+  Permission questions are not in it.
 - Whether a hook can also prompt an agent directly instead of a command. A command can do it already.
