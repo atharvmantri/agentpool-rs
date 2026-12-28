@@ -1,0 +1,185 @@
+//! How clients find the shared `agentpool-mcp serve` of this user, and how both say hello.
+//!
+//! While the server runs, a file that only the user can read has its port and two secrets. A client
+//! connects to 127.0.0.1 and sends one line with the first secret, the server answers with one line
+//! that has the second. So the server serves nobody else, and a client does not talk to whatever
+//! has the port of a server that is gone. From then on the connection is MCP as on stdio: one
+//! JSON-RPC message per line.
+
+use std::io::{Error, ErrorKind, Read as _, Result, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::persistence::{state_dir, write_json_pretty_atomic};
+use crate::services::workspace_mcp::{constant_time_eq, random_token};
+
+/// The app and `agentpool-mcp` have the same version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// No line of the greeting is longer.
+pub const MAX_HELLO: u64 = 64 * 1024;
+
+const CONNECT_LIMIT: Duration = Duration::from_millis(500);
+/// For the server's part of the greeting.
+const WELCOME_LIMIT: Duration = Duration::from_secs(2);
+
+/// A running server, as its file describes it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SharedServer {
+    pub port: u16,
+    pub version: String,
+    pub pid: u32,
+    /// The profile file whose agents it offers.
+    pub agents: PathBuf,
+    /// What the server wants to hear.
+    token: String,
+    /// What it answers.
+    proof: String,
+}
+
+/// What a client says first.
+#[derive(Serialize, Deserialize)]
+pub struct Hello {
+    token: String,
+    /// Only the same version is served.
+    pub version: String,
+    /// The client's folder.
+    pub cwd: Option<PathBuf>,
+    /// End the server.
+    #[serde(default)]
+    pub stop: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Welcome {
+    proof: String,
+    version: String,
+}
+
+impl SharedServer {
+    /// This process as the server of the profile file `agents`.
+    pub fn new(port: u16, agents: &Path) -> Result<Self> {
+        Ok(Self {
+            port,
+            version: VERSION.to_owned(),
+            pid: std::process::id(),
+            agents: full_path(agents),
+            token: random_token()?,
+            proof: random_token()?,
+        })
+    }
+
+    /// The file for the server of the profile file `agents`.
+    pub fn file(agents: &Path) -> Result<PathBuf> {
+        let folder = state_dir().ok_or_else(|| Error::other("there is no folder for the state"))?;
+        let agents = full_path(agents);
+        // FNV-1a, as it has to be the same in the app and in the server.
+        let bytes = agents.as_os_str().as_encoded_bytes();
+        let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        Ok(folder.join(format!("shared-server-{hash:016x}.json")))
+    }
+
+    /// What the file says. The server can be gone all the same.
+    pub fn find(agents: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::file(agents).ok()?).ok()?;
+        let server: Self = serde_json::from_str(&text).ok()?;
+        (server.agents == full_path(agents)).then_some(server)
+    }
+
+    pub fn write(&self) -> anyhow::Result<()> {
+        write_json_pretty_atomic(&Self::file(&self.agents)?, self)
+    }
+
+    pub fn is_same_version(&self) -> bool {
+        self.version == VERSION
+    }
+
+    /// The server's side: a client's first line, if it knows the token.
+    pub fn admit(&self, line: &[u8]) -> Option<Hello> {
+        let hello: Hello = serde_json::from_slice(line).ok()?;
+        constant_time_eq(hello.token.as_bytes(), self.token.as_bytes()).then_some(hello)
+    }
+
+    /// The server's answer to that.
+    pub fn welcome(&self) -> Result<String> {
+        let welcome = Welcome {
+            proof: self.proof.clone(),
+            version: self.version.clone(),
+        };
+        Ok(serde_json::to_string(&welcome)? + "\n")
+    }
+
+    /// The client's side: a connection for MCP. An error, soon, if the server is gone or has another
+    /// version.
+    pub fn connect(&self) -> Result<TcpStream> {
+        if !self.is_same_version() {
+            return Err(Error::other("another version"));
+        }
+        let (stream, version) = self.greet(false)?;
+        if version != VERSION {
+            return Err(Error::other("another version"));
+        }
+        Ok(stream)
+    }
+
+    /// Whether the server runs, of whichever version.
+    pub fn is_there(&self) -> bool {
+        self.greet(false).is_ok()
+    }
+
+    /// Have the server end, with its agents. Also one of another version.
+    pub fn stop(&self) -> Result<()> {
+        self.greet(true).map(drop)
+    }
+
+    /// The connection and the version of the server.
+    fn greet(&self, stop: bool) -> Result<(TcpStream, String)> {
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let mut stream = TcpStream::connect_timeout(&address, CONNECT_LIMIT)?;
+        let _ = stream.set_nodelay(true);
+        let hello = Hello {
+            token: self.token.clone(),
+            version: VERSION.to_owned(),
+            cwd: std::env::current_dir().ok(),
+            stop,
+        };
+        let deadline = Instant::now() + WELCOME_LIMIT;
+        stream.set_write_timeout(Some(WELCOME_LIMIT))?;
+        stream.write_all((serde_json::to_string(&hello)? + "\n").as_bytes())?;
+        // Byte by byte: what comes after the line is MCP.
+        let mut line = Vec::new();
+        let mut byte = [0];
+        while !line.ends_with(b"\n") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || line.len() as u64 > MAX_HELLO {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(left))?;
+            stream.read_exact(&mut byte)?;
+            line.push(byte[0]);
+        }
+        let welcome: Welcome = serde_json::from_slice(&line)?;
+        if !constant_time_eq(welcome.proof.as_bytes(), self.proof.as_bytes()) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        Ok((stream, welcome.version))
+    }
+}
+
+/// The same for all ways to name a file, also for one that is not there (yet).
+fn full_path(file: &Path) -> PathBuf {
+    if let Ok(path) = std::fs::canonicalize(file) {
+        return path;
+    }
+    let path = std::path::absolute(file).unwrap_or_else(|_| file.to_owned());
+    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => path,
+    }
+}

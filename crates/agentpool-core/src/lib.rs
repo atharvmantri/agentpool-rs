@@ -17,6 +17,7 @@ pub mod persistence;
 pub mod secrets;
 pub mod services;
 pub mod settings;
+pub mod shared_server;
 pub mod shell;
 #[cfg(feature = "speech")]
 pub mod speech;

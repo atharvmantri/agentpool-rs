@@ -122,13 +122,38 @@ It is not offered; `agent_info` only names it under `turned_off`. The app reads 
 and writes its own state when something changes there: turn agents on and off in the app while it runs.
 
 An agent starts when it is first needed. If it was not used for 10 minutes, it ends and starts again when
-it is needed; `--idle SECONDS` changes that time, and with `--idle 0` it runs until the client ends the
-server. A turn that is still running then ends too.
+it is needed; `--idle SECONDS` changes that time, and with `--idle 0` it runs until the server ends, usually with its
+client. A turn that is still running then ends too.
 
 That an agent has ended does not show: a `session` is opened again in its folder, with the `meta` it
 was started with and the options that were set. The same goes for an agent that crashed or whose
 profile was changed. An agent that can't open earlier sessions (some that speak ACP v1) keeps its
 process once it was asked something.
+
+## One server for all clients
+
+Each client starts its own `agentpool-mcp`, and that its own agents. To have all clients use the same
+agent processes, and to see and stop what runs for any of them, start a shared server:
+
+```bash
+agentpool-mcp serve
+```
+
+Nothing changes for the clients: their `agentpool-mcp` finds the shared server when it starts and
+passes everything on to it. Without one it works alone, as before; `--alone` makes it do so in any
+case.
+
+- Tasks, answers and questions only go to the client they belong to. If a client ends, its prompts are
+  cancelled; the agents stay for the others. `running_prompts` and `cancel_prompt` are about all clients.
+- The agents run with the environment of the shared server, not with that of the client: `PATH`, API keys
+  and proxies are those of the shell or program that started it. `--idle` also counts there.
+- A shared server is for one file of agents (`--agents`) and one version. Clients with another file or
+  version work alone, so restart it after an update. A second one for the same file does not start.
+- It ends with Ctrl-C or SIGTERM. Its agents end with it, and so do the processes of its clients, which
+  have to start their MCP server again (`/mcp` in Claude Code).
+- It listens on 127.0.0.1, on a free port. The port and a random token are in a file that only you can
+  read, in `~/.local/state/agentpool-rs` (macOS: `~/Library/Application Support/agentpool-rs`,
+  Windows: `%LOCALAPPDATA%\agentpool-rs`). Without the token nobody gets in.
 
 ## Running prompts
 

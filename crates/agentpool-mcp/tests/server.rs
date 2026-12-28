@@ -1,8 +1,11 @@
-//! The server as a client sees it: the real binary on stdio with a fake agent behind it.
+//! The server as a client sees it: the real binary on stdio with a fake agent behind it, alone or
+//! passing everything on to a shared one.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -16,8 +19,12 @@ struct Client {
     messages: Receiver<Value>,
     requests: u64,
     capabilities: Value,
-    folder: tempfile::TempDir,
+    name: &'static str,
+    folder: Folder,
 }
+
+/// Has the agents, and everything else a server reads or writes.
+type Folder = Rc<tempfile::TempDir>;
 
 /// Next to the server's binary: `cargo test` builds the examples too.
 fn example(name: &str) -> PathBuf {
@@ -26,64 +33,86 @@ fn example(name: &str) -> PathBuf {
     server.parent().unwrap().join("examples").join(name)
 }
 
+fn folder() -> Folder {
+    let folder = tempfile::tempdir().unwrap();
+    let profiles = folder.path().join("agents.json");
+    let profile = |id: &str, command: PathBuf, args: &[&str]| {
+        json!({
+            "id": id, "name": format!("The {id}"),
+            "source": { "type": "custom", "command": command, "args": args },
+        })
+    };
+    let mut off = profile("off", example("fake_agent"), &[]);
+    off["disabled"] = json!(true);
+    let agents = json!({ "agents": [
+        off,
+        profile("fake", example("fake_agent"), &[]),
+        profile("v1", example("fake_v1_agent"), &[]),
+        profile("v1-echo", example("fake_v1_agent"), &["echo"]),
+        profile("broken", folder.path().join("missing"), &[]),
+        profile("many", example("fake_agent"), &["many"]),
+        profile("quota", example("fake_agent"), &["quota"]),
+        profile("in-session", example("fake_agent"), &["in-session"]),
+        profile("forgets", example("fake_v1_agent"), &["forgets"]),
+    ] });
+    std::fs::write(&profiles, agents.to_string()).unwrap();
+    // Recent copies of the model catalog and the scores, so that no test needs the network.
+    // The second is macOS's folder.
+    let models = ["agentpool-rs", "Library/Caches/agentpool-rs"]
+        .map(|cache| folder.path().join(cache).join("models"));
+    let catalog = json!({ "maker": { "id": "maker", "name": "Maker", "models": { "large": {
+        "id": "large", "name": "Large", "canonical_model_id": "maker/large",
+        "description": "Sees everything", "modalities": { "input": ["text", "video"] },
+        "limit": { "context": 1000 }, "cost": {
+            "input": 3, "output": 15.5,
+            "tiers": [{ "tier": { "type": "context", "size": 500 }, "input": 6, "output": 20 }],
+        },
+    } } } });
+    let benchmarks = json!([
+        { "id": "maker/large", "name": "Maker: Large", "indexes": { "coding_agent": 60, "legal": 7.5 },
+          "elo": { "agents": { "webapps": 1200.4 } }, "faster_than_percent": 75 },
+        { "id": "maker/small", "name": "Maker: Small", "indexes": {}, "elo": {} },
+    ]);
+    for models in models {
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("models-dev.txt"), format!("\n{catalog}")).unwrap();
+        std::fs::write(models.join("model-benchmarks.json"), benchmarks.to_string()).unwrap();
+    }
+    Rc::new(folder)
+}
+
+/// The server's binary, with all of the user's folders in `folder`.
+fn server(folder: &Folder) -> Command {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"));
+    for name in [
+        "HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        server.env(name, folder.path());
+    }
+    server
+        .arg("--agents")
+        .arg(folder.path().join("agents.json"));
+    server
+}
+
 impl Client {
     fn new(capabilities: Value) -> Self {
-        Self::with_arguments(capabilities, &[])
+        Self::start_in(&folder(), capabilities, &[])
     }
 
     /// A server that ends agents soon.
     fn with_idle(seconds: &str) -> Self {
-        Self::with_arguments(can_all(), &["--idle", seconds])
+        Self::start_in(&folder(), can_all(), &["--idle", seconds])
     }
 
-    fn with_arguments(capabilities: Value, arguments: &[&str]) -> Self {
-        let folder = tempfile::tempdir().unwrap();
-        let profiles = folder.path().join("agents.json");
-        let profile = |id: &str, command: PathBuf, args: &[&str]| {
-            json!({
-                "id": id, "name": format!("The {id}"),
-                "source": { "type": "custom", "command": command, "args": args },
-            })
-        };
-        let mut off = profile("off", example("fake_agent"), &[]);
-        off["disabled"] = json!(true);
-        let agents = json!({ "agents": [
-            off,
-            profile("fake", example("fake_agent"), &[]),
-            profile("v1", example("fake_v1_agent"), &[]),
-            profile("v1-echo", example("fake_v1_agent"), &["echo"]),
-            profile("broken", folder.path().join("missing"), &[]),
-            profile("many", example("fake_agent"), &["many"]),
-            profile("quota", example("fake_agent"), &["quota"]),
-            profile("in-session", example("fake_agent"), &["in-session"]),
-            profile("forgets", example("fake_v1_agent"), &["forgets"]),
-        ] });
-        std::fs::write(&profiles, agents.to_string()).unwrap();
-        // Recent copies of the model catalog and the scores, so that no test needs the network.
-        let models = folder.path().join("agentpool-rs/models");
-        std::fs::create_dir_all(&models).unwrap();
-        let catalog = json!({ "maker": { "id": "maker", "name": "Maker", "models": { "large": {
-            "id": "large", "name": "Large", "canonical_model_id": "maker/large",
-            "description": "Sees everything", "modalities": { "input": ["text", "video"] },
-            "limit": { "context": 1000 }, "cost": {
-                "input": 3, "output": 15.5,
-                "tiers": [{ "tier": { "type": "context", "size": 500 }, "input": 6, "output": 20 }],
-            },
-        } } } });
-        std::fs::write(models.join("models-dev.txt"), format!("\n{catalog}")).unwrap();
-        let benchmarks = json!([
-            { "id": "maker/large", "name": "Maker: Large", "indexes": { "coding_agent": 60, "legal": 7.5 },
-              "elo": { "agents": { "webapps": 1200.4 } }, "faster_than_percent": 75 },
-            { "id": "maker/small", "name": "Maker: Small", "indexes": {}, "elo": {} },
-        ]);
-        std::fs::write(models.join("model-benchmarks.json"), benchmarks.to_string()).unwrap();
-
-        let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"))
-            .arg("--agents")
-            .arg(&profiles)
+    fn start_in(folder: &Folder, capabilities: Value, arguments: &[&str]) -> Self {
+        let mut server = server(folder)
             .args(arguments)
-            .env("XDG_CACHE_HOME", folder.path())
-            .env("LOCALAPPDATA", folder.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -102,7 +131,8 @@ impl Client {
             messages,
             requests: 0,
             capabilities,
-            folder,
+            name: "test",
+            folder: Rc::clone(folder),
         }
     }
 
@@ -111,11 +141,18 @@ impl Client {
         Self::new(can_all())
     }
 
-    fn request(&mut self, method: &str, mut params: Value) -> Value {
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let message = self.message(method, params);
+        assert!(message.get("error").is_none(), "{message}");
+        message["result"].clone()
+    }
+
+    /// The answer to a request, also if it is an error.
+    fn message(&mut self, method: &str, mut params: Value) -> Value {
         self.requests += 1;
         params["_meta"] = json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+            "io.modelcontextprotocol/clientInfo": { "name": self.name, "version": "1" },
             "io.modelcontextprotocol/clientCapabilities": self.capabilities,
         });
         let request = json!({
@@ -125,8 +162,7 @@ impl Client {
         loop {
             let message = self.messages.recv_timeout(PATIENCE).expect("an answer");
             if message["id"] == self.requests {
-                assert!(message.get("error").is_none(), "{message}");
-                return message["result"].clone();
+                return message;
             }
         }
     }
@@ -917,4 +953,262 @@ fn running_prompts_are_listed_and_can_be_cancelled() {
     }
     let overview = client.overview();
     assert_eq!(overview["prompts"].as_array().unwrap().len(), 1);
+}
+
+/// A running `agentpool-mcp serve`.
+struct Shared {
+    process: Child,
+    folder: Folder,
+}
+
+impl Shared {
+    fn start(folder: &Folder) -> Self {
+        let mut process = server(folder)
+            .arg("serve")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let stderr = process.stderr.take().unwrap();
+        BufReader::new(stderr).read_line(&mut line).unwrap();
+        assert!(line.starts_with("Serving the agents of"), "{line}");
+        Self {
+            process,
+            folder: Rc::clone(folder),
+        }
+    }
+
+    fn client(&self, name: &'static str) -> Client {
+        let mut client = Client::start_in(&self.folder, can_all(), &[]);
+        client.name = name;
+        client
+    }
+
+    /// Say hello as a client would, but with `changes`. Returns all that the server says.
+    fn greet(&self, changes: Value) -> String {
+        let about = file_of_server(&self.folder).1;
+        let mut hello = json!({ "token": about["token"], "version": about["version"] });
+        for (key, value) in changes.as_object().unwrap() {
+            hello[key] = value.clone();
+        }
+        let port = about["port"].as_u64().unwrap();
+        let mut server = TcpStream::connect(("127.0.0.1", port as u16)).unwrap();
+        server.set_read_timeout(Some(PATIENCE)).unwrap();
+        let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let _ = server.write_all(format!("{hello}\n{list}\n").as_bytes());
+        let mut said = String::new();
+        // It may also reset the connection, as it does not read the second line.
+        let _ = server.read_to_string(&mut said);
+        said
+    }
+
+    fn end(&mut self) {
+        assert!(self.process.wait().unwrap().success());
+        let folders = state_folders(&self.folder);
+        assert!(
+            !folders
+                .iter()
+                .any(|folder| find_file_of_server(folder).is_some())
+        );
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn state_folders(folder: &Folder) -> [PathBuf; 2] {
+    // The second is macOS's.
+    ["agentpool-rs", "Library/Application Support/agentpool-rs"]
+        .map(|path| folder.path().join(path))
+}
+
+fn find_file_of_server(folder: &Path) -> Option<PathBuf> {
+    let files = std::fs::read_dir(folder).ok()?;
+    let mut files = files.map(|file| file.unwrap().path());
+    files.find(|file| file.extension().is_some_and(|end| end == "json"))
+}
+
+/// Where the shared server says how to find it, and what.
+fn file_of_server(folder: &Folder) -> (PathBuf, Value) {
+    let folders = state_folders(folder);
+    let mut files = folders
+        .iter()
+        .filter_map(|folder| find_file_of_server(folder));
+    let file = files.next().expect("a file");
+    let about = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    (file, about)
+}
+
+#[test]
+fn clients_share_the_agents_but_not_their_tasks() {
+    let shared = Shared::start(&folder());
+    let (mut one, mut two) = (shared.client("one"), shared.client("two"));
+    let (pid, _) = one.finish("pid", json!({}));
+    assert_eq!(two.finish("pid", json!({})).0, pid);
+
+    let task = one.start("permission", json!({}));
+    let state = one.wait(&task);
+    assert_eq!(state["status"], "input_required", "{state}");
+    let foreign = two.message("tasks/get", json!({ "taskId": task }));
+    assert!(foreign.get("error").is_some(), "{foreign}");
+    let prompt = two.overview()["prompts"][0].take();
+    assert_eq!(
+        (&prompt["client"], &prompt["waits_for_answer"]),
+        (&json!("one"), &json!(true))
+    );
+    let key = state["inputRequests"].as_object().unwrap().keys().next();
+    let answer = json!({ key.unwrap(): { "action": "accept", "content": { "decision": "yes" } } });
+    one.request(
+        "tasks/update",
+        json!({ "taskId": task, "inputResponses": answer }),
+    );
+    let state = one.wait(&task);
+    assert_eq!(texts(&state["result"]).0, "permission: yes", "{state}");
+
+    // Who leaves takes only their own prompts with them.
+    one.start("hang", json!({ "session": "session-1" }));
+    two.overview_when(|overview| overview["prompts"][0]["session"] == "session-1");
+    let task = two.start("permission", json!({ "session": "session-2" }));
+    drop(one.stdin.take());
+    assert!(one.server.wait().unwrap().success());
+    two.overview_when(|overview| {
+        let prompts = overview["prompts"].as_array().unwrap();
+        prompts.len() == 1 && prompts[0]["client"] == "two"
+    });
+    assert_eq!(two.wait(&task)["status"], "input_required");
+    assert_eq!(two.finish("pid", json!({})).0, pid);
+    let mut three = shared.client("three");
+    let more = json!({ "session": "session-1" });
+    three.overview_when(|overview| overview["agents"] == json!([{ "id": "fake" }]));
+    let start = Instant::now();
+    while three.finish("pid", more.clone()).0 != pid {
+        assert!(start.elapsed() < PATIENCE);
+    }
+}
+
+#[test]
+fn only_one_shared_server_runs_for_the_same_agents() {
+    let folder = folder();
+    let shared = Shared::start(&folder);
+    let second = server(&folder).arg("serve").output().unwrap();
+    assert!(!second.status.success());
+    let error = String::from_utf8(second.stderr).unwrap();
+    let process = format!("process {}", shared.process.id());
+    assert!(
+        error.contains("runs already") && error.contains(&process),
+        "{error}"
+    );
+
+    // While the first one ends, the next one waits.
+    shared.client("one").finish("hello", json!({}));
+    let (file, _) = file_of_server(&folder);
+    shared.greet(json!({ "stop": true }));
+    while file.exists() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Shared::start(&folder)
+        .client("two")
+        .finish("hello", json!({}));
+}
+
+#[test]
+fn nobody_gets_in_without_the_token() {
+    let mut shared = Shared::start(&folder());
+    let (file, about) = file_of_server(&shared.folder);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let _ = file;
+    assert_eq!(shared.greet(json!({ "token": "wrong" })), "");
+    assert_eq!(shared.greet(json!({ "token": "wrong", "stop": true })), "");
+    // Another version is only told who is there.
+    let welcome = json!({ "proof": about["proof"], "version": about["version"] });
+    let said = shared.greet(json!({ "version": "0.0.1" }));
+    assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), welcome);
+    // The server is still there, for one that knows it.
+    let mut client = shared.client("one");
+    client.finish("hello", json!({}));
+    let said = shared.greet(json!({ "stop": true, "version": "0.0.1" }));
+    assert_eq!(serde_json::from_str::<Value>(&said).unwrap(), welcome);
+    shared.end();
+}
+
+#[test]
+fn a_client_works_alone_if_no_shared_server_fits() {
+    let folder = folder();
+    let mut shared = Shared::start(&folder);
+    let mut inside = shared.client("inside");
+    let (pid, _) = inside.finish("pid", json!({}));
+    let mut alone = Client::start_in(&folder, can_all(), &["--alone"]);
+    assert_ne!(alone.finish("pid", json!({})).0, pid);
+
+    let (file, about) = file_of_server(&folder);
+    let is_alone = |change: &str, value: Value| {
+        let mut other = about.clone();
+        other[change] = value;
+        std::fs::write(&file, other.to_string()).unwrap();
+        let mut client = shared.client("alone");
+        assert_ne!(client.finish("pid", json!({})).0, pid, "{change}");
+        assert_eq!(
+            client.overview()["agents"],
+            json!([{ "id": "fake", "idle_seconds": 0 }])
+        );
+    };
+    is_alone("version", json!("0.0.1"));
+    is_alone("token", json!("wrong"));
+    // A program that says something else, or nothing at all.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    let program = std::thread::spawn(move || {
+        let (mut client, _) = other.accept().unwrap();
+        let _ = client.write_all(b"{\"proof\": \"wrong\"}\n");
+        let _silent = other.accept().unwrap();
+        // Until the client has given up.
+        let _ = client.read_to_end(&mut Vec::new());
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    is_alone("port", json!(port));
+    is_alone("port", json!(port));
+    program.join().unwrap();
+
+    std::fs::write(&file, about.to_string()).unwrap();
+    assert_eq!(shared.client("inside").finish("pid", json!({})).0, pid);
+    // Killed, it leaves its file.
+    shared.process.kill().unwrap();
+    shared.process.wait().unwrap();
+    assert!(file.exists());
+    assert_ne!(shared.client("alone").finish("pid", json!({})).0, pid);
+    Shared::start(&folder)
+        .client("inside")
+        .finish("pid", json!({}));
+}
+
+#[test]
+fn when_the_shared_server_ends_so_do_its_agents_and_clients() {
+    let mut shared = Shared::start(&folder());
+    let mut client = shared.client("one");
+    let (pid, _) = client.finish("pid", json!({}));
+    client.start("hang", json!({}));
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-2");
+    let is_there = |process: &str| {
+        let kill = Command::new("kill").args(["-0", process]).output();
+        kill.unwrap().status.success()
+    };
+    if cfg!(unix) {
+        assert!(is_there(&pid));
+        let server = shared.process.id().to_string();
+        assert!(Command::new("kill").arg(server).status().unwrap().success());
+    } else {
+        shared.greet(json!({ "stop": true }));
+    }
+    shared.end();
+    assert!(!client.server.wait().unwrap().success());
+    assert!(cfg!(windows) || !is_there(&pid));
 }

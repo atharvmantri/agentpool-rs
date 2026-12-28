@@ -292,7 +292,8 @@ impl Agents {
         Ok(in_use)
     }
 
-    async fn shut_down(&self) {
+    /// Cancel all turns and end all agents.
+    pub async fn shut_down(&self) {
         let agents = std::mem::take(&mut *self.running.lock().await);
         shut_down(agents.into_values()).await;
     }
@@ -367,7 +368,9 @@ impl Agents {
         )
     }
 
-    async fn list(&self, request: AgentInfo) -> Result<Value> {
+    /// `cwd` is the client's folder.
+    async fn list(&self, request: AgentInfo, cwd: Option<&Path>) -> Result<Value> {
+        let cwd = cwd.context("no working directory")?;
         if let Some(pick) = &request.pick {
             if request.agent.is_some() || request.search.is_some() || request.page.is_some() {
                 bail!(
@@ -375,9 +378,8 @@ impl Agents {
                      same), `search` and `page`."
                 );
             }
-            let cwd = std::env::current_dir().context("no working directory")?;
             let profiles = self.candidates(pick)?;
-            let choice = self.choose(pick, profiles, &cwd).await?;
+            let choice = self.choose(pick, profiles, cwd).await?;
             return Ok(choice.describe(request.limit.unwrap_or(BEST)));
         }
         if request.limit.is_some() {
@@ -413,9 +415,8 @@ impl Agents {
             scores,
             notes: Arc::default(),
         };
-        let cwd = std::env::current_dir().context("no working directory")?;
         // A search or a further page shows no quota.
-        let asked = self.offers(profiles, &cwd, selection.is_all()).await?;
+        let asked = self.offers(profiles, cwd, selection.is_all()).await?;
         let agents: Vec<Value> = asked
             .iter()
             .map(|a| describe_agent(a, &selection))
@@ -999,24 +1000,26 @@ fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
     }
 }
 
+/// The server of one client. The agents can be there for others too.
 #[derive(Clone)]
 pub struct Server {
     agents: Arc<Agents>,
     tasks: TaskManager,
+    cwd: Option<PathBuf>,
 }
 
 impl Server {
-    pub fn new(agents: Arc<Agents>) -> Self {
+    pub fn new(agents: Arc<Agents>, cwd: Option<PathBuf>) -> Self {
         Self {
             agents,
             tasks: TaskManager::new(),
+            cwd,
         }
     }
 
-    /// Cancel all turns and end all agents.
-    pub async fn shut_down(&self) {
+    /// The client is gone: cancel its turns.
+    pub fn leave(&self) {
         self.tasks.shutdown();
-        self.agents.shut_down().await;
     }
 }
 
@@ -1066,10 +1069,10 @@ impl ServerHandler for Server {
         );
         let set_enabled = Tool::new(
             SET_ENABLED,
-            "Turn an agent on or off when the user asks for it. Off, it ends with what it is doing \
-             here and is not offered any more until it is turned on again. This is saved in the \
-             user's agents, so it also counts in other clients and, after a restart, in the \
-             agentpool-rs app.",
+            "Turn an agent on or off when the user asks for it. Off, it ends with what it is doing, \
+             also for other clients of this server, and is not offered any more until it is turned \
+             on again. This is saved in the user's agents, so it also counts in other clients and, \
+             after a restart, in the agentpool-rs app.",
             schema_for_type::<SetEnabled>(),
         )
         .with_annotations(
@@ -1109,7 +1112,7 @@ impl ServerHandler for Server {
         match request.name.as_ref() {
             AGENT_INFO => {
                 let request: AgentInfo = arguments(request.arguments)?;
-                let agents = self.agents.list(request).await;
+                let agents = self.agents.list(request, self.cwd.as_deref()).await;
                 Ok(text_result(agents.map(|agents| agents.to_string())).into())
             }
             SET_ENABLED => {

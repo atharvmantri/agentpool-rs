@@ -940,7 +940,7 @@ impl WorkspaceMcpHttpServer {
         let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
         let addr = std_listener.local_addr()?;
         let listener = smol::net::TcpListener::try_from(std_listener)?;
-        let bearer_token = generate_bearer_token()?;
+        let bearer_token = random_token()?;
         let url = format!("http://{addr}/mcp");
 
         let token_for_loop = bearer_token.clone();
@@ -984,7 +984,7 @@ impl WorkspaceMcpHttpServer {
     }
 }
 
-fn generate_bearer_token() -> std::io::Result<String> {
+pub(crate) fn random_token() -> std::io::Result<String> {
     let mut buf = [0u8; 32];
     getrandom::fill(&mut buf)
         .map_err(|err| std::io::Error::other(format!("OS CSPRNG failed: {err}")))?;
@@ -996,7 +996,7 @@ fn generate_bearer_token() -> std::io::Result<String> {
     Ok(hex)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

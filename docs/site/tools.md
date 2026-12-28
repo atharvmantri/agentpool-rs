@@ -48,4 +48,6 @@ example Claude Code: `agent_info` and `ask_agent`, in the background if the clie
 They can name an agent or have the best model picked by its scores and the quota that is left, see and
 cancel what is running (`running_prompts`, `cancel_prompt`), and turn agents on and off
 (`set_agent_enabled`). An agent that was not used for 10 minutes ends, and starts again when it is needed.
+Each client has its own agent processes, unless you start `agentpool-mcp serve`: then all of them use the
+same ones, with nothing to change in the clients.
 Agents that only speak ACP v1, such as Gemini (`agy acp`) and `opencode acp`, work too. It is in each [release](https://github.com/phil65/agentpool-rs/releases/latest), see [its README](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp).

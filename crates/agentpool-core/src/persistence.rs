@@ -65,6 +65,23 @@ pub fn config_dir() -> Option<PathBuf> {
     platform_config_dir(APP_DIR_NAME)
 }
 
+/// Folder for what a running `agentpool-rs` program leaves for others on this machine
+/// (`~/.local/state/agentpool-rs`, `~/Library/Application Support/agentpool-rs`, or
+/// `%LOCALAPPDATA%\agentpool-rs`).
+pub fn state_dir() -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let folder = if cfg!(windows) {
+        PathBuf::from(set("LOCALAPPDATA")?)
+    } else if cfg!(target_os = "macos") {
+        return config_dir();
+    } else if let Some(folder) = set("XDG_STATE_HOME") {
+        PathBuf::from(folder)
+    } else {
+        PathBuf::from(set("HOME")?).join(".local").join("state")
+    };
+    Some(folder.join(APP_DIR_NAME))
+}
+
 /// Resolve a named config file inside [`config_dir`], falling back to a local
 /// `agentpool-rs-<file_name>` path if no platform config directory is available.
 pub fn config_file_path(file_name: &str) -> PathBuf {
