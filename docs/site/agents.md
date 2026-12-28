@@ -9,6 +9,9 @@ agents. The one you set as default connects when the app starts; you can switch 
 | Registry | an agent from the official ACP Registry; the app downloads it (checksums verified) or runs it with `npx` / `uvx` |
 | Remote | a `ws://`, `wss://`, `http://` or `https://` address, with an optional bearer token and headers |
 
+The switch of a saved agent turns it off: it ends, its tabs close, and neither the app nor
+[`agentpool-mcp`](tools.md) offers it until you turn it on again. Its settings and secrets stay.
+
 The registry tab shows whether an agent can run here: `Ready`, `Not on PATH`, or `Needs npx` / `uvx`.
 
 **Edit** on a saved profile opens it in the form; saving replaces it and keeps its id and default

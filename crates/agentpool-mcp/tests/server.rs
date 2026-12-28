@@ -36,7 +36,10 @@ impl Client {
                 "source": { "type": "custom", "command": command, "args": args },
             })
         };
+        let mut off = profile("off", example("fake_agent"), &[]);
+        off["disabled"] = json!(true);
         let agents = json!({ "agents": [
+            off,
             profile("fake", example("fake_agent"), &[]),
             profile("v1", example("fake_v1_agent"), &[]),
             profile("v1-echo", example("fake_v1_agent"), &["echo"]),
@@ -179,6 +182,44 @@ fn texts(result: &Value) -> (String, String) {
         text.unwrap_or_default().to_owned()
     };
     (text(0), text(1))
+}
+
+#[test]
+fn an_agent_that_is_turned_off_is_not_offered() {
+    let mut client = Client::with_tasks();
+    let (text, _) = texts(&client.call("agent_info", json!({})));
+    assert!(!text.contains(r#""id":"off""#), "{text}");
+    assert!(text.contains(r#""turned_off":["off"]"#), "{text}");
+    for name in ["off", "The off"] {
+        let (text, _) = texts(&client.call("agent_info", json!({ "agent": name })));
+        assert!(text.contains("`off` is turned off"), "{text}");
+    }
+}
+
+#[test]
+fn an_agent_can_be_turned_on_and_off() {
+    let mut client = Client::with_tasks();
+    let profiles = client.folder.path().join("agents.json");
+    let mut set = |agent: &str, enabled: bool| {
+        let set = json!({ "agent": agent, "enabled": enabled });
+        texts(&client.call("set_agent_enabled", set)).0
+    };
+    assert_eq!(set("The off", true), "`off` is on.");
+    assert_eq!(set("fake", false), "`fake` is off.");
+    assert_eq!(set("fake", false), "`fake` is off.");
+    assert!(set("nobody", true).contains("There is no agent"));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(profiles).unwrap()).unwrap();
+    let is_off = |agent: &&Value| agent["disabled"] == true;
+    let off: Vec<&Value> = saved["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(is_off)
+        .collect();
+    assert_eq!(off.len(), 1);
+    assert_eq!(off[0]["id"], "fake");
+    let (answer, _) = client.finish("hello", json!({ "agent": "off" }));
+    assert!(answer.starts_with("hello (prompt 1"), "{answer}");
 }
 
 #[test]
@@ -472,6 +513,25 @@ fn a_session_of_an_earlier_process_is_opened_again() {
     let state = client.wait(&task);
     assert_eq!(state["result"]["isError"], true, "{state}");
     assert!(texts(&state["result"]).0.contains("unknown"), "{state}");
+}
+
+#[test]
+fn meta_goes_to_the_agent_as_it_is_when_a_session_is_opened() {
+    let mut client = Client::with_tasks();
+    let meta = json!({ "fake": { "options": { "tools": ["Read"], "depth": 2 } } });
+    for session in [None, Some("stored")] {
+        let (answer, _) = client.finish("meta", json!({ "meta": meta, "session": session }));
+        assert_eq!(serde_json::from_str::<Value>(&answer).unwrap(), meta);
+    }
+    let task = client.start("meta", json!({ "meta": meta, "session": "stored" }));
+    let state = client.wait(&task);
+    assert_eq!(state["result"]["isError"], true, "{state}");
+    let (error, _) = texts(&state["result"]);
+    assert!(
+        error.contains("only counts when a session is opened"),
+        "{error}"
+    );
+    assert_eq!(client.finish("meta", json!({})).0, "null");
 }
 
 #[test]

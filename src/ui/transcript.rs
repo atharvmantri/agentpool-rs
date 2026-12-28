@@ -14,7 +14,7 @@ use crate::state::{AppState, PaneTarget};
 
 pub fn render_connect_bar(s: &AppState, target: &PaneTarget, k: &Kit) -> El {
     let conn = target.connection(s);
-    let profiles = s.agent_profiles.profiles();
+    let profiles: Vec<_> = s.agent_profiles.enabled().collect();
     let mut card = col()
         .key(target.key("connect-bar"))
         .w_full()

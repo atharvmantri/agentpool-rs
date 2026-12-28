@@ -8,6 +8,7 @@ profiles of the agentpool-rs app.
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
+| `set_agent_enabled` | turns an agent on or off, marked as destructive |
 
 There are no roles and no built-in prompts: the caller writes the prompt.
 
@@ -33,6 +34,9 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   meets it, `agent_info` lists the best ones (5, or `limit`). See [below](#pick).
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
   the prompt isn't sent.
+- **Settings of the agent's own.** `meta` is sent as it is, as `_meta` of the request that opens the
+  session. What an agent takes there, only its own docs say, and it ignores the rest. Claude Code takes the
+  options of its Agent SDK: `{"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}`.
 
 ## Pick
 
@@ -110,6 +114,10 @@ file given with `--agents`:
   ]
 }
 ```
+
+An agent that is turned off, in the app or with `set_agent_enabled`, has `"disabled": true` in the file.
+It is not offered; `agent_info` only names it under `turned_off`. The app reads the file when it starts,
+and writes its own state when something changes there: turn agents on and off in the app while it runs.
 
 An agent starts when it is first needed and runs until the client ends the server. A turn that is
 still running then ends too.

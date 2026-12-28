@@ -9,7 +9,7 @@ pub(super) fn render_agent_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let active = s.active_connection();
     let query = s.agent_picker_query.text.trim().to_lowercase();
     let mut agent_list = col().key("picker-agent-list").w(44.0).gap(4.0);
-    for profile in s.agent_profiles.profiles() {
+    for profile in s.agent_profiles.enabled() {
         let id = profile.id.clone();
         let selected = active.active_profile_id.as_deref() == Some(id.as_str());
         let logo = if let Some(image) = s.agent_picker_icons.get(&profile.id) {

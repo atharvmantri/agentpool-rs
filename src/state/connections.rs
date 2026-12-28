@@ -116,8 +116,7 @@ impl AppState {
     pub fn ensure_saved_agent_connections(&mut self) {
         let mut ids: Vec<_> = self
             .agent_profiles
-            .profiles()
-            .iter()
+            .enabled()
             .map(|profile| profile.id.clone())
             .collect();
         // Reuse the initial empty connection for the remembered UI selection.
@@ -383,7 +382,8 @@ impl AppState {
             }
             return;
         }
-        let Some(profile) = self.agent_profiles.find(id).cloned() else {
+        let profile = self.agent_profiles.find(id).filter(|p| !p.disabled);
+        let Some(profile) = profile.cloned() else {
             return;
         };
         let mut setup = self.connect_setup_for_profile(Some(&profile.id));
@@ -406,6 +406,45 @@ impl AppState {
                 self.active_connection_mut().last_error = Some(err.to_string());
             }
         }
+    }
+
+    /// Turn a saved agent on, which starts it, or off, which ends it and closes its tabs.
+    pub fn toggle_agent_profile(&mut self, id: &str) {
+        let Some(profile) = self.agent_profiles.find(id) else {
+            return;
+        };
+        let disabled = !profile.disabled;
+        self.agent_profiles.set_disabled(id, disabled);
+        if let Err(err) = self.agent_profiles.save() {
+            tracing::warn!(
+                "Could not save `{}`: {err}",
+                self.agent_profiles.path().display()
+            );
+        }
+        if disabled {
+            // What another agent has delegated to it goes on.
+            let connections = self.connections.iter();
+            let own = connections
+                .filter(|conn| conn.active_profile_id.as_deref() == Some(id) && !conn.delegated)
+                .map(|conn| conn.id);
+            for conn_id in own.collect::<Vec<_>>() {
+                if self.connections.len() > 1 {
+                    self.close_connection(conn_id);
+                } else {
+                    self.stop_connection(conn_id);
+                }
+            }
+            if self.selected_profile_id.as_deref() == Some(id) {
+                let active = self.active_connection().active_profile_id.clone();
+                self.selected_profile_id = active.filter(|active| active != id).or_else(|| {
+                    let default = self.agent_profiles.default_profile();
+                    default.map(|p| p.id.clone())
+                });
+            }
+        } else if self.runtime.is_some() {
+            self.start_agent_profile(id);
+        }
+        self.sync_workspace_mcp_snapshot();
     }
 
     /// Stop one saved agent process without changing the selected agent.
@@ -464,7 +503,8 @@ impl AppState {
     /// Start a saved agent's ACP connection for quota/status. A session is only started if the
     /// one in use cannot be loaded again.
     pub fn start_agent_profile(&mut self, profile_id: &str) {
-        let Some(profile) = self.agent_profiles.find(profile_id).cloned() else {
+        let profile = self.agent_profiles.find(profile_id);
+        let Some(profile) = profile.filter(|p| !p.disabled).cloned() else {
             return;
         };
         let Some(conn_id) = self

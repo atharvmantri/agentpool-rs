@@ -43,7 +43,7 @@ impl AppState {
             {
                 self.workspace_mcp_http = Some(http);
             }
-            self.session_setup.workspace_mcp = Some(WorkspaceMcpTarget {
+            self.session_setup.workspace_mcp = Some(Box::new(WorkspaceMcpTarget {
                 http_url: self
                     .workspace_mcp_http
                     .as_ref()
@@ -52,7 +52,7 @@ impl AppState {
                     .workspace_mcp_http
                     .as_ref()
                     .map(|h| h.bearer_token().to_string()),
-            });
+            }));
         } else {
             self.workspace_mcp_http = None;
             self.session_setup.workspace_mcp = None;
@@ -101,8 +101,7 @@ impl AppState {
         let default_id = self.agent_profiles.default_agent_id().map(str::to_string);
         let agent_profiles = self
             .agent_profiles
-            .profiles()
-            .iter()
+            .enabled()
             .map(|p| WorkspaceAgentProfileInfo {
                 id: p.id.clone(),
                 name: p.name.clone(),
@@ -455,8 +454,7 @@ impl AppState {
 
         let matched_profile = self
             .agent_profiles
-            .profiles()
-            .iter()
+            .enabled()
             .find(|p| p.id == target_trimmed || p.name.eq_ignore_ascii_case(target_trimmed))
             .cloned();
 
@@ -954,6 +952,7 @@ mod tests {
             default_config_options: Default::default(),
             local_tools: false,
             local_tools_trust_agent: false,
+            disabled: false,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         });

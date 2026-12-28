@@ -95,6 +95,9 @@ pub struct SessionSetupOptions {
     /// Ordered initial ACP session option values; applied only when `session.options` is advertised.
     #[serde(default)]
     pub initial_config_options: Vec<(String, serde_json::Value)>,
+    /// `_meta` of the request: settings that are the agent's own, sent as they are.
+    #[serde(skip)]
+    pub meta: Option<Box<serde_json::Map<String, serde_json::Value>>>,
     /// Picker connection: wait for a model choice before creating the first session.
     #[serde(skip)]
     pub defer_initial_session: bool,
@@ -102,7 +105,7 @@ pub struct SessionSetupOptions {
     pub mcp_servers: Vec<McpServerConfig>,
     /// When `Some`, automatically attach the built-in `agentpool-workspace` MCP server.
     #[serde(skip)]
-    pub workspace_mcp: Option<WorkspaceMcpTarget>,
+    pub workspace_mcp: Option<Box<WorkspaceMcpTarget>>,
     /// Offer the built-in `agentpool-local` MCP server (files and shell of this machine) to
     /// the agent; set from the connected profile's `local_tools`. Read from `Connect` only:
     /// it holds for every session of the connection.

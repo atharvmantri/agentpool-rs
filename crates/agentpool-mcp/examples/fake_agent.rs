@@ -2,7 +2,8 @@
 //!
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled,
 //! `fail` ends with an error, `short` is over before it was told that it runs, `form` asks
-//! something that belongs to no session, `files` tells what is attached, anything else is echoed with the session's options.
+//! something that belongs to no session, `files` tells what is attached, `meta` the `_meta` its
+//! session was opened with, anything else is echoed with the session's options.
 //!
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`.
@@ -16,6 +17,7 @@ struct Session {
     model: String,
     mode: String,
     prompts: usize,
+    meta: Value,
 }
 
 fn send(message: &Value) {
@@ -92,6 +94,7 @@ fn main() {
         model: "small".into(),
         mode: "edit".into(),
         prompts: 0,
+        meta: Value::Null,
     };
     let mut used = 0.0;
     let mut folder = std::path::PathBuf::new();
@@ -149,13 +152,17 @@ fn main() {
             "session/new" => {
                 folder = params["cwd"].as_str().unwrap().into();
                 let session = format!("session-{}", sessions.len() + 1);
-                sessions.insert(session.clone(), new_session());
+                let mut opened = new_session();
+                opened.meta = params["_meta"].clone();
+                sessions.insert(session.clone(), opened);
                 respond(json!({
                     "sessionId": session, "configOptions": options("small", "edit"),
                 }));
             }
             "session/resume" if session == "stored" => {
-                sessions.insert(session, new_session());
+                let mut opened = new_session();
+                opened.meta = params["_meta"].clone();
+                sessions.insert(session, opened);
                 respond(json!({ "configOptions": options("small", "edit") }));
             }
             "session/set_config_option" => {
@@ -247,6 +254,10 @@ fn main() {
                             })
                             .collect();
                         say(&session, prompt, &kinds.join(", "));
+                        idle(&session, "end_turn");
+                    }
+                    "meta" => {
+                        say(&session, prompt, &open.meta.to_string());
                         idle(&session, "end_turn");
                     }
                     "hang" => hanging = Some(session),

@@ -1134,6 +1134,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
         let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
 
         let setup = SessionSetupOptions {
+            meta: None,
             additional_directories: vec![abs_cwd.clone()],
             system_prompt: Some("Be concise.".to_string()),
             system_prompt_mode: crate::services::agent::SystemPromptModeUi::Override,
@@ -2025,6 +2026,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
         let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
 
         let setup = SessionSetupOptions {
+            meta: None,
             additional_directories: vec![],
             system_prompt: None,
             system_prompt_mode: crate::services::agent::SystemPromptModeUi::Append,
@@ -2756,6 +2758,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
         });
 
         let setup = SessionSetupOptions {
+            meta: None,
             additional_directories: vec![],
             system_prompt: None,
             system_prompt_mode: crate::services::agent::SystemPromptModeUi::Append,
@@ -7176,6 +7179,7 @@ fn local_tools_reach_only_folders_chosen_on_this_machine() {
 
     // Also when the connection starts without a session of its own.
     let deferred = SessionSetupOptions {
+        meta: None,
         defer_initial_session: true,
         ..setup
     };

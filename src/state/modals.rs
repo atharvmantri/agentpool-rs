@@ -660,6 +660,7 @@ impl AppState {
                 .unwrap_or_default(),
             local_tools: self.agents_modal.local_tools,
             local_tools_trust_agent: self.agents_modal.local_tools_trust_agent,
+            disabled: old.as_ref().is_some_and(|p| p.disabled),
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         };

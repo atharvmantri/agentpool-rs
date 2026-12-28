@@ -2000,6 +2000,12 @@ impl AppState {
                         cwd,
                         draft,
                     } => {
+                        let profile = profile_id
+                            .as_deref()
+                            .and_then(|id| self.agent_profiles.find(id));
+                        if profile.is_some_and(|p| p.disabled) {
+                            continue; // Another agent does not know the session.
+                        }
                         let conn_id = profile_id
                             .as_deref()
                             .and_then(|pid| {

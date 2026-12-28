@@ -28,6 +28,7 @@ use crate::questions::Question;
 
 const AGENT_INFO: &str = "agent_info";
 const ASK_AGENT: &str = "ask_agent";
+const SET_ENABLED: &str = "set_agent_enabled";
 
 /// A result stays readable for a day after the call, and so does a question.
 const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -68,6 +69,14 @@ struct AgentInfo {
     pick: Option<Pick>,
     /// With `pick`: how many models, 5 without it.
     limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SetEnabled {
+    /// The agent's ID or name.
+    agent: String,
+    enabled: bool,
 }
 
 /// The option values a call asks for.
@@ -150,6 +159,10 @@ struct AskAgent {
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
     options: BTreeMap<String, Value>,
+    /// Settings of the agent's own for a new session, sent as `_meta` of ACP's `session/new`. An
+    /// agent ignores what it doesn't know. Claude Code takes the options of its Agent SDK, e.g.
+    /// {"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}.
+    meta: Option<Map<String, Value>>,
 }
 
 /// The agents of a profile file, started when they are needed and kept running.
@@ -169,27 +182,39 @@ impl Agents {
     }
 
     /// Read on every call: the file changes when the user adds an agent in the app.
-    fn profiles(&self) -> Vec<AgentProfile> {
+    fn store(&self) -> AgentProfileStore {
         AgentProfileStore::load_from(self.profiles.clone())
-            .profiles()
-            .to_vec()
+    }
+
+    /// Those that the user has not turned off.
+    fn profiles(&self) -> Vec<AgentProfile> {
+        self.store().enabled().cloned().collect()
     }
 
     fn find(&self, agent: &str) -> Result<AgentProfile> {
-        let profiles = self.profiles();
-        let wanted = agent.trim();
-        let by_id = profiles.iter().find(|profile| profile.id == wanted);
-        by_id
-            .or_else(|| {
-                profiles
-                    .iter()
-                    .find(|profile| profile.name.eq_ignore_ascii_case(wanted))
-            })
-            .cloned()
-            .ok_or_else(|| {
-                let known: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
-                anyhow!("There is no agent `{wanted}`. Known: {}", known.join(", "))
-            })
+        let profile = find_profile(&self.store(), agent)?;
+        if profile.disabled {
+            bail!("`{}` is turned off, see `{SET_ENABLED}`.", profile.id);
+        }
+        Ok(profile)
+    }
+
+    /// Turn an agent on or off in the profile file. Off, it also ends here.
+    async fn set_enabled(&self, request: SetEnabled) -> Result<String> {
+        let mut store = self.store();
+        let AgentProfile { id, disabled, .. } = find_profile(&store, &request.agent)?;
+        if disabled == request.enabled {
+            store.set_disabled(&id, !request.enabled);
+            store.save().context("could not save the agents")?;
+        }
+        if request.enabled {
+            return Ok(format!("`{id}` is on."));
+        }
+        let agent = self.running.lock().await.remove(&id);
+        if let Some(agent) = agent {
+            agent.shut_down().await;
+        }
+        Ok(format!("`{id}` is off."))
     }
 
     /// The running agent of `profile`; started (again) if there is none or its profile changed.
@@ -253,7 +278,7 @@ impl Agents {
 
     fn no_agents(&self) -> anyhow::Error {
         anyhow!(
-            "No agents are set up in {}. Add them in the agentpool-rs app or in that file.",
+            "No agents are set up and turned on in {}. Add them in the agentpool-rs app or in that file.",
             self.profiles.display()
         )
     }
@@ -281,7 +306,14 @@ impl Agents {
             Some(agent) => vec![self.find(agent)?],
             None => self.profiles(),
         };
-        if profiles.is_empty() {
+        let off: Vec<String> = if detailed {
+            Vec::new()
+        } else {
+            let store = self.store();
+            let off = store.profiles().iter().filter(|p| p.disabled);
+            off.map(|p| p.id.clone()).collect()
+        };
+        if profiles.is_empty() && off.is_empty() {
             return Err(self.no_agents());
         }
         let (catalog, scores) = if detailed {
@@ -305,6 +337,9 @@ impl Agents {
             .map(|a| describe_agent(a, &selection))
             .collect();
         let mut list = json!({ "agents": agents });
+        if !off.is_empty() {
+            list["turned_off"] = json!(off);
+        }
         if let Ok(notes) = selection.notes.lock()
             && !notes.is_empty()
         {
@@ -464,6 +499,7 @@ impl Agents {
             cwd: request.cwd,
             session: request.session,
             options,
+            meta: request.meta,
         };
         let answer = agent.ask(prompt, user).await;
         match choice {
@@ -474,6 +510,19 @@ impl Agents {
             None => Ok((answer?, None)),
         }
     }
+}
+
+/// By ID, or else by name, also if it is turned off.
+fn find_profile(store: &AgentProfileStore, agent: &str) -> Result<AgentProfile> {
+    let wanted = agent.trim();
+    let mut profiles = store.profiles().iter();
+    let found = store
+        .find(wanted)
+        .or_else(|| profiles.find(|profile| profile.name.eq_ignore_ascii_case(wanted)));
+    found.cloned().ok_or_else(|| {
+        let known: Vec<&str> = store.profiles().iter().map(|p| p.id.as_str()).collect();
+        anyhow!("There is no agent `{wanted}`. Known: {}", known.join(", "))
+    })
 }
 
 fn is_remote(profile: &AgentProfile) -> bool {
@@ -804,6 +853,13 @@ impl User for Client {
     }
 }
 
+fn text_result(result: Result<String>) -> CallToolResult {
+    match result {
+        Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+        Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
+    }
+}
+
 fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
     let text = ContentBlock::text;
     match answer {
@@ -891,7 +947,25 @@ impl ServerHandler for Server {
              mode allows; what it needs permission for goes to the user.",
             schema_for_type::<AskAgent>(),
         );
-        Ok(ListToolsResult::with_all_items(vec![list, ask]))
+        let set_enabled = Tool::new(
+            SET_ENABLED,
+            "Turn an agent on or off when the user asks for it. Off, it ends with what it is doing \
+             here and is not offered any more until it is turned on again. This is saved in the \
+             user's agents, so it also counts in other clients and, after a restart, in the \
+             agentpool-rs app.",
+            schema_for_type::<SetEnabled>(),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true),
+        );
+        Ok(ListToolsResult::with_all_items(vec![
+            list,
+            ask,
+            set_enabled,
+        ]))
     }
 
     async fn call_tool(
@@ -902,15 +976,12 @@ impl ServerHandler for Server {
         match request.name.as_ref() {
             AGENT_INFO => {
                 let request: AgentInfo = arguments(request.arguments)?;
-                let result = match self.agents.list(request).await {
-                    Ok(agents) => {
-                        CallToolResult::success(vec![ContentBlock::text(agents.to_string())])
-                    }
-                    Err(error) => {
-                        CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))])
-                    }
-                };
-                Ok(result.into())
+                let agents = self.agents.list(request).await;
+                Ok(text_result(agents.map(|agents| agents.to_string())).into())
+            }
+            SET_ENABLED => {
+                let request: SetEnabled = arguments(request.arguments)?;
+                Ok(text_result(self.agents.set_enabled(request).await).into())
             }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;

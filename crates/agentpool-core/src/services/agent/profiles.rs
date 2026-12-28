@@ -33,6 +33,9 @@ pub struct AgentProfile {
     /// trusts; the directory limits, timeouts and output caps still apply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_tools_trust_agent: bool,
+    /// Turned off by the user: it stays saved, but is not started and nobody can use it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
     /// Env vars (custom / registry) or headers (remote) whose values live in the system
     /// keyring (`agent/<id>/<env|header>/<KEY>`, see [`crate::secrets`]) and are left out of
     /// `source`.
@@ -97,6 +100,7 @@ impl AgentProfile {
             default_config_options: BTreeMap::new(),
             local_tools: false,
             local_tools_trust_agent: false,
+            disabled: false,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         }
@@ -121,6 +125,7 @@ impl AgentProfile {
             default_config_options: BTreeMap::new(),
             local_tools: false,
             local_tools_trust_agent: false,
+            disabled: false,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         }
@@ -168,6 +173,7 @@ impl AgentProfile {
             default_config_options: BTreeMap::new(),
             local_tools: false,
             local_tools_trust_agent: false,
+            disabled: false,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         }
@@ -581,6 +587,11 @@ impl AgentProfileStore {
         &self.data.agents
     }
 
+    /// The profiles that are not turned off.
+    pub fn enabled(&self) -> impl Iterator<Item = &AgentProfile> {
+        self.data.agents.iter().filter(|p| !p.disabled)
+    }
+
     pub fn default_agent_id(&self) -> Option<&str> {
         self.data.default_agent.as_deref()
     }
@@ -598,12 +609,19 @@ impl AgentProfileStore {
         })
     }
 
+    /// The profile set as the default, or the first one if that is turned off.
     pub fn default_profile(&self) -> Option<&AgentProfile> {
-        self.data
-            .default_agent
-            .as_deref()
-            .and_then(|id| self.find(id))
-            .or_else(|| self.data.agents.first())
+        let id = self.data.default_agent.as_deref();
+        self.enabled()
+            .find(|p| Some(p.id.as_str()) == id)
+            .or_else(|| self.enabled().next())
+    }
+
+    /// Turn a profile on or off.
+    pub fn set_disabled(&mut self, id: &str, disabled: bool) {
+        if let Some(profile) = self.data.agents.iter_mut().find(|p| p.id == id) {
+            profile.disabled = disabled;
+        }
     }
 
     /// Insert a new profile or replace an existing profile with the same `id`.
@@ -1023,6 +1041,11 @@ mod tests {
         assert!(first.to_launch_target().unwrap().to_acp_agent().is_ok());
 
         let mut mutated = reloaded;
+        // Turned off, it stays the default for when it is turned on again.
+        mutated.set_disabled(&id2, true);
+        assert_eq!(mutated.default_profile().unwrap().id, id1);
+        assert_eq!(mutated.enabled().count(), 1);
+        assert_eq!(mutated.default_agent_id(), Some(id2.as_str()));
         assert!(mutated.remove(&id2));
         assert_eq!(mutated.default_agent_id(), Some(id1.as_str()));
 

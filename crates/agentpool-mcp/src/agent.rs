@@ -15,7 +15,7 @@ use agentpool_core::services::agent::{
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
 use anyhow::{Context as _, Result, anyhow, bail};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::questions::{Question, Reply};
@@ -46,6 +46,8 @@ pub struct Prompt {
     pub session: Option<String>,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
     pub options: BTreeMap<String, Value>,
+    /// `_meta` of the request that opens the session.
+    pub meta: Option<Map<String, Value>>,
 }
 
 /// What came of a [`Prompt`].
@@ -333,7 +335,7 @@ impl Agent {
                 return Some(told);
             }
         }
-        let session = self.create(cwd).await.ok()?;
+        let session = self.create(cwd, None).await.ok()?;
         let told = self.ask_quota().await;
         {
             let mut state = self.lock();
@@ -361,11 +363,11 @@ impl Agent {
         self.connected().await?;
         let session = match prompt.session {
             Some(session) => {
-                self.resume(&session, &prompt.cwd).await?;
+                self.resume(&session, &prompt.cwd, prompt.meta).await?;
                 session
             }
             None => {
-                let session = self.create(&prompt.cwd).await?;
+                let session = self.create(&prompt.cwd, prompt.meta).await?;
                 for (key, value) in &self.profile.default_config_options {
                     // The app saved them for this agent: one that is gone is no reason to stop.
                     if !prompt.options.contains_key(key) {
@@ -466,14 +468,17 @@ impl Agent {
         })
     }
 
-    async fn create(&self, cwd: &Path) -> Result<String> {
+    async fn create(&self, cwd: &Path, meta: Option<Map<String, Value>>) -> Result<String> {
         let request = {
             let mut state = self.lock();
             state.requests += 1;
             let request = state.requests;
             state.conn.send(AgentRequest::NewSession {
                 cwd: Some(cwd.to_path_buf()),
-                setup: SessionSetupOptions::default(),
+                setup: SessionSetupOptions {
+                    meta: meta.map(Box::new),
+                    ..Default::default()
+                },
                 delegation_id: Some(request),
             });
             request
@@ -486,13 +491,29 @@ impl Agent {
     }
 
     /// Open `session` again if this process has not got it open already.
-    async fn resume(&self, session: &str, cwd: &Path) -> Result<()> {
+    async fn resume(
+        &self,
+        session: &str,
+        cwd: &Path,
+        meta: Option<Map<String, Value>>,
+    ) -> Result<()> {
         {
             let mut state = self.lock();
+            let is_open = match state.resumed.get(session) {
+                Some(resume) => matches!(resume, Resume::Open),
+                None => state.thread(session).is_some(),
+            };
+            if is_open {
+                if meta.is_some() {
+                    bail!(
+                        "`meta` only counts when a session is opened, and `{session}` is open: \
+                         leave it out, or start a new session."
+                    );
+                }
+                return Ok(());
+            }
             match state.resumed.get(session) {
-                Some(Resume::Open) => return Ok(()),
-                Some(Resume::Waiting) => {}
-                None if state.thread(session).is_some() => return Ok(()),
+                Some(Resume::Open | Resume::Waiting) => {}
                 None | Some(Resume::Failed(_)) => {
                     state.resumed.insert(session.to_owned(), Resume::Waiting);
                     state.conn.send(AgentRequest::ResumeSession {
@@ -500,7 +521,10 @@ impl Agent {
                         cwd: cwd.to_path_buf(),
                         title: None,
                         cursor: None,
-                        setup: SessionSetupOptions::default(),
+                        setup: SessionSetupOptions {
+                            meta: meta.map(Box::new),
+                            ..Default::default()
+                        },
                     });
                 }
             }

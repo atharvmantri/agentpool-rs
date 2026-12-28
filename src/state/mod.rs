@@ -206,6 +206,7 @@ impl AppState {
         let settings = settings_store.settings().clone();
         let (mcp_servers, secret_refs) = settings.enabled_mcp_setup();
         let mut session_setup = SessionSetupOptions {
+            meta: None,
             additional_directories: Vec::new(),
             system_prompt: settings.default_system_prompt.clone(),
             system_prompt_mode: settings.default_system_prompt_mode,
@@ -218,10 +219,10 @@ impl AppState {
             secret_refs,
         };
         if settings.workspace_mcp_enabled {
-            session_setup.workspace_mcp = Some(WorkspaceMcpTarget {
+            session_setup.workspace_mcp = Some(Box::new(WorkspaceMcpTarget {
                 http_url: None,
                 http_bearer_token: None,
-            });
+            }));
         }
 
         let selected_profile_id = agent_profiles.default_profile().map(|p| p.id.clone());

@@ -55,12 +55,44 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 let pid_process = p.id.clone();
                 let pid_edit = p.id.clone();
                 let pid_del = p.id.clone();
+                let pid_toggle = p.id.clone();
                 let is_editing = editing.is_some_and(|e| e.id == p.id);
                 let process_running = s.connections.iter().any(|conn| {
                     conn.active_profile_id.as_deref() == Some(p.id.as_str())
                         && !conn.delegated
                         && (conn.is_connected() || conn.is_connecting() || conn.is_auth_required())
                 });
+                let use_buttons = if p.disabled {
+                    Vec::new()
+                } else {
+                    vec![
+                        Button::new("Use")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Regular)
+                            .help("Switch to this agent and open a session if needed")
+                            .on_press(move |app: &mut AppState| {
+                                app.connect_profile_by_id(&pid_conn);
+                                app.active_modal = None;
+                            })
+                            .build(k),
+                        Button::new(if process_running { "Stop" } else { "Start" })
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Regular)
+                            .help(if process_running {
+                                "Stop this agent process and close its open session handles"
+                            } else {
+                                "Start this agent process without opening a session"
+                            })
+                            .on_press(move |app: &mut AppState| {
+                                if process_running {
+                                    app.stop_agent_profile(&pid_process);
+                                } else {
+                                    app.start_agent_profile(&pid_process);
+                                }
+                            })
+                            .build(k),
+                    ]
+                };
                 cards.push(
                     row()
                         .key(format!("prof-card-{ix}"))
@@ -80,6 +112,20 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             },
                         )
                         .child(
+                            Switch::new(!p.disabled)
+                                .label(format!("Use {}", p.name))
+                                .hide_label()
+                                .on_toggle(move |app: &mut AppState| {
+                                    app.toggle_agent_profile(&pid_toggle);
+                                })
+                                .build(k)
+                                .help(if p.disabled {
+                                    "Turn this agent on"
+                                } else {
+                                    "Turn this agent off: it is stopped, its tabs close, and agentpool-mcp does not offer it"
+                                }),
+                        )
+                        .child(
                             col()
                                 .grow(1.0)
                                 .min_w(0.0)
@@ -94,7 +140,11 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                             text(p.name.clone())
                                                 .key(format!("prof-name-{ix}"))
                                                 .font(k.ty.small_medium)
-                                                .color(k.c.text_base)
+                                                .color(if p.disabled {
+                                                    k.c.text_muted
+                                                } else {
+                                                    k.c.text_base
+                                                })
                                                 .shrink()
                                                 .min_w(0.0)
                                                 .truncate(),
@@ -119,35 +169,7 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                         .truncate(),
                                 ),
                         )
-                        .child(
-                            Button::new("Use")
-                                .variant(ButtonVariant::Contrast)
-                                .control_size(ControlSize::Regular)
-                                .help("Switch to this agent and open a session if needed")
-                                .on_press(move |app: &mut AppState| {
-                                    app.connect_profile_by_id(&pid_conn);
-                                    app.active_modal = None;
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(if process_running { "Stop" } else { "Start" })
-                                .variant(ButtonVariant::GhostMuted)
-                                .control_size(ControlSize::Regular)
-                                .help(if process_running {
-                                    "Stop this agent process and close its open session handles"
-                                } else {
-                                    "Start this agent process without opening a session"
-                                })
-                                .on_press(move |app: &mut AppState| {
-                                    if process_running {
-                                        app.stop_agent_profile(&pid_process);
-                                    } else {
-                                        app.start_agent_profile(&pid_process);
-                                    }
-                                })
-                                .build(k),
-                        )
+                        .children(use_buttons)
                         .child(
                             Button::new("Edit")
                                 .variant(ButtonVariant::GhostMuted)

@@ -259,7 +259,7 @@ pub(super) fn build_new_session_request(
     }
     let mut mcp_servers = convert_mcp_servers_with_workspace(
         &setup.mcp_servers,
-        setup.workspace_mcp.as_ref(),
+        setup.workspace_mcp.as_deref(),
         capabilities,
         bridge,
     );
@@ -272,6 +272,9 @@ pub(super) fn build_new_session_request(
     }
     if capabilities.can_session_options {
         req = req.config_options(initial_config_options(&setup.initial_config_options));
+    }
+    if let Some(meta) = &setup.meta {
+        req = req.meta(meta.as_ref().clone());
     }
     req
 }
@@ -340,7 +343,7 @@ pub(super) fn build_resume_session_request(
     }
     let mut mcp_servers = convert_mcp_servers_with_workspace(
         &setup.mcp_servers,
-        setup.workspace_mcp.as_ref(),
+        setup.workspace_mcp.as_deref(),
         capabilities,
         bridge,
     );
@@ -353,6 +356,9 @@ pub(super) fn build_resume_session_request(
     }
     if capabilities.can_session_options {
         req = req.config_options(initial_config_options(&setup.initial_config_options));
+    }
+    if let Some(meta) = &setup.meta {
+        req = req.meta(meta.as_ref().clone());
     }
     req
 }
@@ -379,7 +385,7 @@ pub(super) fn build_fork_session_request(
     }
     let mut mcp_servers = convert_mcp_servers_with_workspace(
         &setup.mcp_servers,
-        setup.workspace_mcp.as_ref(),
+        setup.workspace_mcp.as_deref(),
         capabilities,
         bridge,
     );
@@ -389,6 +395,9 @@ pub(super) fn build_fork_session_request(
     }
     if let Some(sp) = build_system_prompt(setup, capabilities) {
         req = req.system_prompt(sp);
+    }
+    if let Some(meta) = &setup.meta {
+        req = req.meta(meta.as_ref().clone());
     }
     req
 }

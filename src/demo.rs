@@ -119,6 +119,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
         default_config_options: BTreeMap::new(),
         local_tools: false,
         local_tools_trust_agent: false,
+        disabled: false,
         secret_keys: Vec::new(),
         bearer_token_in_keyring: false,
     });
@@ -135,6 +136,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
         default_config_options: BTreeMap::new(),
         local_tools: true,
         local_tools_trust_agent: false,
+        disabled: false,
         secret_keys: Vec::new(),
         bearer_token_in_keyring: false,
     });
@@ -1224,6 +1226,7 @@ pub fn scene_agent_picker(s: &mut AppState) {
 
 pub fn scene_agents(s: &mut AppState) {
     seed_rich_connected_workspace(s, true);
+    s.agent_profiles.set_disabled("remote-opencode", true);
     s.active_modal = Some(ActiveModal::AgentsManager);
 }
 

@@ -191,6 +191,47 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_turned_off_is_gone_until_it_is_turned_on() {
+        use std::collections::BTreeMap;
+
+        use agentpool_core::services::agent::{AgentProfile, AgentProfileStore};
+
+        let folder = std::env::temp_dir().join(format!("agentpool-off-{}", std::process::id()));
+        let file = folder.join("agents.json");
+        let mut state = AppState::init();
+        state.agent_profiles = AgentProfileStore::empty(file.clone());
+        for id in ["claude", "codex"] {
+            let profile = AgentProfile::custom(id, id, id, vec![], BTreeMap::new());
+            state.agent_profiles.upsert(profile);
+        }
+        state.selected_profile_id = Some("claude".into());
+        state.ensure_saved_agent_connections();
+        assert_eq!(state.connections.len(), 2);
+
+        state.toggle_agent_profile("claude");
+        assert!(AgentProfileStore::load_from(file.clone()).profiles()[0].disabled);
+        assert_eq!(state.selected_profile_id.as_deref(), Some("codex"));
+        state.ensure_saved_agent_connections();
+        state.start_agent_profile("claude");
+        state.connect_profile_by_id("claude");
+        let agents = |state: &AppState| -> Vec<Option<String>> {
+            let connections = state.connections.iter();
+            connections.map(|c| c.active_profile_id.clone()).collect()
+        };
+        assert_eq!(agents(&state), [Some("codex".to_owned())]);
+
+        // The last connection can't be closed.
+        state.toggle_agent_profile("codex");
+        assert_eq!(state.connections.len(), 1);
+        assert_eq!(state.selected_profile_id, None);
+
+        state.toggle_agent_profile("claude");
+        state.start_agent_profile("claude");
+        assert!(agents(&state).contains(&Some("claude".to_owned())));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn stopping_and_starting_an_agent_does_not_change_selection() {
         let mut state = AppState::init();
         demo::scene_full(&mut state);
@@ -647,6 +688,7 @@ mod tests {
                     default_config_options: Default::default(),
                     local_tools,
                     local_tools_trust_agent: false,
+                    disabled: false,
                     secret_keys: Vec::new(),
                     bearer_token_in_keyring: false,
                 });
@@ -706,6 +748,7 @@ mod tests {
             default_config_options: Default::default(),
             local_tools,
             local_tools_trust_agent: false,
+            disabled: false,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         };
