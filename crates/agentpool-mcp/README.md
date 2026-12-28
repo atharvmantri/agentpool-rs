@@ -37,7 +37,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 - **Long lists** come in pages of 50 values (`page`), and `search` finds values by words of their
   ID, name or description, in one agent or in all: opencode alone has more than a thousand models.
 - **By stats instead of by name.** Both tools take a `pick`: `ask_agent` asks the best model that
-  meets it, `agent_info` lists the best ones (5, or `limit`). See [below](#pick).
+  meets it, or several at once, and `agent_info` lists the best ones (5, or `limit`). See
+  [below](#pick).
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
   the prompt isn't sent.
 - **Settings of the agent's own.** `meta` is sent as it is, as `_meta` of the request that opens the
@@ -59,6 +60,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 | `not_vendor` | makers whose models are out, as in OpenRouter's IDs |
 | `accepts` | content the model has to take: `text`, `image`, `audio`, `video`, `pdf` |
 | `agents`, `not_agents` | only these agents, or all but these. Without them all count, also remote ones |
+| `count` | ask so many at once, see [below](#several-at-once) |
+| `same_vendor` | with `count`: also several models of one maker |
 
 The answer says who was picked and why, and which agents could not be compared:
 
@@ -82,6 +85,39 @@ Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; sma
 - `options` still apply, except for the model. If the picked agent fails, no other is tried.
 - A remote agent can't see `cwd` or files of this machine. Leave it out with `not_agents` if that
   matters.
+
+### Several at once
+
+With a `count` the prompt goes to the best models at the same time, each from another maker:
+
+```json
+{"pick": {"best": "coding_agent", "count": 2}, "prompt": "...", "cwd": "/..."}
+```
+
+The result has a text for each answer, best model first, and one about them all:
+
+```text
+1. codex with the model gpt-6.3-astra (coding_agent 55, quota 64 % left)
+session: 01a2b3
+
+The lock is held across the `await` in ...
+```
+
+```text
+2. gemini with the model gemini-4.1-pro (coding_agent 52, quota 80 % left) failed
+session: 7f3c
+
+out of quota
+```
+
+- It is only an error if all fail.
+- If fewer meet the `pick`, those are asked, and the last text says so.
+- With a `worktree` each has its own. With a `schema` the `structuredContent` is
+  `{"answers": [{"agent": "codex", "model": "...", "answer": ..., "session": "01a2b3"}, ...], "about": "..."}`,
+  and one that failed has an `error` in place of the `answer`.
+- `running_prompts` lists each by itself, and `cancel_prompt` ends one of them. Cancelling the task ends all.
+- No model is asked twice, even if several agents have it. `agent_info` with the same `pick` lists who
+  would be asked.
 
 ## Answers after a schema
 

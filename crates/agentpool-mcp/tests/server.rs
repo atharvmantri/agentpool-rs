@@ -57,6 +57,7 @@ fn folder() -> Folder {
         profile("forgets", example("fake_v1_agent"), &["forgets"]),
         profile("levels", example("fake_agent"), &["levels"]),
         profile("over-acp", example("fake_agent"), &["over-acp"]),
+        profile("other", example("fake_agent"), &["other"]),
     ] });
     std::fs::write(&profiles, agents.to_string()).unwrap();
     // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -75,6 +76,8 @@ fn folder() -> Folder {
         { "id": "maker/large", "name": "Maker: Large", "indexes": { "coding_agent": 60, "legal": 7.5 },
           "elo": { "agents": { "webapps": 1200.4 } }, "faster_than_percent": 75 },
         { "id": "maker/small", "name": "Maker: Small", "indexes": {}, "elo": {} },
+        { "id": "other/medium", "name": "Other: Medium", "indexes": { "coding_agent": 50 }, "elo": {} },
+        { "id": "other/tiny", "name": "Other: Tiny", "indexes": { "coding_agent": 40 }, "elo": {} },
     ]);
     for models in models {
         std::fs::create_dir_all(&models).unwrap();
@@ -1703,4 +1706,194 @@ fn an_answer_after_a_schema_can_come_from_a_worktree() {
     assert_eq!(fields["worktree"]["commits"], json!([]));
     let diff = fields["worktree"]["diff"].as_str().unwrap();
     assert!(diff.contains("+changed"), "{diff}");
+}
+
+/// To ask the best `count` of the agents `fake`, `many` and `other`.
+fn several(count: usize, same_vendor: bool) -> Value {
+    let pick = json!({
+        "best": "coding_agent", "agents": ["fake", "many", "other"], "count": count,
+        "same_vendor": same_vendor,
+    });
+    json!({ "agent": null, "pick": pick })
+}
+
+/// Each text of a result.
+fn blocks(result: &Value) -> Vec<&str> {
+    let blocks = result["content"].as_array().unwrap().iter();
+    blocks
+        .map(|block| block["text"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn one_prompt_goes_to_several() {
+    let mut client = Client::with_tasks();
+    let task = client.start("hello", several(2, false));
+    let result = client.wait(&task)["result"].take();
+    let [first, second, about] = blocks(&result)[..] else {
+        panic!("{result}");
+    };
+    let expected = "1. fake with the model large (coding_agent 60, quota 58 % left)\n\
+        session: session-1\n\nhello (prompt 1, large, edit)";
+    assert_eq!(first, expected);
+    let expected = "2. other with the model medium (coding_agent 50, quota 58 % left)\n\
+        session: session-1\n\nhello (prompt 1, medium, edit)";
+    assert_eq!(second, expected);
+    assert!(about.starts_with("Indexes: "), "{about}");
+    let more = json!({ "agent": "other", "session": "session-1" });
+    let (answer, _) = client.finish("again", more);
+    assert_eq!(answer, "again (prompt 2, medium, edit)");
+
+    let listed = client.call("agent_info", json!({ "pick": several(2, false)["pick"] }));
+    let listed: Value = serde_json::from_str(&texts(&listed).0).unwrap();
+    let models = listed["models"].as_array().unwrap().iter();
+    let models: Vec<&Value> = models.map(|model| &model["model"]).collect();
+    assert_eq!(models, ["large", "medium"], "{listed}");
+}
+
+#[test]
+fn several_can_be_of_one_maker_and_fewer_than_wanted() {
+    let mut client = Client::with_tasks();
+    let task = client.start("pid", several(3, false));
+    let result = client.wait(&task)["result"].take();
+    let texts = blocks(&result);
+    assert_eq!(texts.len(), 3, "{result}");
+    assert!(texts[2].starts_with("2 instead of 3: "), "{result}");
+
+    let task = client.start("pid", several(3, true));
+    let result = client.wait(&task)["result"].take();
+    let texts = blocks(&result);
+    assert_eq!(texts.len(), 4, "{result}");
+    assert!(texts[2].starts_with("3. other with the model tiny"));
+    // Two models of an agent share its process.
+    let pid = |text: &str| text.lines().last().unwrap().to_owned();
+    assert_eq!(pid(texts[1]), pid(texts[2]));
+    assert_ne!(pid(texts[0]), pid(texts[1]));
+}
+
+#[test]
+fn one_that_fails_does_not_hide_the_others() {
+    let mut client = Client::with_tasks();
+    let task = client.start("other fails", several(2, false));
+    let result = client.wait(&task)["result"].take();
+    assert_ne!(result["isError"], true, "{result}");
+    let texts = blocks(&result);
+    assert!(texts[0].ends_with("\n\ndone"), "{result}");
+    let (head, error) = texts[1].split_once('\n').unwrap();
+    assert!(head.starts_with("2. other with") && head.ends_with(" failed"));
+    assert!(error.contains("out of quota"), "{error}");
+
+    // Also if it does not come to a prompt.
+    let mut more = several(2, false);
+    more["options"] = json!({ "mode": "none" });
+    let error = client.failure("hello", more);
+    assert!(
+        error.starts_with("1. fake with") && error.contains("read-only"),
+        "{error}"
+    );
+    let error = client.failure("fail", several(2, false));
+    assert!(error.contains("out of quota"), "{error}");
+}
+
+#[test]
+fn several_ask_the_user_at_once() {
+    let mut client = Client::with_tasks();
+    let task = client.start("permission", several(3, true));
+    client.overview_when(|overview| {
+        let prompts = overview["prompts"].as_array().unwrap();
+        prompts.len() == 3 && prompts.iter().all(|p| p["waits_for_answer"] == true)
+    });
+    // Only one gets a yes.
+    let state = client.wait(&task);
+    let questions = state["inputRequests"].as_object().unwrap();
+    assert_eq!(questions.len(), 3, "{state}");
+    let answers = questions.iter().map(|(key, question)| {
+        let message = question["params"]["message"].as_str().unwrap();
+        let is_tiny = message.starts_with("The other (tiny): Run command?");
+        let decision = if is_tiny { "yes" } else { "no" };
+        let answer = json!({ "action": "accept", "content": { "decision": decision } });
+        (key.clone(), answer)
+    });
+    let answers: Value = answers.collect::<serde_json::Map<_, _>>().into();
+    client.request(
+        "tasks/update",
+        json!({ "taskId": task, "inputResponses": answers }),
+    );
+    let result = client.wait(&task)["result"].take();
+    let texts = blocks(&result);
+    for (text, decision) in texts.iter().zip(["no", "no", "yes"]) {
+        assert!(text.ends_with(&format!("permission: {decision}")), "{text}");
+    }
+}
+
+#[test]
+fn several_can_be_cancelled_one_by_one_or_together() {
+    let mut client = Client::with_tasks();
+    let is_running = |count: usize| {
+        move |overview: &Value| {
+            let prompts = overview["prompts"].as_array().unwrap();
+            prompts.len() == count && prompts.iter().all(|p| p["session"].is_string())
+        }
+    };
+    let task = client.start("hang", several(3, true));
+    client.overview_when(is_running(3));
+    let mut cancel = |agent: &str, session: &str| {
+        let cancel = json!({ "agent": agent, "session": session });
+        let (said, _) = texts(&client.call("cancel_prompt", cancel));
+        assert!(said.starts_with("Cancelled"), "{said}");
+    };
+    cancel("other", "session-1");
+    cancel("fake", "session-1");
+    let left = client.overview_when(is_running(1));
+    assert_eq!(left["prompts"][0]["session"], "session-2");
+    let state = client.request("tasks/get", json!({ "taskId": task }));
+    assert_eq!(state["status"], "working");
+
+    client.request("tasks/cancel", json!({ "taskId": task }));
+    client.overview_when(is_running(0));
+    // The agent has stopped too, not only we have stopped waiting for it.
+    let start = Instant::now();
+    loop {
+        let more = json!({ "agent": "other", "session": "session-2" });
+        let (answer, _) = client.finish("hello", more);
+        if !answer.contains("busy") {
+            assert!(answer.starts_with("hello (prompt 2, "), "{answer}");
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{answer}");
+    }
+}
+
+#[test]
+fn several_answer_after_a_schema_each_in_a_worktree() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let mut more = several(3, true);
+    more["cwd"] = json!(repo);
+    more["worktree"] = json!(true);
+    let task = client.start("edit", more.clone());
+    let result = client.wait(&task)["result"].take();
+    let folders: Vec<PathBuf> = blocks(&result)[..3]
+        .iter()
+        .map(|text| worktree_of(text))
+        .collect();
+    assert_eq!(worktrees(&repo).len(), 3);
+    for folder in &folders {
+        // Each has changed only its own.
+        let changed = std::fs::read_to_string(folder.join("a.txt")).unwrap();
+        assert_eq!(changed, "first\nchanged\n");
+    }
+
+    more["schema"] = count();
+    let task = client.start("answer\n{\"count\": 2}", more);
+    let result = client.wait(&task)["result"].take();
+    let answers = result["structuredContent"]["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 3, "{result}");
+    for (answer, model) in answers.iter().zip(["large", "medium", "tiny"]) {
+        assert_eq!(answer["answer"], json!({ "count": 2 }), "{answer}");
+        assert_eq!(answer["model"], model);
+        assert_eq!(answer["worktree"]["removed"], true, "{answer}");
+    }
+    assert_eq!(answers[2]["agent"], "other");
+    assert_eq!(worktrees(&repo).len(), 3);
 }

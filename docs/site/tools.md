@@ -47,7 +47,8 @@ Registry. They are passed to agents that support it when a session starts.
 example Claude Code: `agent_info` and `ask_agent`, in the background if the client supports MCP tasks.
 An agent can get a git worktree of its own, and the answer then has its commits and the diff,
 and its answer can be data after a JSON Schema instead of text.
-They can name an agent or have the best model picked by its scores and the quota that is left, see and
+They can name an agent or have the best model picked by its scores and the quota that is left, or several
+models of different makers for the same prompt, see and
 cancel what is running (`running_prompts`, `cancel_prompt`), and turn agents on and off
 (`set_agent_enabled`). An agent that was not used for 10 minutes ends, and starts again when it is needed.
 Each client has its own agent processes, unless you start `agentpool-mcp serve`: then all of them use the

@@ -15,6 +15,7 @@ agentpool-core = { path = "../agentpool-core", version = "0.7.0", default-featur
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 jsonschema = { version = "0.68", default-features = false }
 model-scores = { path = "../model-scores", version = "0.1.0" }
 models-dev = { path = "../models-dev", version = "0.1.0" }

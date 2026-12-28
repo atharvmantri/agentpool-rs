@@ -130,6 +130,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "chrono",
+ "futures-util",
  "jsonschema",
  "model-scores",
  "models-dev",

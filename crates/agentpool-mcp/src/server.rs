@@ -1,6 +1,7 @@
 //! The MCP side: the tools and what they do with the agents.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -30,7 +31,7 @@ use crate::models::{self, Models};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::prompts::Prompts;
 use crate::questions::Question;
-use crate::worktree::{Origin, Report, Worktree};
+use crate::worktree::{Origin, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
 const ASK_AGENT: &str = "ask_agent";
@@ -53,9 +54,9 @@ const BEST: usize = 5;
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
     modes and remaining quota; `ask_agent` gives one a prompt. Both take a `pick` instead of a \
-    name: the best model by a score, with limits such as the quota left. The agent sees only that \
-    prompt and the folder, nothing of this conversation. Each answer names its session: pass it back to \
-    follow up in the same context.";
+    name: the best model by a score, with limits such as the quota left, or several of them with a \
+    `count`. The agent sees only that prompt and the folder, nothing of this conversation. Each \
+    answer names its session: pass it back to follow up in the same context.";
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -402,8 +403,13 @@ impl Agents {
                 );
             }
             let profiles = self.candidates(pick)?;
-            let choice = self.choose(pick, profiles, cwd).await?;
-            return Ok(choice.describe(request.limit.unwrap_or(BEST)));
+            let mut choice = self.choose(pick, profiles, cwd).await?;
+            let mut limit = BEST;
+            if let Some(count) = pick.count {
+                choice.ranking = choice.picked(pick);
+                limit = count.get();
+            }
+            return Ok(choice.describe(request.limit.unwrap_or(limit)));
         }
         if request.limit.is_some() {
             bail!("`limit` is only for a `pick`.");
@@ -551,13 +557,12 @@ impl Agents {
         })
     }
 
-    /// The answer, and who was picked for it.
     async fn ask(
         &self,
         request: AskAgent,
         client: Option<String>,
         user: &impl User,
-    ) -> Result<(Answer, Option<String>)> {
+    ) -> Result<Asking> {
         let mut profiles = match (&request.agent, &request.pick) {
             (Some(agent), None) => vec![self.find(agent)?],
             (None, Some(pick)) => {
@@ -585,6 +590,7 @@ impl Agents {
             bail!("`cwd` is no folder: {}", request.cwd.display());
         }
         let schema = request.schema.map(Schema::new).transpose()?;
+        let schema = schema.map(Arc::new);
         let mut worktree = None;
         if request.worktree {
             profiles.retain(|profile| !is_remote(profile));
@@ -610,47 +616,97 @@ impl Agents {
                 bail!("There is no file `{}` to attach.", file.display());
             }
         }
-        let mut options = request.options;
         let mut choice = None;
-        let (profile, picked) = if let Some(pick) = &request.pick {
+        let mut orders = Vec::new();
+        if let Some(pick) = &request.pick {
             let mut made = self.choose(pick, profiles, &request.cwd).await?;
-            // The option has an ID of the agent's own, which the caller can name too.
-            if let Some(id) = made.model_option().filter(|id| options.contains_key(*id)) {
-                bail!("The `pick` chooses the model: leave `{id}` out of the `options`.");
+            let mut agents = made.take_agents(pick);
+            for found in made.picked(pick) {
+                // The option has an ID of the agent's own, which the caller can name too.
+                let id = made.model_option(&found.agent);
+                if let Some(id) = id.filter(|id| request.options.contains_key(*id)) {
+                    bail!("The `pick` chooses the model: leave `{id}` out of the `options`.");
+                }
+                let agent = agents.get(&found.agent).cloned();
+                let agent = agent.context("the picked agent is gone")?;
+                orders.push(Order {
+                    profile: agent.profile().clone(),
+                    agent: Some(agent),
+                    found: Some(found),
+                });
             }
-            options.insert("model".into(), json!(made.best().model));
-            let agent = made.take_agent().context("the picked agent is gone")?;
-            user.progress(&format!("Picked {}", made.best()));
+            agents.clear();
+            let picked = orders.iter().filter_map(|order| order.found.as_ref());
+            let picked: Vec<String> = picked.map(Match::to_string).collect();
+            user.progress(&format!("Picked {}", picked.join(", ")));
             choice = Some(made);
-            (agent.profile().clone(), Some(agent))
         } else {
-            (profiles.into_iter().next().context("no agent")?, None)
-        };
+            let profile = profiles.into_iter().next().context("no agent")?;
+            orders.push(Order {
+                profile,
+                agent: None,
+                found: None,
+            });
+        }
+
+        let is_one_of_many = orders.len() > 1;
+        let mut asking = Vec::new();
+        for order in orders {
+            let mut options = request.options.clone();
+            if let Some(found) = &order.found {
+                options.insert("model".into(), json!(found.model));
+            }
+            let prompt = Prompt {
+                text: request.prompt.clone(),
+                files: files.clone(),
+                cwd: request.cwd.clone(),
+                worktree: worktree.clone(),
+                session: request.session.clone(),
+                options,
+                meta: request.meta.clone(),
+                tool: match &schema {
+                    Some(schema) => Some(self.answers.tool(Arc::clone(schema)).await?),
+                    None => None,
+                },
+            };
+            let client = client.clone();
+            asking.push(async move {
+                let one = One {
+                    user,
+                    name: order.found.as_ref().filter(|_| is_one_of_many),
+                };
+                let answer = self.ask_one(order.profile, order.agent, prompt, client, &one);
+                let answer = answer.await;
+                (order.found, answer)
+            });
+        }
+        Ok(Asking {
+            answers: futures_util::future::join_all(asking).await,
+            choice,
+            count: request.pick.and_then(|pick| pick.count),
+        })
+    }
+
+    /// `agent` is that of `profile`, if it is needed already.
+    async fn ask_one(
+        &self,
+        profile: AgentProfile,
+        agent: Option<InUse>,
+        prompt: Prompt,
+        client: Option<String>,
+        user: &impl User,
+    ) -> Result<Answer> {
         let id = profile.id.clone();
-        let cwd = request.cwd.clone();
         let prompts = &self.prompts;
-        let user = prompts.add(id.clone(), client, cwd, &request.prompt, user);
-        let prompt = Prompt {
-            text: request.prompt,
-            files,
-            cwd: request.cwd,
-            worktree,
-            session: request.session,
-            options,
-            meta: request.meta,
-            tool: match schema {
-                Some(schema) => Some(self.answers.tool(schema).await?),
-                None => None,
-            },
-        };
+        let user = prompts.add(id.clone(), client, prompt.cwd.clone(), &prompt.text, user);
         let asking = async {
-            let agent = match picked {
+            let agent = match agent {
                 Some(agent) => agent,
                 None => self.running(profile, &prompt.cwd).await?,
             };
             agent.ask(prompt, &user).await
         };
-        let answer = tokio::select! {
+        tokio::select! {
             biased;
             () = user.cancelled() => {
                 let session = user.session().unwrap_or_default();
@@ -665,13 +721,42 @@ impl Agents {
                 ))
             }
             answer = asking => answer,
-        };
-        match choice {
-            Some(choice) => {
-                let answer = answer.with_context(|| format!("Picked {}", choice.best()))?;
-                Ok((answer, Some(choice.to_string())))
+        }
+    }
+}
+
+/// An agent to ask.
+struct Order {
+    profile: AgentProfile,
+    /// It runs already.
+    agent: Option<InUse>,
+    /// If it was picked.
+    found: Option<Match>,
+}
+
+/// The user of one of several prompts at once.
+struct One<'a, U> {
+    user: &'a U,
+    name: Option<&'a Match>,
+}
+
+impl<U: User> User for One<'_, U> {
+    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+        match self.name {
+            Some(found) => {
+                let agent = format!("{agent} ({})", found.model);
+                self.user.ask(&agent, question).await
             }
-            None => Ok((answer?, None)),
+            None => self.user.ask(agent, question).await,
+        }
+    }
+
+    fn progress(&self, message: &str) {
+        match self.name {
+            Some(Match { agent, model, .. }) => {
+                self.user.progress(&format!("{agent} ({model}): {message}"));
+            }
+            None => self.user.progress(message),
         }
     }
 }
@@ -721,31 +806,28 @@ struct Choice {
 }
 
 impl Choice {
-    fn best(&self) -> &Match {
-        &self.ranking[0]
+    /// Those to ask, never empty.
+    fn picked(&self, pick: &Pick) -> Vec<Match> {
+        let count = pick.count.map_or(1, NonZeroUsize::get);
+        pick::best_of(&self.ranking, count, pick.same_vendor)
     }
 
-    fn asked(&self) -> Option<&Asked> {
-        let mut asked = self.asked.iter();
-        asked.find(|asked| asked.profile.id == self.best().agent)
+    /// The picked agents. The others are free again: they may end while these work.
+    fn take_agents(&mut self, pick: &Pick) -> HashMap<String, InUse> {
+        let picked = self.picked(pick);
+        let agents = self.asked.iter_mut().filter_map(|asked| {
+            let agent = asked.agent.take()?;
+            let id = &asked.profile.id;
+            let is_picked = picked.iter().any(|found| found.agent == *id);
+            is_picked.then(|| (id.clone(), agent))
+        });
+        agents.collect()
     }
 
-    /// The picked agent. The others are free again: they may end while it works.
-    fn take_agent(&mut self) -> Option<InUse> {
-        let best = self.best().agent.clone();
-        let mut picked = None;
-        for asked in &mut self.asked {
-            let agent = asked.agent.take();
-            if asked.profile.id == best {
-                picked = agent;
-            }
-        }
-        picked
-    }
-
-    /// What the picked agent calls its option for the model.
-    fn model_option(&self) -> Option<&str> {
-        let offer = self.asked()?.offer.as_ref().ok()?;
+    /// What `agent` calls its option for the model.
+    fn model_option(&self, agent: &str) -> Option<&str> {
+        let asked = self.asked.iter().find(|asked| asked.profile.id == agent)?;
+        let offer = asked.offer.as_ref().ok()?;
         Some(&find_option(&offer.options, "model")?.id)
     }
 
@@ -773,18 +855,15 @@ impl Choice {
     }
 }
 
-/// What an answer says about it.
+/// What an answer says about it, besides who was picked.
 impl std::fmt::Display for Choice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "picked: {}", self.best())?;
         let left_out = self.left_out.iter();
         let left_out: Vec<String> = left_out.map(|(a, why)| format!("{a} ({why})")).collect();
-        if !left_out.is_empty() {
-            write!(f, "\nleft out: {}", left_out.join(", "))?;
-        }
-        self.sources
-            .iter()
-            .try_for_each(|source| write!(f, "\n{source}"))
+        let left_out = (!left_out.is_empty()).then(|| format!("left out: {}", left_out.join(", ")));
+        let sources = self.sources.iter().map(|source| (*source).to_owned());
+        let lines: Vec<String> = left_out.into_iter().chain(sources).collect();
+        f.write_str(&lines.join("\n"))
     }
 }
 
@@ -1042,14 +1121,121 @@ fn text_result(result: Result<String>) -> CallToolResult {
     }
 }
 
-fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
-    let text = ContentBlock::text;
-    let (answer, picked) = match answer {
-        Ok(answer) => answer,
-        Err(error) => return CallToolResult::error(vec![text(format!("{error:#}"))]),
+/// What came of an `ask_agent`.
+struct Asking {
+    /// With who was picked for it, best first.
+    answers: Vec<(Option<Match>, Result<Answer>)>,
+    choice: Option<Choice>,
+    /// So many were wanted. Without it, there is one answer.
+    count: Option<NonZeroUsize>,
+}
+
+fn answer_result(asking: Result<Asking>) -> CallToolResult {
+    let asking = match asking {
+        Ok(asking) => asking,
+        Err(error) => return failure(format!("{error:#}")),
     };
+    let choice = asking.choice.map(|choice| choice.to_string());
+    if let Some(count) = asking.count {
+        let fewer = (asking.answers.len() < count.get()).then(|| {
+            let asked = asking.answers.len();
+            format!("{asked} instead of {count}: there are no more that meet the `pick`.")
+        });
+        let about: Vec<String> = fewer.into_iter().chain(choice).collect();
+        return several(&asking.answers, about.join("\n"));
+    }
+    let Some((found, answer)) = asking.answers.into_iter().next() else {
+        return failure("nobody was asked".into());
+    };
+    let picked = found.map(|found| found.to_string());
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(error) => {
+            let picked = picked.map_or(String::new(), |picked| format!("Picked {picked}: "));
+            return failure(format!("{picked}{error:#}"));
+        }
+    };
+    let picked = picked.map(|picked| {
+        let picked = format!("picked: {picked}\n{}", choice.unwrap_or_default());
+        picked.trim_end().to_owned()
+    });
+    let content = [answer_text(&answer), about(&answer, picked.as_deref())];
+    let content = content.map(ContentBlock::text).to_vec();
+    if answer.failed && answer.data.is_none() {
+        return CallToolResult::error(content);
+    }
+    // Some clients show only the fields to their model, others only the text.
+    let mut result = CallToolResult::success(content);
+    if let Some(data) = &answer.data {
+        let mut fields = fields(&answer, "answer", data);
+        if let Some(picked) = picked {
+            fields["picked"] = json!(picked);
+        }
+        result.structured_content = Some(fields);
+    }
+    result
+}
+
+/// All answers in the order of the ranking, and what there is to say about them together. Only an
+/// error if there is no answer at all.
+fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> CallToolResult {
+    let mut content = Vec::new();
+    let mut all_fields = Vec::new();
+    let (mut has_answer, mut has_data) = (false, false);
+    for (index, (found, answer)) in answers.iter().enumerate() {
+        let picked = found.as_ref().map(Match::to_string).unwrap_or_default();
+        let is_answer = matches!(answer, Ok(answer) if !answer.failed || answer.data.is_some());
+        has_answer |= is_answer;
+        let (about, text) = match answer {
+            Ok(answer) => (about(answer, None), answer_text(answer)),
+            Err(error) => (String::new(), format!("{error:#}")),
+        };
+        let mut fields = match answer {
+            Ok(answer) if let Some(data) = &answer.data => {
+                has_data = true;
+                fields(answer, "answer", data)
+            }
+            Ok(answer) => fields(answer, "error", &json!(text)),
+            Err(_) => json!({ "error": text }),
+        };
+        if let Some(found) = found {
+            fields["agent"] = json!(found.agent);
+            fields["model"] = json!(found.model);
+        }
+        all_fields.push(fields);
+        let failed = if is_answer { "" } else { " failed" };
+        let block = format!("{}. {picked}{failed}\n{about}", index + 1);
+        content.push(format!("{}\n\n{text}", block.trim_end()));
+    }
+    if !together.is_empty() {
+        content.push(together.clone());
+    }
+    let content = content.into_iter().map(ContentBlock::text).collect();
+    if !has_answer {
+        return CallToolResult::error(content);
+    }
+    let mut result = CallToolResult::success(content);
+    if has_data {
+        result.structured_content = Some(json!({ "answers": all_fields, "about": together }));
+    }
+    result
+}
+
+fn failure(error: String) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(error)])
+}
+
+fn answer_text(answer: &Answer) -> String {
+    match &answer.data {
+        Some(data) => data.to_string(),
+        None => answer.text.clone(),
+    }
+}
+
+/// What there is to say besides the answer.
+fn about(answer: &Answer, picked: Option<&str>) -> String {
     let mut about = format!("session: {}", answer.session);
-    if let Some(picked) = &picked {
+    if let Some(picked) = picked {
         about.push_str(&format!("\n{picked}"));
     }
     if let Some(reason) = &answer.stop_reason {
@@ -1058,26 +1244,19 @@ fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
     if let Some(worktree) = &answer.worktree {
         about.push_str(&format!("\n{worktree}"));
     }
-    let Some(data) = &answer.data else {
-        let content = vec![text(answer.text), text(about)];
-        return if answer.failed {
-            CallToolResult::error(content)
-        } else {
-            CallToolResult::success(content)
-        };
-    };
-    // Some clients show only the fields to their model, others only the text.
-    let mut result = CallToolResult::success(vec![text(data.to_string()), text(about)]);
-    let fields = json!({
-        "answer": data, "session": answer.session, "picked": picked,
-        "stopped_early": answer.stop_reason,
-        "worktree": answer.worktree.as_ref().map(Report::describe),
-    });
-    // `null` can be the answer.
-    let mut fields = without_nulls(fields);
-    fields["answer"] = data.clone();
-    result.structured_content = Some(fields);
-    result
+    about
+}
+
+/// An answer after a schema, or what else `name` says of it, with the same as [`about`].
+fn fields(answer: &Answer, name: &str, value: &Value) -> Value {
+    let mut fields = json!({ name: value, "session": answer.session });
+    if let Some(reason) = &answer.stop_reason {
+        fields["stopped_early"] = json!(reason);
+    }
+    if let Some(worktree) = &answer.worktree {
+        fields["worktree"] = worktree.describe();
+    }
+    fields
 }
 
 /// The server of one client. The agents can be there for others too.

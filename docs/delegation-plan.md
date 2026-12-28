@@ -1,6 +1,6 @@
 # Plan: more for `ask_agent`, and past sessions
 
-Status (2026-12-28): 1. and 2. are done. One after the other, each on its own: first the shared
+Status (2026-12-28): 1. to 3. are done. One after the other, each on its own: first the shared
 server, then 1. to 3., then the [hooks](hooks-plan.md), then 4., which uses their jq. The users are agents: one general mechanism with a powerful query
 is better than many options.
 
@@ -14,9 +14,7 @@ Done: `schema` in `ask_agent`, see [its README](../crates/agentpool-mcp/README.m
 
 ## 3. One prompt for several
 
-`pick` in `ask_agent` gets a `count`: the prompt goes to the best models at the same time, and all answers
-come back in one result, each with its agent, model and session. One that fails does not hide the others.
-By default one model per vendor, since more of the same adds little. With 1., each has its own worktree.
+Done: `count` in the `pick`, see [its README](../crates/agentpool-mcp/README.md#several-at-once).
 
 ## 4. Past sessions, with jq
 

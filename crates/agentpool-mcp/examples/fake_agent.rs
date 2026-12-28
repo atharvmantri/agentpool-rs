@@ -7,18 +7,19 @@
 //! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
 //! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
 //! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
-//! permission first, anything else is echoed with the session's options.
+//! permission first, `other fails` is `fail` for that kind of agent, anything else is echoed with the
+//! session's options.
 //!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
 //! another process can go on with it. It keeps neither the options nor the `_meta`.
 //!
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`, or takes MCP
-//! servers only `over-acp`.
+//! servers only `over-acp`, or is the `other` one, with models of another maker.
 
 mod tool;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -106,6 +107,9 @@ fn options(model: &str, mode: &str) -> Value {
         })
     };
     let mut models = vec!["small", "large"];
+    if is("other") {
+        models = vec!["small", "medium", "tiny"];
+    }
     if is("many") {
         models.extend(["3", "4", "5", "6", "7", "8", "9", "10", "11"]);
     }
@@ -143,8 +147,10 @@ fn main() {
     };
     let mut used = 0.0;
     let mut folder = PathBuf::new();
-    let mut hanging: Option<String> = None;
-    let mut asking: Option<(String, usize)> = None;
+    let mut hanging = HashSet::new();
+    // By the ID of our request.
+    let mut asking: HashMap<u64, (String, usize)> = HashMap::new();
+    let mut asked = 1000;
 
     let mut lines = std::io::stdin().lock().lines();
     while let Some(line) = lines.next() {
@@ -158,7 +164,8 @@ fn main() {
         };
         let Some(method) = message["method"].as_str() else {
             // The answer to our permission request.
-            if let Some((session, prompt)) = asking.take() {
+            let id = id.as_u64().unwrap_or_default();
+            if let Some((session, prompt)) = asking.remove(&id) {
                 let result = &message["result"];
                 let text = match result["outcome"]["optionId"].as_str() {
                     Some(option) => format!("permission: {option}"),
@@ -274,9 +281,10 @@ fn main() {
                 );
                 match text {
                     "form" => {
-                        asking = Some((session.clone(), prompt));
+                        asked += 1;
+                        asking.insert(asked, (session.clone(), prompt));
                         send(&json!({
-                            "jsonrpc": "2.0", "id": 1000 + prompt,
+                            "jsonrpc": "2.0", "id": asked,
                             "method": "elicitation/create",
                             "params": {
                                 "requestId": id, "mode": "form", "message": "Which one?",
@@ -293,9 +301,10 @@ fn main() {
                         } else {
                             "mcp__agentpool-answer__answer"
                         };
-                        asking = Some((session.clone(), prompt));
+                        asked += 1;
+                        asking.insert(asked, (session.clone(), prompt));
                         send(&json!({
-                            "jsonrpc": "2.0", "id": 1000 + prompt,
+                            "jsonrpc": "2.0", "id": asked,
                             "method": "session/request_permission",
                             "params": {
                                 "sessionId": session,
@@ -317,7 +326,11 @@ fn main() {
                             },
                         }));
                     }
-                    "fail" => update(
+                    "other fails" if !is("other") => {
+                        say(&session, prompt, "done");
+                        idle(&session, "end_turn");
+                    }
+                    "fail" | "other fails" => update(
                         &session,
                         json!({
                             "sessionUpdate": "state_update", "state": "idle",
@@ -359,7 +372,7 @@ fn main() {
                     }
                     "edit and hang" => {
                         edit(&open.folder);
-                        hanging = Some(session);
+                        hanging.insert(session);
                     }
                     _ if text.starts_with("answer later\n") => {
                         open.later = Some(text.replacen(" later", "", 1));
@@ -402,7 +415,9 @@ fn main() {
                         );
                         idle(&session, "end_turn");
                     }
-                    "hang" => hanging = Some(session),
+                    "hang" => {
+                        hanging.insert(session);
+                    }
                     _ => {
                         let about =
                             format!("{text} (prompt {prompt}, {}, {})", open.model, open.mode);
@@ -414,7 +429,7 @@ fn main() {
             "session/cancel" => {
                 // Seen by a test after the server is gone.
                 std::fs::write(folder.join("cancelled"), &session).unwrap();
-                if let Some(session) = hanging.take() {
+                if hanging.remove(&session) {
                     idle(&session, "cancelled");
                 }
             }

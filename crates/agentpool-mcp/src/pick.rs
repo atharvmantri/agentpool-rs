@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use agentpool_core::services::agent::{
     PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
@@ -43,6 +44,12 @@ pub struct Pick {
     /// the folder: they can't see files of this machine.
     #[serde(default)]
     pub not_agents: Vec<String>,
+    /// Ask so many of the best models at once, each from another maker, and get all their answers
+    /// in one result.
+    pub count: Option<NonZeroUsize>,
+    /// With `count`: take several models of one maker too.
+    #[serde(default)]
+    pub same_vendor: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -415,6 +422,20 @@ pub fn rank(criteria: &Criteria, candidates: &[Candidate]) -> (Vec<Match>, Vec<(
     (found, left_out)
 }
 
+/// The best `count` of a ranking without the same model twice, and unless `same_vendor` without the
+/// same maker twice.
+pub fn best_of(ranking: &[Match], count: usize, same_vendor: bool) -> Vec<Match> {
+    let mut seen = BTreeSet::new();
+    let others = ranking.iter().filter(|found| {
+        seen.insert(if same_vendor || found.vendor.is_empty() {
+            &found.id
+        } else {
+            &found.vendor
+        })
+    });
+    others.take(count).cloned().collect()
+}
+
 fn check(criteria: &Criteria, candidate: &Candidate, model: &Offered) -> Result<Match, Reason> {
     let no_value = |measure: &Measure| Reason::NoValue(measure.name.clone());
     let scores = model.scores.ok_or_else(|| no_value(&criteria.best))?;
@@ -703,6 +724,27 @@ mod tests {
         let others = json!({ "best": "coding_agent", "not_vendor": ["anthropic"] });
         let reason = "mixed: no coding_agent is known of its fitting models";
         assert_eq!(ranked(others, &mixed).1, [reason]);
+    }
+
+    #[test]
+    fn several_are_of_different_makers_if_not_wanted_otherwise() {
+        let scores = scores();
+        let all = [
+            agent(&scores, "claude", &[], &["sonnet-5.6", "opus-5.6"]),
+            agent(&scores, "many", &[], &["opus-5.6", "gpt-6.3"]),
+        ];
+        let criteria = Criteria::new(&pick(json!({ "best": "coding_agent" })), &scores).unwrap();
+        let (ranking, _) = rank(&criteria, &all);
+        let best = |count: usize, same_vendor: bool| {
+            let best = best_of(&ranking, count, same_vendor);
+            let best = best.iter().map(|m| format!("{} {}", m.agent, m.model));
+            best.collect::<Vec<_>>()
+        };
+        assert_eq!(best(1, false), ["claude opus-5.6"]);
+        assert_eq!(best(3, false), ["claude opus-5.6", "many gpt-6.3"]);
+        assert_eq!(best(2, true), ["claude opus-5.6", "claude sonnet-5.6"]);
+        // Nobody is asked twice for the same model.
+        assert_eq!(best(9, true).len(), 3);
     }
 
     #[test]

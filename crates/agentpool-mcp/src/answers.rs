@@ -151,7 +151,7 @@ fn move_references(schema: &mut Value) {
 
 /// The tool for the answers of one session.
 pub struct AnswerTool {
-    schema: Schema,
+    schema: Arc<Schema>,
     program: PathBuf,
     port: u16,
     token: String,
@@ -287,7 +287,7 @@ impl Answers {
         }
     }
 
-    pub async fn tool(&self, schema: Schema) -> Result<Arc<AnswerTool>> {
+    pub async fn tool(&self, schema: Arc<Schema>) -> Result<Arc<AnswerTool>> {
         let listening = self.port.get_or_try_init(|| async {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
             let port = listener.local_addr()?.port();
