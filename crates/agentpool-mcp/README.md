@@ -321,7 +321,8 @@ without any are left out:
 
 The tool's description has the shape of a session in short,
 [tracestore's README](https://github.com/phil65/tracestore#jq-over-all-sessions) all of it. An error in one session
-ends the outputs of that one only.
+ends the outputs of that one only. One that has more outputs than fit is `cut`: get the others with its `id` and a
+narrower filter, such as `[.messages[]][50:][] | …`.
 
 ### What was used
 
@@ -339,7 +340,7 @@ ends the outputs of that one only.
 ]}
 ```
 
-- Times are in the time zone of the computer. `input` leaves out what was read from or written to the cache.
+- Times are in the time zone of the computer. They count by whole hours, so an `until` of 10:30 has all until 11:00. `input` leaves out what was read from or written to the cache.
 - They are tokens, not money: `agent_info` has the API prices of the models of an agent.
 - Zed only tells what a thread has used in all; it counts where the thread was last active.
 - The tokens of one session or folder are in `.usage` for `jq`.

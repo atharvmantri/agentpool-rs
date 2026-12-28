@@ -100,7 +100,8 @@ pub struct Past {
     /// A jq filter that is run on each session.
     jq: Option<String>,
     /// Instead of sessions: the tokens used by all of them, subagents included, summed up by
-    /// agent, model and this time. Only with `agents`, `since` (7 days without it) and `until`.
+    /// agent, model and this time. Only with `agents`, `since` (7 days without it) and `until`,
+    /// which count by whole hours.
     usage: Option<Per>,
     /// How many sessions are listed (20 without it) or go through the `jq` filter (100 without
     /// it), or how many rows of `usage` are shown.
@@ -125,7 +126,9 @@ pub fn tool() -> Tool {
          timestamp, model, usage, text: what was said and thought, parts}]}. The parts: {type: \
          \"text\" | \"thinking\", text}, {type: \"content\", items: [{type: \"text\", text}]} (from \
          users), {type: \"tool_call\", id, name, args: {...}}, {type: \"tool_result\", call_id, name, \
-         content: [{type: \"text\", text}], is_error}. What isn't known is left out.\n\n\
+         content: [{type: \"text\", text}], is_error}. In `items` and `content` there can also be \
+         files: other types, without a `text`. `args` that are no JSON are a string. What isn't \
+         known is left out.\n\n\
          Examples: `.messages[-1].text` with an `id`: how it ended. `.messages[] | select(.role == \
          \"user\" and .text != \"\") | .text[:300]`: what was asked. `.messages[].parts[] | \
          select(.type == \"tool_call\" and .name == \"Bash\") | .args.command | \
@@ -133,7 +136,8 @@ pub fn tool() -> Tool {
          faster.\n\n\
          A session with `ask_agent` can go on: call the tool `ask_agent` with that and a `prompt`. \
          Without a `cwd` in it, the folder is gone: give another. Results are cut at 40 KB and 30 \
-         seconds: `stopped` says so, `next_offset` is where to go on.",
+         seconds: `stopped` says so, `next_offset` is where to go on. A session that has too many \
+         outputs by itself is `cut`: get the others with its `id` and a narrower filter.",
         schema_for_type::<Past>(),
     )
     .with_annotations(ToolAnnotations::new().read_only(true))
@@ -349,6 +353,9 @@ struct Entry<'a> {
     matches: &'a [Match],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     outputs: &'a [Box<RawValue>],
+    /// Its outputs may not be all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cut: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     ask_agent: Option<GoOn<'a>>,
 }
@@ -374,6 +381,7 @@ impl<'a> Entry<'a> {
             usage: None,
             matches: &session.matches,
             outputs: &[],
+            cut: false,
             ask_agent: GoOn::with(session, profiles),
         }
     }
@@ -522,10 +530,11 @@ fn filtered(
             started_at: None,
             message_count: None,
             outputs,
+            cut: is_cut,
             ..Entry::new(session, profiles)
         };
         let is_first = page.entries.is_empty();
-        if (is_cut && !is_first) || (!outputs.is_empty() && !page.add(&entry)?) {
+        if (is_cut && !is_first) || ((is_cut || !outputs.is_empty()) && !page.add(&entry)?) {
             let why = found.stopped.filter(|_| is_cut).unwrap_or(Stopped::Size);
             let end = End::new(why, Some(filter.offset + index));
             return Ok(Shown::sessions(page, end, found.errors));
@@ -590,7 +599,7 @@ fn usage(
     let found = sessions::usage(stores, since);
     let mut sums: BTreeMap<_, (u64, Usage)> = BTreeMap::new();
     for row in &found.results {
-        // In UTC
+        // In UTC, and all there is to know: in a time zone with half hours, some are in the next day
         let hour: Timestamp = format!("{}:00Z", row.hour).parse()?;
         if until.is_some_and(|until| hour >= until) {
             continue;

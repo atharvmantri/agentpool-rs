@@ -2369,6 +2369,7 @@ fn past_sessions_go_through_a_jq_filter() {
         let page = past(json!({ "jq": long, "offset": offset }));
         for session in page["sessions"].as_array().unwrap() {
             assert_eq!(session["outputs"].as_array().unwrap().len(), 3);
+            assert!(session.get("cut").is_none());
         }
         seen.push(ids(&page).len());
         offset = page["next_offset"].clone();
@@ -2383,6 +2384,10 @@ fn past_sessions_go_through_a_jq_filter() {
         (&json!("size"), &json!(1))
     );
     assert!(huge["sessions"][0]["outputs"].as_array().unwrap().len() > 5);
+    assert_eq!(huge["sessions"][0]["cut"], true);
+    // One output that is too long by itself
+    let one = past(json!({ "jq": "\"\" + (\"x\" * 50000)", "id": "stored" }));
+    assert_eq!(one["errors"][0]["place"], "stored", "{one}");
 
     for (arguments, error) in [
         (
