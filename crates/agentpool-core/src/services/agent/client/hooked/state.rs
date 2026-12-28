@@ -19,6 +19,8 @@ pub(super) struct State {
     folders: HashMap<String, Value>,
     /// Sessions whose past the agent repeats, as it was asked to.
     replaying: HashSet<String>,
+    /// The sessions of subagents, with the one that each belongs to.
+    parents: HashMap<String, String>,
     /// By session and ID, with all updates merged.
     tools: HashMap<(String, String), Value>,
     turns: HashMap<String, Turn>,
@@ -52,6 +54,7 @@ impl State {
             requests: HashMap::new(),
             folders: HashMap::new(),
             replaying: HashSet::new(),
+            parents: HashMap::new(),
             tools: HashMap::new(),
             turns: HashMap::new(),
             turn_counts: HashMap::new(),
@@ -115,12 +118,10 @@ impl State {
         let session = about.session.as_deref();
         let is_update = matches!(message, RawJsonRpcMessage::Notification(it)
             if &*it.method == "session/update");
-        let is_past = is_update
-            && session.is_some_and(|session| {
-                // A session without a folder is that of a subagent.
-                let is_child = !self.folders.contains_key(session);
-                self.replaying.contains(session) || is_child && !self.replaying.is_empty()
-            });
+        if is_update && let Some(session) = session {
+            self.learn_parent(session, message);
+        }
+        let is_past = is_update && session.is_some_and(|session| self.is_replaying(session));
         if let Some(request) = &about.request {
             self.answered(session, request, result(message).is_some());
         }
@@ -165,6 +166,36 @@ impl State {
             "tool": tool,
             "text": turn_text,
         }))
+    }
+
+    fn learn_parent(&mut self, session: &str, message: &RawJsonRpcMessage) {
+        let Some(update) = params(message).and_then(|params| params.get("update")) else {
+            return;
+        };
+        if update["sessionUpdate"] == "subagent_update"
+            && let Some(child) = update["sessionId"].as_str()
+            // Neither known already nor one that `session` itself belongs to: that would be a circle.
+            && !self.parents.contains_key(child)
+            && self.root(session) != child
+        {
+            self.parents.insert(child.to_owned(), session.to_owned());
+        }
+    }
+
+    /// The session that the subagent of `session` works for in the end, or itself.
+    fn root<'a>(&'a self, mut session: &'a str) -> &'a str {
+        while let Some(parent) = self.parents.get(session) {
+            session = parent;
+        }
+        session
+    }
+
+    /// Whether the agent repeats the past of a session, or of the one that its subagent works for.
+    fn is_replaying(&self, session: &str) -> bool {
+        let root = self.root(session);
+        // Of a session that nobody has opened or announced, it is not known whose it is.
+        let is_unknown = !self.folders.contains_key(root);
+        self.replaying.contains(root) || is_unknown && !self.replaying.is_empty()
     }
 
     /// Learn from a message that goes on to the other side.
@@ -224,6 +255,7 @@ impl State {
             _ if is_ok && is_end(method) => {
                 self.folders.remove(session);
                 self.turns.remove(session);
+                self.parents.retain(|_, parent| parent != session);
                 self.tools.retain(|(of, _), _| of != session);
             }
             _ => {}
@@ -247,12 +279,15 @@ impl State {
         let is_text = |content: &Value| content["type"] == "text";
         let kind = update.get("sessionUpdate").and_then(Value::as_str);
         let id = update.get("messageId").cloned().unwrap_or_default();
-        let content = update.get("content").unwrap_or(&Value::Null);
         match kind.unwrap_or_default() {
             "agent_message_chunk" | "agent_message" => {
+                // Without it, the text stays; `null` clears it.
+                let Some(content) = update.get("content") else {
+                    return Value::Null;
+                };
                 let blocks = match content {
                     Value::Array(blocks) => blocks.as_slice(),
-                    Value::Null => return Value::Null,
+                    Value::Null => &[],
                     block => std::slice::from_ref(block),
                 };
                 let turn = self.open_turn(session);
@@ -264,7 +299,7 @@ impl State {
                 });
                 let text = &mut turn.texts[at].1;
                 // The whole message, and not one more chunk of it
-                if content.is_array() {
+                if !content.is_object() {
                     text.clear();
                 }
                 for block in blocks.iter().filter(|block| is_text(block)) {

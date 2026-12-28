@@ -575,6 +575,61 @@ fn the_filter_sees_what_is_known_around_a_message() {
 }
 
 #[test]
+fn the_past_of_one_session_hides_no_subagent_of_another() {
+    smol::block_on(async {
+        let hook = json!({ "id": "log", "when": ".text", "run": "jq -c .text >> log" });
+        let mut wire = Wire::new(json!([hook])).await;
+        let subagent = |of: &str, id: &str| {
+            wire.update(
+                of,
+                json!({ "sessionUpdate": "subagent_update", "sessionId": id }),
+            );
+        };
+        subagent("a", "live");
+        let from = json!({ "type": "start" });
+        let params = json!({ "sessionId": "old", "cwd": wire.folder.path(), "replayFrom": from });
+        wire.client(json!({ "id": 3, "method": "session/resume", "params": params }));
+        subagent("old", "past");
+        // A circle of sessions
+        subagent("past", "old");
+        assert_eq!(wire.at_agent().await["method"], "session/resume");
+        for session in ["past", "live"] {
+            wire.say(session, session);
+            wire.state(session, "idle");
+        }
+        for _ in 0..7 {
+            wire.at_client().await;
+        }
+        let read = || std::fs::read_to_string(wire.path("log")).ok();
+        let read = || read().filter(|log| log.ends_with('\n'));
+        assert_eq!(wait_for("the log", read), "\"live\"\n");
+    });
+}
+
+#[test]
+fn text_that_the_agent_clears_is_gone() {
+    smol::block_on(async {
+        let hook = json!({ "id": "log", "when": ".text", "run": "jq -c .text >> log" });
+        let mut wire = Wire::new(json!([hook])).await;
+        wire.say("a", "draft");
+        let message = json!({ "sessionUpdate": "agent_message", "messageId": "m" });
+        let mut cleared = message.clone();
+        cleared["content"] = Value::Null;
+        wire.update("a", cleared);
+        wire.say("a", "final");
+        // Says nothing of the text
+        wire.update("a", message);
+        wire.state("a", "idle");
+        for _ in 0..5 {
+            wire.at_client().await;
+        }
+        let read = || std::fs::read_to_string(wire.path("log")).ok();
+        let read = || read().filter(|log| log.ends_with('\n'));
+        assert_eq!(wait_for("the log", read), "\"final\"\n");
+    });
+}
+
+#[test]
 fn the_past_fires_nothing() {
     smol::block_on(async {
         let hook = json!({ "id": "log", "when": ".message.params.update",

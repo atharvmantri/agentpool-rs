@@ -62,6 +62,8 @@ A hook needs `set` or `run`. With both, the command gets the message as `set` ha
 | `text` | when a turn ends: all the agent has said in it, else null. So `.text` alone is the end of a turn |
 | `match` | not for `when`: what that gave |
 
+`tool` and `text` are what the agent has said, also if a hook has changed that on its way to the client.
+
 The past that an agent repeats when a session is opened again fires nothing.
 
 A filter that fails on a message does not fire for it. Most fields are missing in most messages: `.a.b.c` is
@@ -97,7 +99,8 @@ With `wait`, the command says what is to happen, with its exit code or with JSON
 - Cancelling a turn always works: it ends the hooks that hold its session. They can see
   `session/cancel`, but not hold it.
 - Without `wait`, the runs of a hook in a session come one after the other.
-- Commands end with the connection to the agent.
+- Commands end with the connection to the agent. If the agent ends while a message is held, the message goes on as
+  it was.
 - Messages can have secrets, such as the headers of MCP servers. Commands get them, logs don't.
 - A hook with an error is left out, the others work. If the file is no JSON, those from before stay.
 
