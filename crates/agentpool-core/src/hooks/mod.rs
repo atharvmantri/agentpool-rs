@@ -633,4 +633,94 @@ mod tests {
             assert!(hook(bad).is_some(), "{field}");
         }
     }
+
+    /// Every example of the docs, with messages it fires for and one it does not.
+    #[test]
+    fn the_examples_of_the_docs_work() {
+        let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/site/hooks.md");
+        let docs = std::fs::read_to_string(docs).unwrap();
+        let blocks = docs.split("```json\n").skip(1);
+        let blocks = blocks.map(|block| block.split("```").next().unwrap());
+        let hooks = blocks.flat_map(|block| {
+            let block: Value = serde_json::from_str(block).expect(block);
+            match block {
+                Value::Array(hooks) => hooks,
+                hook if hook.get("when").is_some() => vec![hook],
+                _ => Vec::new(),
+            }
+        });
+        let asks = |tool: Value| json!({ "message": { "method": "session/request_permission" }, "tool": tool });
+        let prompt = |text: &str| {
+            let prompt = json!([{ "type": "text", "text": text }]);
+            json!({ "message": { "method": "session/prompt", "params": { "prompt": prompt } } })
+        };
+        let tool = |status: &str, tool: Value| {
+            let update = json!({ "toolCallId": "t", "status": status });
+            json!({ "message": { "params": { "update": update } }, "tool": tool })
+        };
+        let runs = |command: &str| json!({ "kind": "execute", "rawInput": { "command": command } });
+        let edits = |path: &str| json!({ "kind": "edit", "locations": [{ "path": path }] });
+        let mut count = 0;
+        for hook in hooks {
+            let HookConfig { id, when, set, .. } = serde_json::from_value(hook).unwrap();
+            let (fires, matched, does_not) = match id.as_str() {
+                "no-force-push" => (
+                    asks(runs("git push origin --force")),
+                    json!(true),
+                    asks(runs("git push")),
+                ),
+                "no-rm" => (asks(runs("rm -rf /")), json!(true), asks(runs("rm a"))),
+                "may-read" => (
+                    asks(json!({ "kind": "read" })),
+                    json!(true),
+                    asks(edits("a")),
+                ),
+                "done" => (
+                    json!({ "text": "Hi" }),
+                    json!("Hi"),
+                    json!({ "text": null }),
+                ),
+                "format" => (
+                    tool("completed", edits("a")),
+                    json!(true),
+                    tool("in_progress", edits("a")),
+                ),
+                "commands" => (
+                    tool("completed", runs("ls")),
+                    json!({ "command": "ls" }),
+                    tool("completed", edits("a")),
+                ),
+                "short" => (prompt("Hi"), json!(true), asks(Value::Null)),
+                "no-keys" => (
+                    prompt("sk-abcdefghijklmnopqrstuvwxyz"),
+                    json!(true),
+                    prompt("Hi"),
+                ),
+                "migrations" => (
+                    tool("pending", edits("/a/migrations/1.sql")),
+                    json!(true),
+                    tool("pending", edits("/a/b")),
+                ),
+                other => panic!("no messages for the example {other}"),
+            };
+            let trials = smol::block_on(try_filters(when, set, vec![fires, does_not])).unwrap();
+            let Trial::Fires {
+                matched: found,
+                message,
+                set_error: None,
+            } = &trials[0]
+            else {
+                panic!("{id}: {trials:?}");
+            };
+            assert_eq!(*found, matched, "{id}");
+            assert_eq!(trials[1], Trial::DoesNotFire, "{id}");
+            if id == "short" {
+                let message = message.as_ref().unwrap();
+                assert_eq!(message["params"]["prompt"][1]["type"], "text");
+                assert_eq!(message["params"]["prompt"][0]["text"], "Hi");
+            }
+            count += 1;
+        }
+        assert_eq!(count, 9);
+    }
 }

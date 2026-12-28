@@ -2031,3 +2031,142 @@ fn a_follow_up_that_is_refused_leaves_the_session_open() {
     let (said, _) = client.finish("tool", json!({ "session": "session-1" }));
     assert!(said.contains("\"answer\""), "{said}");
 }
+
+const ASKS: &str = r#".message.method == "session/request_permission""#;
+
+impl Client {
+    /// The result of a tool that answers in JSON.
+    fn json(&mut self, tool: &str, arguments: Value) -> Value {
+        let result = self.call(tool, arguments);
+        let (text, _) = texts(&result);
+        serde_json::from_str(&text).expect(&text)
+    }
+
+    fn set_hook(&mut self, hook: Value) -> String {
+        texts(&self.call("set_hook", json!({ "hook": hook }))).0
+    }
+}
+
+#[test]
+fn a_hook_answers_for_the_user() {
+    let shared = Shared::start(&folder());
+    let (mut one, mut two) = (shared.client("one"), shared.client("two"));
+    // The agents run already: it counts from the next message on.
+    for agent in ["fake", "v1"] {
+        one.finish("hello", json!({ "agent": agent }));
+    }
+    let hook = json!({ "id": "no", "when": ASKS, "run": "exit 2", "wait": true });
+    assert_eq!(two.set_hook(hook.clone()), "Added the hook `no`.");
+    for agent in ["fake", "v1"] {
+        let (answer, _) = one.finish("permission", json!({ "agent": agent }));
+        assert_eq!(answer, "permission: no", "{agent}");
+    }
+
+    let mut hooks = two.json("hooks", json!({}));
+    let file = shared.folder.path().join("hooks.json");
+    assert_eq!(hooks["file"], json!(file));
+    assert_eq!(hooks["hooks"][0]["hook"], hook);
+    let runs = hooks["hooks"][0]["last_runs"].take();
+    let runs = runs.as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    for (run, agent) in runs.iter().zip(["fake", "v1"]) {
+        assert_eq!(
+            (&run["agent"], &run["outcome"]),
+            (&json!(agent), &json!("denied it"))
+        );
+        assert_eq!(run["session"], "session-2");
+    }
+
+    let removed = texts(&two.call("set_hook", json!({ "remove": "no" }))).0;
+    assert_eq!(removed, "Removed the hook `no`.");
+    let removed = texts(&two.call("set_hook", json!({ "remove": "no" }))).0;
+    assert!(removed.contains("There is no hook `no`"), "{removed}");
+    let task = one.start("permission", json!({}));
+    assert_eq!(one.wait(&task)["status"], "input_required");
+}
+
+#[test]
+fn a_hook_changes_prompts_and_sees_the_end_of_a_turn() {
+    let mut client = Client::with_tasks();
+    let when = r#".message.method == "session/prompt""#;
+    let set = r#".message | .params.prompt[0].text += " there""#;
+    client.set_hook(json!({ "id": "polite", "when": when, "set": set }));
+    client.set_hook(json!({ "id": "done", "when": ".text", "run": "echo done > done.txt" }));
+    let (answer, _) = client.finish("hello", json!({}));
+    assert_eq!(answer, "hello there (prompt 1, small, edit)");
+    let done = client.folder.path().join("done.txt");
+    wait_until("the end was not seen", || done.exists());
+}
+
+#[test]
+fn filters_can_be_tried() {
+    let mut client = Client::with_tasks();
+    let none = client.call("try_hook", json!({ "when": ".", "agent": "fake" }));
+    assert_eq!(texts(&none).0, r#"{"messages":0,"fires_for":0}"#);
+    for prompt in ["one", "two"] {
+        client.finish(prompt, json!({}));
+    }
+    let mut tried = |arguments: Value| client.json("try_hook", arguments);
+    let ends = tried(json!({ "when": ".text", "agent": "The fake" }));
+    assert_eq!(ends["fires_for"], 2, "{ends}");
+    let ends = tried(json!({ "when": ".text", "agent": "fake", "session": "session-2" }));
+    assert_eq!(
+        ends["last"],
+        json!([{ "match": "two (prompt 1, small, edit)" }])
+    );
+    let prompts = json!({
+        "when": r#"select(.message.method == "session/prompt") | .message.params.prompt[0].text"#,
+        "set": ".message | {method, was: (.params.prompt | length)}", "agent": "fake", "limit": 1,
+    });
+    let prompts = tried(prompts);
+    assert_eq!(prompts["fires_for"], 2, "{prompts}");
+    let message = json!({ "method": "session/prompt", "was": 1 });
+    assert_eq!(
+        prompts["last"],
+        json!([{ "match": "two", "message": message }])
+    );
+    let fails = tried(json!({ "when": ".message.jsonrpc | keys", "agent": "fake" }));
+    assert_eq!(fails["fails_for"], fails["messages"]);
+
+    let input = json!({ "message": { "method": "x" } });
+    let mut one = |when: &str| tried(json!({ "when": when, "input": input }));
+    assert_eq!(one(".tool.kind"), "does_not_fire");
+    assert_eq!(one(".message.method"), json!({ "fires": { "match": "x" } }));
+    assert!(one(".message.method.y")["error"].is_string());
+}
+
+#[test]
+fn a_wrong_hook_is_not_saved_and_one_in_the_file_is_told() {
+    let mut client = Client::with_tasks();
+    let file = client.folder.path().join("hooks.json");
+    for (hook, error) in [
+        (
+            json!({ "id": "a", "when": "lenght", "run": "x" }),
+            "there is no filter lenght/0",
+        ),
+        (json!({ "id": "a", "when": "." }), "it needs a command"),
+    ] {
+        let text = client.set_hook(hook);
+        assert!(text.contains(error), "{text}");
+    }
+    assert!(!file.exists());
+    std::fs::write(&file, r#"[{"id": "typo", "wen": ".", "run": "x"}]"#).unwrap();
+    let hooks = client.json("hooks", json!({}));
+    let error = hooks["hooks"][0]["not_used"].as_str().unwrap();
+    assert!(error.contains("unknown field `wen`"), "{error}");
+    std::fs::write(&file, "[{").unwrap();
+    for (tool, arguments) in [
+        ("hooks", json!({})),
+        (
+            "set_hook",
+            json!({ "hook": { "id": "a", "when": ".", "run": "x" } }),
+        ),
+    ] {
+        let result = client.call(tool, arguments);
+        assert_eq!(result["isError"], true, "{result}");
+    }
+    assert_eq!(
+        client.finish("hello", json!({})).0,
+        "hello (prompt 1, small, edit)"
+    );
+}

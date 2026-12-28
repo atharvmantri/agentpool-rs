@@ -11,6 +11,9 @@ profiles of the agentpool-rs app.
 | `running_prompts` | the prompts that agents work on right now, and the agents that have a process |
 | `cancel_prompt` | cancels one of them, marked as destructive |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
+| `hooks` | the [hooks](#hooks), with what is wrong with them and what came of the last runs |
+| `set_hook` | adds, replaces or removes a hook, marked as destructive |
+| `try_hook` | shows what a hook's filters do with a message or the last messages of an agent |
 
 There are no roles and no built-in prompts: the caller writes the prompt.
 
@@ -253,6 +256,16 @@ case.
 - It listens on 127.0.0.1, on a free port. The port and a random token are in a file that only you can
   read, in `~/.local/state/agentpool-rs` (macOS: `~/Library/Application Support/agentpool-rs`,
   Windows: `%LOCALAPPDATA%\agentpool-rs`). Without the token nobody gets in.
+
+## Hooks
+
+A hook is a jq filter on every ACP message between client and agents, and what happens when it fires: refuse a
+permission, run a command when a turn ends, add something to each prompt. They are in `hooks.json` next to
+`agents.json`, count for all agents, and also in the app. All about them, with examples:
+[Hooks](https://phil65.github.io/agentpool-rs/hooks/).
+
+`try_hook` uses the last messages of each agent, up to 4 MB, which are kept in memory only. Like
+`running_prompts`, it shows those of all clients of the server.
 
 ## Running prompts
 

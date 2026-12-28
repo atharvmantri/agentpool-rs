@@ -10,6 +10,7 @@ The app writes two JSON files; you can change everything in them from the app.
 
 - `agents.json`: your [agents](agents.md) and which one is the default.
 - `settings.json`: theme, text size, layout, folders, system prompt, MCP server presets, voice input.
+- `hooks.json`: your [hooks](hooks.md), if you have some.
 
 A file that cannot be loaded (for example after a typo) is kept as `agents.json.invalid` or
 `settings.json.invalid` before the app continues with the defaults; the log names the reason. To get

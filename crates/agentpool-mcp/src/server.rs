@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use agentpool_core::hooks::{FILE_NAME, Recent};
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
     ConfigOptionUi, ConfigSelectOption, HookSetup, PromptCapabilitiesInfo, QuotaMeterStatusUi,
@@ -27,6 +28,7 @@ use crate::agent::{
     Agent, Answer, InUse, Offer, Prompt, Sessions, User, category_name, find_option,
 };
 use crate::answers::{Answers, Schema};
+use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
 use crate::models::{self, Models};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::prompts::Prompts;
@@ -56,7 +58,9 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
     modes and remaining quota; `ask_agent` gives one a prompt. Both take a `pick` instead of a \
     name: the best model by a score, with limits such as the quota left, or several of them with a \
     `count`. The agent sees only that prompt and the folder, nothing of this conversation. Each \
-    answer names its session: pass it back to follow up in the same context.";
+    answer names its session: pass it back to follow up in the same context. With `set_hook` you can \
+    react to all that goes on between client and agents, e.g. refuse a permission or run a command \
+    when a turn ends.";
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -200,6 +204,8 @@ pub struct Agents {
     running: Mutex<HashMap<String, Arc<Agent>>>,
     /// By agent, whether it runs or not.
     sessions: std::sync::Mutex<HashMap<String, Sessions>>,
+    /// The last messages, by agent as well.
+    recent: std::sync::Mutex<HashMap<String, Recent>>,
     prompts: Prompts,
     answers: Answers,
     models: Models,
@@ -212,6 +218,7 @@ impl Agents {
             profiles,
             running: Mutex::default(),
             sessions: std::sync::Mutex::default(),
+            recent: std::sync::Mutex::default(),
             prompts: Prompts::default(),
             answers: Answers::new(),
             models: Models::default(),
@@ -282,6 +289,23 @@ impl Agents {
         Ok(format!("`{id}` is off."))
     }
 
+    /// The last messages of an agent, whether it runs or not.
+    fn recent(&self, agent: &str) -> Recent {
+        let mut recent = self.recent.lock().expect("last messages");
+        recent.entry(agent.to_owned()).or_default().clone()
+    }
+
+    fn hook_file(&self) -> PathBuf {
+        self.profiles.with_file_name(FILE_NAME)
+    }
+
+    async fn try_hook(&self, request: hooks::Try) -> Result<String> {
+        let agent = request.agent.as_deref();
+        let agent = agent.map(|agent| find_profile(&self.store(), agent));
+        let recent = agent.transpose()?.map(|agent| self.recent(&agent.id));
+        hooks::try_hook(request, recent).await
+    }
+
     /// The running agent of `profile`; started (again) if there is none or its profile changed.
     async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<InUse> {
         let mut running = self.running.lock().await;
@@ -298,7 +322,8 @@ impl Agents {
             let mut sessions = self.sessions.lock().expect("sessions");
             sessions.entry(id.clone()).or_default().clone()
         };
-        let hooks = HookSetup::new(&self.profiles, Some(&profile));
+        let mut hooks = HookSetup::new(&self.profiles, Some(&profile));
+        hooks.recent = Some(self.recent(&id));
         let agent = Arc::new(Agent::start(profile, cwd, sessions, hooks).await?);
         let in_use = InUse::new(&agent);
         running.insert(id, agent);
@@ -1358,13 +1383,9 @@ impl ServerHandler for Server {
             schema_for_type::<CancelPrompt>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
-        Ok(ListToolsResult::with_all_items(vec![
-            list,
-            ask,
-            running,
-            cancel,
-            set_enabled,
-        ]))
+        let mut tools = vec![list, ask, running, cancel, set_enabled];
+        tools.extend(hooks::tools());
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -1389,6 +1410,18 @@ impl ServerHandler for Server {
             CANCEL_PROMPT => {
                 let request: CancelPrompt = arguments(request.arguments)?;
                 Ok(text_result(self.agents.cancel(&request)).into())
+            }
+            HOOKS => {
+                let hooks::List {} = arguments(request.arguments)?;
+                Ok(text_result(hooks::list(&self.agents.hook_file())).into())
+            }
+            SET_HOOK => {
+                let request = arguments(request.arguments)?;
+                Ok(text_result(hooks::set(&self.agents.hook_file(), request)).into())
+            }
+            TRY_HOOK => {
+                let request = arguments(request.arguments)?;
+                Ok(text_result(self.agents.try_hook(request).await).into())
             }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;

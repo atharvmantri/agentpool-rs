@@ -1,7 +1,7 @@
 # Plan: more for `ask_agent`, and past sessions
 
-Status (2026-12-28): 1. to 3. are done. One after the other, each on its own: first the shared
-server, then 1. to 3., then the [hooks](hooks-plan.md), then 4., which uses their jq. The users are agents: one general mechanism with a powerful query
+Status (2026-12-28): 1. to 3. and the [hooks](hooks-plan.md) are done. One after the other, each on its
+own: 4. is next, and uses the jq of the hooks. The users are agents: one general mechanism with a powerful query
 is better than many options.
 
 ## 1. A worktree per prompt

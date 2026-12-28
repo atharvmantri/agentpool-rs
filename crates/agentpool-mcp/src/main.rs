@@ -4,6 +4,7 @@
 
 mod agent;
 mod answers;
+mod hooks;
 mod models;
 mod pick;
 mod prompts;

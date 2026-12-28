@@ -10,6 +10,7 @@ Any frontend (desktop GUI, TUI, CLI, web, or automation harness) can build on `a
 - **Headless Multi-Session Controller (`workspace::HeadlessConnection`):** drop-in state machine owning connection status, capabilities, session catalog, concurrent `AcpThread`s, debug log, and stderr tail.
 - **Thread & Session State Machines (`thread`):** `AcpThread` with O(1) revision tracking, incremental `RowProjectionCache` and `OutlineCache`, isolated `vt100` `TerminalBuffer`, `SessionListState`, `MessageQueue`, `PromptHistory`, `@file` scanner, local `SKILL.md` scanner, transcript search/export, `DebugLog`, and git workspace snapshots.
 - **Built-In MCP Servers (`services::{workspace_mcp, local_tools_mcp}`):** opt-in workspace inspection & depth-1 cross-agent delegation (`ask_agent`), plus directory-confined local file/shell tools for remote agents.
+- **Hooks (`hooks`):** `hooks.json` with jq filters on every message in both directions; what fires runs a command or changes, answers or refuses the message ([docs](https://phil65.github.io/agentpool-rs/hooks/)). Set `SessionSetupOptions::hooks` to use them.
 - **Platform Keyring & Persistence (`secrets`, `settings`, `persistence`):** non-blocking `SecretsWorker` backed by OS credential stores, atomic JSON persistence, desktop notifications, and `shlens` shell command flow explanations.
 
 ## Cargo Features
