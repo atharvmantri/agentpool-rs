@@ -1,6 +1,6 @@
 [package]
 name = "agentpool-mcp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.100"
 description = "MCP server that lets one coding agent ask others over ACP, as background tasks"
@@ -11,7 +11,7 @@ keywords = ["mcp", "acp", "ai", "agent", "subagent"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-agentpool-core = { path = "../agentpool-core", version = "0.4.0", default-features = false, features = ["remote", "keyring", "registry"] }
+agentpool-core = { path = "../agentpool-core", version = "0.5.0", default-features = false, features = ["remote", "keyring", "registry"] }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 model-scores = { path = "../model-scores", version = "0.1.0" }
