@@ -120,6 +120,36 @@ pub struct SessionSetupOptions {
     /// (see [`crate::secrets`]).
     #[serde(skip)]
     pub secret_refs: Vec<crate::secrets::SecretLocation>,
+    /// The user's hooks on all messages of the connection. Read from `Connect` only.
+    #[serde(skip)]
+    pub hooks: Option<Box<HookSetup>>,
+}
+
+/// Where the hooks of a connection are, and what they are told about its agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookSetup {
+    /// `hooks.json`, which need not be there.
+    pub file: PathBuf,
+    /// That of the profile. An agent without one has no ID.
+    pub agent_id: Option<String>,
+    /// Without: the command.
+    pub agent_name: Option<String>,
+}
+
+impl HookSetup {
+    /// For an agent of the profile file `agents`, or one without a profile.
+    pub fn new(agents: &std::path::Path, profile: Option<&super::AgentProfile>) -> Self {
+        Self {
+            file: agents.with_file_name(crate::hooks::FILE_NAME),
+            agent_id: profile.map(|profile| profile.id.clone()),
+            agent_name: profile.map(|profile| profile.name.clone()),
+        }
+    }
+
+    pub(super) fn or_name(mut self, command: &str) -> Self {
+        self.agent_name.get_or_insert_with(|| command.to_owned());
+        self
+    }
 }
 
 /// Commands sent from the GPUI frontend to the background ACP v2 worker.

@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use agent_client_protocol::v2::schema::{McpError, MessageMcpRequest, MessageMcpResponse};
 use serde_json::{Map, Value, json};
-use smol::io::AsyncReadExt as _;
 
+use crate::process::{self, Ran};
 use crate::shell::show_hidden_chars;
 
 /// MCP server name the agent sees for the built-in local tools.
@@ -42,9 +42,6 @@ const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
 const MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
-/// How long `run_command` still reads output once the shell has ended: a process it left in the
-/// background keeps the pipes open.
-const COMMAND_OUTPUT_GRACE: Duration = Duration::from_secs(1);
 /// Characters of old/new text shown in an `edit_file` approval prompt.
 const APPROVAL_PREVIEW_CHARS: usize = 400;
 /// How often a call waiting for the user's approval reports progress to the agent.
@@ -842,134 +839,16 @@ fn preview(text: &str) -> String {
         .join("\n")
 }
 
-/// Output of one stream of a command: its first [`MAX_COMMAND_OUTPUT_BYTES`] and total length.
-#[derive(Default)]
-struct Captured {
-    kept: Vec<u8>,
-    total: usize,
-}
-
-impl Captured {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.kept).into_owned()
-    }
-
-    fn truncated(&self) -> bool {
-        self.total > self.kept.len()
-    }
-}
-
-/// Read a stream to its end into `captured`, which holds what has arrived so far.
-async fn capture(reader: Option<impl smol::io::AsyncRead + Unpin>, captured: Arc<Mutex<Captured>>) {
-    let Some(mut reader) = reader else {
-        return;
-    };
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let mut captured = captured.lock().unwrap_or_else(|e| e.into_inner());
-                captured.total += n;
-                let room = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(captured.kept.len());
-                captured.kept.extend_from_slice(&buf[..n.min(room)]);
-            }
-        }
-    }
-}
-
-/// A running shell. Dropping it before the shell has ended (timeout, cancelled call) kills the
-/// shell and, on Unix, everything it started: it leads its own process group there.
-struct Shell {
-    child: smol::process::Child,
-    ended: bool,
-}
-
-impl Shell {
-    fn spawn(command: &str, cwd: &Path) -> std::io::Result<Self> {
-        let mut cmd = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
-            c.arg("/C").arg(command);
-            c
-        } else {
-            let mut c = std::process::Command::new("sh");
-            c.arg("-c").arg(command);
-            c
-        };
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        cmd.current_dir(cwd);
-        let child = smol::process::Command::from(cmd)
-            .stdin(smol::process::Stdio::null())
-            .stdout(smol::process::Stdio::piped())
-            .stderr(smol::process::Stdio::piped())
-            .spawn()?;
-        Ok(Self {
-            child,
-            ended: false,
-        })
-    }
-
-    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self.child.status().await;
-        self.ended = true;
-        status
-    }
-}
-
-impl Drop for Shell {
-    fn drop(&mut self) {
-        // Once the shell has been waited for, its process id may belong to something else.
-        if self.ended {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(group) = rustix::process::Pid::from_raw(self.child.id().cast_signed()) {
-            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-        }
-        let _ = self.child.kill();
-    }
-}
-
 async fn run_shell(command: &str, cwd: &Path, timeout: Duration) -> ToolResult {
-    let mut shell =
-        Shell::spawn(command, cwd).map_err(|e| format!("Cannot start the shell: {e}"))?;
-    let stdout = Arc::new(Mutex::new(Captured::default()));
-    let stderr = Arc::new(Mutex::new(Captured::default()));
-    let mut reading = smol::spawn(futures_util::future::join(
-        capture(shell.child.stdout.take(), stdout.clone()),
-        capture(shell.child.stderr.take(), stderr.clone()),
-    ));
-
-    let status = smol::future::or(async { Some(shell.wait().await) }, async {
-        smol::Timer::after(timeout).await;
-        None
-    })
-    .await;
-    // After a timeout this kills the command.
-    drop(shell);
-    let read_all = smol::future::or(
-        async {
-            (&mut reading).await;
-            true
-        },
-        async {
-            smol::Timer::after(COMMAND_OUTPUT_GRACE).await;
-            false
-        },
-    )
-    .await;
-    if status.is_some() && !read_all {
-        // Keep emptying the pipes: closing them would break the background process.
-        reading.detach();
-    }
-
-    let stdout = stdout.lock().unwrap_or_else(|e| e.into_inner());
-    let stderr = stderr.lock().unwrap_or_else(|e| e.into_inner());
+    let ran = process::run(command, cwd, None, timeout, MAX_COMMAND_OUTPUT_BYTES).await;
+    let Ran {
+        status,
+        stdout,
+        stderr,
+    } = ran.map_err(|e| format!("Cannot run the command: {e}"))?;
     let mut stderr_text = stderr.text();
     let exit_code = match &status {
-        Some(Ok(status)) => status.code(),
-        Some(Err(e)) => return Err(format!("Waiting for the command failed: {e}")),
+        Some(status) => status.code(),
         None => {
             if !stderr_text.is_empty() && !stderr_text.ends_with('\n') {
                 stderr_text.push('\n');

@@ -9,7 +9,7 @@ use agentpool_core::{
     delegation::ConnectionId,
     services::agent::{
         AgentLaunchTarget, AgentRequest, AgentSource, ConfigOptionValueUi, ConnectionStatus,
-        SessionSetupOptions,
+        HookSetup, SessionSetupOptions,
     },
 };
 use async_channel::unbounded;
@@ -329,6 +329,8 @@ impl AppState {
     pub fn session_setup_for_profile(&self, profile_id: Option<&str>) -> SessionSetupOptions {
         let mut setup = self.session_setup.clone();
         let profile = profile_id.and_then(|id| self.agent_profiles.find(id));
+        let hooks = HookSetup::new(self.agent_profiles.path(), profile);
+        setup.hooks = Some(Box::new(hooks));
         setup.local_tools = profile.is_some_and(|p| p.local_tools);
         setup.local_tools_trust_agent = profile.is_some_and(|p| p.local_tools_trust_agent);
         if let Some(profile) = profile {

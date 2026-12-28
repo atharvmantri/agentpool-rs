@@ -15,10 +15,10 @@ use agent_client_protocol::{
     Agent, Channel, Client, ConnectTo, ConnectionDriver, Error, ErrorCode, RawJsonRpcError,
     RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcResponse, TransportFrame,
 };
-use futures_util::future::{Either, select};
-use futures_util::{FutureExt as _, StreamExt as _};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 
+use super::between::{Side, between};
 use super::generate_idempotency_key;
 pub(super) use translate::cannot_resume;
 use translate::{Abilities, Object, Options, field, object};
@@ -34,27 +34,7 @@ impl<T: ConnectTo<Client>> ConnectTo<Client> for V1Compat<T> {
     }
 
     fn into_channel_and_future(self) -> (Channel, Option<ConnectionDriver>) {
-        let (agent, transport) = self.0.into_channel_and_future();
-        let (outside, client) = Channel::duplex();
-        let translation = translate(client, agent);
-        let driver = match transport {
-            None => ConnectionDriver::new(translation.map(Ok)),
-            // Keeps the transport's own way to finish and to report how it ended.
-            Some(transport) => transport.map_future(|transport| async move {
-                futures_util::pin_mut!(translation);
-                // The translation goes first: what the client has sent must be in the
-                // transport's queue before that is closed.
-                match select(translation, transport).await {
-                    Either::Left(((), transport)) => transport.await,
-                    Either::Right((ended, translation)) => {
-                        // What the agent said last is still in the queue.
-                        let _ = translation.now_or_never();
-                        ended
-                    }
-                }
-            }),
-        };
-        (outside, Some(driver))
+        between(self.0, translate)
     }
 }
 
@@ -92,21 +72,6 @@ async fn translate(client: Channel, agent: Channel) {
                 // A side that is gone also closes its queue to us.
                 let _ = channel.unbounded_send(frame);
             }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Side {
-    Client,
-    Agent,
-}
-
-impl Side {
-    fn other(self) -> Self {
-        match self {
-            Self::Client => Self::Agent,
-            Self::Agent => Self::Client,
         }
     }
 }

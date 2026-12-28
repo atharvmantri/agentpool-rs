@@ -1145,6 +1145,7 @@ fn test_cancel_request_dismisses_pending_permission_and_passes_setup_options() {
             local_tools: false,
             local_tools_trust_agent: false,
             secret_refs: Vec::new(),
+            hooks: None,
         };
         let client_cwd = abs_cwd.clone();
         let client_task = smol::spawn(async move {
@@ -2049,6 +2050,7 @@ fn test_end_to_end_unstable_extensions_and_mcp_servers() {
             local_tools: false,
             local_tools_trust_agent: false,
             secret_refs: Vec::new(),
+            hooks: None,
         };
 
         let client_cwd = abs_cwd.clone();
@@ -2774,6 +2776,7 @@ fn test_end_to_end_agent_skills_and_mcp_over_acp() {
             local_tools: false,
             local_tools_trust_agent: false,
             secret_refs: Vec::new(),
+            hooks: None,
         };
 
         let client_task = smol::spawn(async move {

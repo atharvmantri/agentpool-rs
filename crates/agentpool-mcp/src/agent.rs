@@ -9,8 +9,8 @@ use agentpool_core::delegation::extract_turn_outcome;
 use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
-    ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, McpServerConfig, PromptCapabilitiesInfo,
-    QuotaPoolUi, SessionActivity, SessionSetupOptions, run_acp_worker,
+    ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, HookSetup, McpServerConfig,
+    PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity, SessionSetupOptions, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -220,13 +220,19 @@ struct Turn {
 impl Agent {
     /// Start the agent of `profile`. Returns at once; its answers wait until it is up.
     /// `known` are the sessions of its earlier processes.
-    pub async fn start(profile: AgentProfile, cwd: &Path, known: Sessions) -> Result<Self> {
+    pub async fn start(
+        profile: AgentProfile,
+        cwd: &Path,
+        known: Sessions,
+        hooks: HookSetup,
+    ) -> Result<Self> {
         let mut request = AgentRequest::Connect {
             target: profile.to_launch_target()?,
             cwd: cwd.to_path_buf(),
             setup: SessionSetupOptions {
                 defer_initial_session: true,
                 secret_refs: profile.secret_refs(),
+                hooks: Some(Box::new(hooks)),
                 ..Default::default()
             },
         };

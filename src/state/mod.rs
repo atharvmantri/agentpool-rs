@@ -219,6 +219,7 @@ impl AppState {
             local_tools: false,
             local_tools_trust_agent: false,
             secret_refs,
+            hooks: None,
         };
         if settings.workspace_mcp_enabled {
             session_setup.workspace_mcp = Some(Box::new(WorkspaceMcpTarget {

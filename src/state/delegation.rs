@@ -6,7 +6,8 @@ use agentpool_core::{
     delegation::{ConnectionId, DelegationPhase, PendingDelegation, extract_transcript_messages},
     services::{
         agent::{
-            AgentRequest, AgentSource, ConnectionStatus, SessionSetupOptions, WorkspaceMcpTarget,
+            AgentRequest, AgentSource, ConnectionStatus, HookSetup, SessionSetupOptions,
+            WorkspaceMcpTarget,
         },
         workspace_mcp::{
             DelegationOutcome, WorkspaceAgentProfileInfo, WorkspaceConnectionInfo,
@@ -485,6 +486,8 @@ impl AppState {
         }
         let target_cwd = cwd.unwrap_or_else(|| own_cwd.to_path_buf());
         let mut delegated_setup = self.delegated_session_setup();
+        let hooks = HookSetup::new(self.agent_profiles.path(), Some(&profile));
+        delegated_setup.hooks = Some(Box::new(hooks));
         delegated_setup.local_tools = profile.local_tools;
         delegated_setup.local_tools_trust_agent = profile.local_tools_trust_agent;
         delegated_setup.secret_refs.extend(profile.secret_refs());

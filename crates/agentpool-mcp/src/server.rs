@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
-    ConfigOptionUi, ConfigSelectOption, PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi,
-    QuotaPoolStateUi, QuotaPoolUi,
+    ConfigOptionUi, ConfigSelectOption, HookSetup, PromptCapabilitiesInfo, QuotaMeterStatusUi,
+    QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use model_scores::Scores;
@@ -298,7 +298,8 @@ impl Agents {
             let mut sessions = self.sessions.lock().expect("sessions");
             sessions.entry(id.clone()).or_default().clone()
         };
-        let agent = Arc::new(Agent::start(profile, cwd, sessions).await?);
+        let hooks = HookSetup::new(&self.profiles, Some(&profile));
+        let agent = Arc::new(Agent::start(profile, cwd, sessions, hooks).await?);
         let in_use = InUse::new(&agent);
         running.insert(id, agent);
         Ok(in_use)

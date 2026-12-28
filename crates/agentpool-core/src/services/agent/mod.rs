@@ -18,7 +18,7 @@ pub use messages::{
     ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConfigSelectOption,
     ConnectionStatus, CostInfo, CursorAnchorUi, CursorCapabilitiesUi, CursorPositionUi,
     ElicitationChoice, ElicitationDecision, ElicitationField, ElicitationFieldKind,
-    ElicitationModeUi, ElicitationValue, FieldPatch, LlmProtocolUi, McpServerConfig,
+    ElicitationModeUi, ElicitationValue, FieldPatch, HookSetup, LlmProtocolUi, McpServerConfig,
     PendingElicitation, PendingPermission, PermissionCommand, PermissionDecision,
     PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
     PromptCapabilitiesInfo, PromptSuggestionUi, ProviderInfoUi, SessionActivity,

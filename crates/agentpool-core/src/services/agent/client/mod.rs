@@ -1,9 +1,11 @@
 //! ACP v2 client worker backed by `agent-client-protocol` (`unstable_protocol_v2`).
 //! Agents that only speak v1 are translated on the transport, in `v1_compat`.
 
+mod between;
 mod convert;
 #[cfg(test)]
 mod fixture_tests;
+mod hooked;
 #[cfg(feature = "remote")]
 mod remote;
 mod terminal_auth;
@@ -18,6 +20,7 @@ use convert::{
     convert_session_status, elicitation_decision_to_response, emit_tool_call_update,
     handle_session_update, llm_protocol_to_wire, permission_subject, register_announced_subagents,
 };
+use hooked::Hooked;
 pub use terminal_auth::spawn_terminal_auth;
 use v1_compat::V1Compat;
 
@@ -1159,6 +1162,11 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
         mcp_bridge.set_local_tools(server);
     }
 
+    let hooks = initial_setup.hooks.as_deref().cloned();
+    let transport = Hooked {
+        transport: V1Compat(transport),
+        hooks: hooks.map(|hooks| hooks.or_name(&base_command)),
+    };
     let result = Client
         .v2()
         .name("agentpool-rs")
@@ -1416,7 +1424,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(V1Compat(transport), move |connection: ConnectionTo<Agent>| async move {
+        .connect_with(transport, move |connection: ConnectionTo<Agent>| async move {
             // 1. ACP v2 Handshake (advertising terminal auth, form/url elicitation, prompt suggestions, agent skills)
             let init_req = InitializeRequest::new(
                 ProtocolVersion::V2,
