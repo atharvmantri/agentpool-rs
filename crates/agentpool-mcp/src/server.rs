@@ -25,11 +25,12 @@ use tokio::sync::Mutex;
 use crate::agent::{
     Agent, Answer, InUse, Offer, Prompt, Sessions, User, category_name, find_option,
 };
+use crate::answers::{Answers, Schema};
 use crate::models::{self, Models};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::prompts::Prompts;
 use crate::questions::Question;
-use crate::worktree::{Origin, Worktree};
+use crate::worktree::{Origin, Report, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
 const ASK_AGENT: &str = "ask_agent";
@@ -187,6 +188,8 @@ struct AskAgent {
     /// agent ignores what it doesn't know. Claude Code takes the options of its Agent SDK, e.g.
     /// {"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}.
     meta: Option<Map<String, Value>>,
+    /// Get the answer as data that matches this JSON Schema.
+    schema: Option<Map<String, Value>>,
 }
 
 /// The agents of a profile file, started when they are needed and ended when they are not used for
@@ -197,6 +200,7 @@ pub struct Agents {
     /// By agent, whether it runs or not.
     sessions: std::sync::Mutex<HashMap<String, Sessions>>,
     prompts: Prompts,
+    answers: Answers,
     models: Models,
 }
 
@@ -208,6 +212,7 @@ impl Agents {
             running: Mutex::default(),
             sessions: std::sync::Mutex::default(),
             prompts: Prompts::default(),
+            answers: Answers::new(),
             models: Models::default(),
         });
         if !idle.is_zero() {
@@ -579,6 +584,7 @@ impl Agents {
         if own.is_none() && !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
             bail!("`cwd` is no folder: {}", request.cwd.display());
         }
+        let schema = request.schema.map(Schema::new).transpose()?;
         let mut worktree = None;
         if request.worktree {
             profiles.retain(|profile| !is_remote(profile));
@@ -632,6 +638,10 @@ impl Agents {
             session: request.session,
             options,
             meta: request.meta,
+            tool: match schema {
+                Some(schema) => Some(self.answers.tool(schema).await?),
+                None => None,
+            },
         };
         let asking = async {
             let agent = match picked {
@@ -1034,27 +1044,40 @@ fn text_result(result: Result<String>) -> CallToolResult {
 
 fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
     let text = ContentBlock::text;
-    match answer {
-        Ok((answer, picked)) => {
-            let mut about = format!("session: {}", answer.session);
-            if let Some(picked) = picked {
-                about.push_str(&format!("\n{picked}"));
-            }
-            if let Some(reason) = &answer.stop_reason {
-                about.push_str(&format!("\nstopped early: {reason}"));
-            }
-            if let Some(worktree) = &answer.worktree {
-                about.push_str(&format!("\n{worktree}"));
-            }
-            let content = vec![text(answer.text), text(about)];
-            if answer.failed {
-                CallToolResult::error(content)
-            } else {
-                CallToolResult::success(content)
-            }
-        }
-        Err(error) => CallToolResult::error(vec![text(format!("{error:#}"))]),
+    let (answer, picked) = match answer {
+        Ok(answer) => answer,
+        Err(error) => return CallToolResult::error(vec![text(format!("{error:#}"))]),
+    };
+    let mut about = format!("session: {}", answer.session);
+    if let Some(picked) = &picked {
+        about.push_str(&format!("\n{picked}"));
     }
+    if let Some(reason) = &answer.stop_reason {
+        about.push_str(&format!("\nstopped early: {reason}"));
+    }
+    if let Some(worktree) = &answer.worktree {
+        about.push_str(&format!("\n{worktree}"));
+    }
+    let Some(data) = &answer.data else {
+        let content = vec![text(answer.text), text(about)];
+        return if answer.failed {
+            CallToolResult::error(content)
+        } else {
+            CallToolResult::success(content)
+        };
+    };
+    // Some clients show only the fields to their model, others only the text.
+    let mut result = CallToolResult::success(vec![text(data.to_string()), text(about)]);
+    let fields = json!({
+        "answer": data, "session": answer.session, "picked": picked,
+        "stopped_early": answer.stop_reason,
+        "worktree": answer.worktree.as_ref().map(Report::describe),
+    });
+    // `null` can be the answer.
+    let mut fields = without_nulls(fields);
+    fields["answer"] = data.clone();
+    result.structured_content = Some(fields);
+    result
 }
 
 /// The server of one client. The agents can be there for others too.

@@ -1464,6 +1464,7 @@ mod tests {
                             option_id: "y".into(),
                             name: "Allow".into(),
                             is_allow: true,
+                            allows_once: true,
                             refuses_once: false,
                         }],
                         tool_call_id: None,

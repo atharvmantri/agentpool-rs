@@ -8,6 +8,8 @@ use agentpool_core::services::agent::{
 use agentpool_core::thread::ToolCallEntry;
 use serde_json::{Map, Value, json};
 
+use crate::answers::is_the_tool;
+
 /// The one field of a permission's form.
 const DECISION: &str = "decision";
 /// How much of a tool call a question shows, in characters.
@@ -157,6 +159,24 @@ impl Question {
             Self::Permission(_) => Reply::Permission(PermissionDecision::Cancelled),
             Self::Elicitation(_) => Reply::Elicitation(ElicitationDecision::Cancel),
         }
+    }
+
+    /// Yes to this one request, if it is for permission to hand in an answer: that is what the
+    /// caller has asked for, and it changes nothing.
+    pub fn yes_to_answer(&self, call: Option<&ToolCallEntry>) -> Option<Reply> {
+        let Self::Permission(permission) = self else {
+            return None;
+        };
+        let title = call.map_or(&permission.title, |call| &call.title);
+        if permission.command.is_some() || !is_the_tool(title) {
+            return None;
+        }
+        let yes = permission
+            .options
+            .iter()
+            .find(|option| option.allows_once)?;
+        let yes = PermissionDecision::Selected(yes.option_id.clone());
+        Some(Reply::Permission(yes))
     }
 
     /// Whether answering means to open a link, not to fill in a form.
@@ -339,6 +359,7 @@ mod tests {
             option_id: id.into(),
             name: id.to_uppercase(),
             is_allow,
+            allows_once: id == "once",
             refuses_once: id == "no",
         };
         Question::Permission(PendingPermission {

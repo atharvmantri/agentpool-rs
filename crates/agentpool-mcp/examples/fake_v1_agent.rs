@@ -3,7 +3,9 @@
 //! `forgets` it can't open earlier sessions.
 //!
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled, `fail`
-//! fails, anything else is echoed.
+//! fails, `answer` hands in the lines after it (see `tool`), anything else is echoed.
+
+mod tool;
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -14,6 +16,7 @@ struct Session {
     model: String,
     mode: String,
     prompts: usize,
+    server: Value,
 }
 
 fn send(message: &Value) {
@@ -49,11 +52,12 @@ fn say(session: &str, text: &str) {
     );
 }
 
-fn opened() -> (Session, Value) {
+fn opened(params: &Value) -> (Session, Value) {
     let session = Session {
         model: "small".into(),
         mode: "edit".into(),
         prompts: 0,
+        server: params["mcpServers"][0].clone(),
     };
     let result = json!({
         "models": { "currentModelId": "small", "availableModels": [
@@ -112,7 +116,7 @@ fn main() {
             "session/new" => {
                 made += 1;
                 let session = format!("session-{made}");
-                let (state, mut result) = opened();
+                let (state, mut result) = opened(params);
                 sessions.insert(session.clone(), state);
                 result["sessionId"] = json!(session);
                 respond(id, result);
@@ -122,7 +126,7 @@ fn main() {
                 respond(id, json!({}));
             }
             "session/load" if session == "stored" => {
-                let (state, result) = opened();
+                let (state, result) = opened(params);
                 sessions.insert(session.clone(), state);
                 say(&session, "from before");
                 respond(id, result);
@@ -141,7 +145,13 @@ fn main() {
                 let count = sessions.len();
                 let state = sessions.get_mut(&session).unwrap();
                 state.prompts += 1;
-                match params["prompt"][0]["text"].as_str().unwrap_or_default() {
+                let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+                match tool::without_request(text) {
+                    text if text.starts_with("answer\n") => {
+                        let said = tool::use_it(&state.server, text, |_, _| Value::Null);
+                        say(&session, &said);
+                        respond(id, json!({ "stopReason": "end_turn" }));
+                    }
                     "fail" => fail(id, -32603, "Internal error", json!("out of quota")),
                     "hang" => open = Some((id.clone(), session)),
                     "permission" => {
@@ -167,6 +177,7 @@ fn main() {
                             model,
                             mode,
                             prompts,
+                            ..
                         } = state;
                         say(&session, &format!("{text} (prompt {prompts}, "));
                         say(&session, &format!("{model}, {mode}, {count} open)"));

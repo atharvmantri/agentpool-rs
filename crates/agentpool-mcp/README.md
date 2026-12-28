@@ -20,6 +20,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   20 MB and 256 KB), and everything else as a link, which a remote agent can't open.
 - **A worktree of its own.** With `worktree`, the agent works in a new git worktree, and the answer
   tells what it has changed. See [below](#worktrees).
+- **Data instead of text.** With a `schema`, the answer matches that JSON Schema. See
+  [below](#answers-after-a-schema).
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
@@ -80,6 +82,32 @@ Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; sma
 - `options` still apply, except for the model. If the picked agent fails, no other is tried.
 - A remote agent can't see `cwd` or files of this machine. Leave it out with `not_agents` if that
   matters.
+
+## Answers after a schema
+
+```json
+{"agent": "codex", "prompt": "Which functions of src/parser.rs lack tests?", "cwd": "/home/me/project",
+ "schema": {"type": "array", "items": {"type": "string"}}}
+```
+
+The result has the data in its `structuredContent`, with what else there is to say, and as text:
+
+```json
+{"answer": ["parse_header", "skip_comment"], "session": "01a2b3"}
+```
+
+- The agent gets an MCP tool for its answer, whose input is what the schema describes, and one more
+  sentence in its prompt: "Give your answer with the tool `answer` of the MCP server `agentpool-answer`."
+  An answer that does not match is an error of the tool, so the agent can correct it.
+- If it ends without an answer that matches, it is asked once more. After that the result is an error with
+  what it said as text.
+- Any schema will do, not only one for an object. One that is not valid, or refers to another file or
+  address, is an error before an agent starts.
+- An agent only takes MCP servers when it opens a session. A follow-up with another schema than before closes
+  the session and opens it again, which an agent that can't do that refuses.
+- If the agent asks for permission to use this tool, the answer is yes without asking anyone.
+- Agents start the tool's server themselves (`agentpool-mcp answer`, which only passes on to the
+  running server). A remote agent has to support MCP over ACP for it.
 
 ## Worktrees
 

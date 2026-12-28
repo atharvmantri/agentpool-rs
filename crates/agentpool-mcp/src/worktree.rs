@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use agentpool_core::persistence::state_dir;
 use anyhow::{Context as _, Result, bail};
 use chrono::Local;
+use serde_json::{Value, json};
 
 /// A longer diff, in bytes, is only shown as its statistics.
 const MAX_DIFF: usize = 10_000;
@@ -266,6 +267,31 @@ impl Report {
 
     fn start(&self) -> &str {
         self.worktree.start.get(..10).unwrap_or_default()
+    }
+
+    /// The same as its text, as fields.
+    pub fn describe(&self) -> Value {
+        let mut about = json!({ "folder": self.worktree.folder, "made_at": self.start() });
+        match &self.changes {
+            _ if self.is_removed => about = json!({ "removed": true, "made_at": self.start() }),
+            Ok(None) => {}
+            Ok(Some(changes)) => {
+                let (commits, more) = Self::commits(changes);
+                about["commits"] = json!(commits);
+                if more {
+                    about["more_commits"] = json!(true);
+                }
+                match &changes.diff {
+                    Diff::Whole(diff) => about["diff"] = json!(diff),
+                    Diff::Statistics(stat) => about["diff_stat"] = json!(stat),
+                }
+            }
+            Err(error) => about["error"] = json!(format!("{error:#}")),
+        }
+        if self.worktree.is_behind {
+            about["without_uncommitted_changes_of"] = json!(self.worktree.origin.repo);
+        }
+        about
     }
 
     /// The commits that are shown, and whether there are more.

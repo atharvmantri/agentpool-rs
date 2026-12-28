@@ -1,6 +1,6 @@
 # Plan: more for `ask_agent`, and past sessions
 
-Status (2026-12-28): 1. is done. One after the other, each on its own: first the shared
+Status (2026-12-28): 1. and 2. are done. One after the other, each on its own: first the shared
 server, then 1. to 3., then the [hooks](hooks-plan.md), then 4., which uses their jq. The users are agents: one general mechanism with a powerful query
 is better than many options.
 
@@ -10,13 +10,7 @@ Done: `worktree` in `ask_agent`, see [its README](../crates/agentpool-mcp/README
 
 ## 2. Answers after a schema
 
-`ask_agent` takes a JSON Schema and returns data that was checked against it, as `structuredContent`.
-
-- The agent gets a small MCP tool to hand in its answer; its input schema is the wanted one. An answer that
-  does not match goes back to the agent as the tool's error.
-- To find out first: which agents take MCP servers over ACP, and which need a process for it (then
-  `agentpool-mcp` itself, with a subcommand).
-- If the turn ends without a valid answer, that is an error with the text in it.
+Done: `schema` in `ask_agent`, see [its README](../crates/agentpool-mcp/README.md#answers-after-a-schema).
 
 ## 3. One prompt for several
 

@@ -1328,6 +1328,8 @@ pub struct PermissionOptionUi {
     pub option_id: String,
     pub name: String,
     pub is_allow: bool,
+    /// Says yes to this one request (`allow_once`), and nothing more.
+    pub allows_once: bool,
     /// Says no to this one request (`reject_once`). An option that is neither this nor
     /// `is_allow` can be anything: a lasting refusal, or a kind this client does not know.
     pub refuses_once: bool,

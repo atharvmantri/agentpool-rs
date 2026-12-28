@@ -179,7 +179,7 @@ pub fn find(profiles: &Path) -> Option<TcpStream> {
     SharedServer::find(profiles)?.connect().ok()
 }
 
-/// Copy everything between stdio and the shared server until one of them ends, and with it this
+/// Copy everything between stdio and a server until one of them ends, and with it this
 /// process: reading stdin can't be interrupted.
 pub fn pass_on(server: &TcpStream) -> Result<()> {
     let mut to_server = server.try_clone()?;
@@ -201,7 +201,7 @@ pub fn pass_on(server: &TcpStream) -> Result<()> {
     }
     match copied {
         Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
-        _ => eprintln!("The shared server has ended."),
+        _ => eprintln!("The server has ended."),
     }
     std::process::exit(1);
 }

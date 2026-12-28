@@ -5,13 +5,18 @@
 //! something that belongs to no session, `files` tells what is attached, `meta` the `_meta` its
 //! session was opened with, `pid` its process, `crash` ends it, `careful` has it change its own mode,
 //! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
-//! that, `edit and hang` does not end after it, anything else is echoed with the session's options.
+//! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
+//! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
+//! permission first, anything else is echoed with the session's options.
 //!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
 //! another process can go on with it. It keeps neither the options nor the `_meta`.
 //!
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
-//! `quota` and does not tell any more after 40 %, or learns that only `in-session`.
+//! `quota` and does not tell any more after 40 %, or learns that only `in-session`, or takes MCP
+//! servers only `over-acp`.
+
+mod tool;
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -25,6 +30,9 @@ struct Session {
     prompts: usize,
     meta: Value,
     folder: PathBuf,
+    server: Value,
+    /// What it hands in with the next prompt.
+    later: Option<String>,
 }
 
 fn send(message: &Value) {
@@ -130,13 +138,16 @@ fn main() {
         prompts: 0,
         meta: params["_meta"].clone(),
         folder: params["cwd"].as_str().unwrap().into(),
+        server: params["mcpServers"][0].clone(),
+        later: None,
     };
     let mut used = 0.0;
     let mut folder = PathBuf::new();
     let mut hanging: Option<String> = None;
     let mut asking: Option<(String, usize)> = None;
 
-    for line in std::io::stdin().lock().lines() {
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(line) = lines.next() {
         let Ok(message) = serde_json::from_str::<Value>(&line.unwrap()) else {
             continue;
         };
@@ -159,12 +170,22 @@ fn main() {
             continue;
         };
         match method {
-            "initialize" => respond(json!({
-                "protocolVersion": 2,
-                "info": { "name": "fake", "version": "1" },
-                "capabilities": { "session": { "options": {}, "prompt": { "image": {} } }, "quota": {} },
-                "_meta": { "fake": { "steering": true } },
-            })),
+            "initialize" => {
+                let mcp = if is("over-acp") {
+                    json!({ "acp": {} })
+                } else {
+                    json!({ "stdio": {}, "acp": {} })
+                };
+                respond(json!({
+                    "protocolVersion": 2,
+                    "info": { "name": "fake", "version": "1" },
+                    "capabilities": {
+                        "session": { "options": {}, "prompt": { "image": {} }, "mcp": mcp },
+                        "quota": {},
+                    },
+                    "_meta": { "fake": { "steering": true } },
+                }));
+            }
             "quota/status" if !is("quota") || used < 40.0 => {
                 if is("quota") || !sessions.is_empty() {
                     used += 10.0;
@@ -226,6 +247,13 @@ fn main() {
                 let prompt = open.prompts;
                 std::fs::write(store(&open.folder, &session), prompt.to_string()).unwrap();
                 let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+                let mut text = tool::without_request(text);
+                let later = open.later.take();
+                if text.starts_with("There is no answer yet")
+                    && let Some(later) = &later
+                {
+                    text = later;
+                }
                 if text == "short" {
                     say(&session, prompt, "done");
                     idle(&session, "end_turn");
@@ -259,7 +287,12 @@ fn main() {
                             },
                         }));
                     }
-                    "permission" => {
+                    "permission" | "ask to answer" => {
+                        let title = if text == "permission" {
+                            "Clean up"
+                        } else {
+                            "mcp__agentpool-answer__answer"
+                        };
                         asking = Some((session.clone(), prompt));
                         send(&json!({
                             "jsonrpc": "2.0", "id": 1000 + prompt,
@@ -271,12 +304,13 @@ fn main() {
                                     "type": "tool_call",
                                     "toolCall": {
                                         "toolCallId": format!("call-{prompt}"),
-                                        "title": "Clean up",
+                                        "title": title,
                                         "rawInput": { "command": ["rm", "-rf", "build"] },
                                     },
                                 },
                                 "options": [
                                     { "optionId": "all", "name": "All", "kind": "_allow_all" },
+                                    { "optionId": "always", "name": "Always", "kind": "allow_always" },
                                     { "optionId": "yes", "name": "Yes", "kind": "allow_once" },
                                     { "optionId": "no", "name": "No", "kind": "reject_once" },
                                 ],
@@ -326,6 +360,37 @@ fn main() {
                     "edit and hang" => {
                         edit(&open.folder);
                         hanging = Some(session);
+                    }
+                    _ if text.starts_with("answer later\n") => {
+                        open.later = Some(text.replacen(" later", "", 1));
+                        say(&session, prompt, "later");
+                        idle(&session, "end_turn");
+                    }
+                    _ if text == "tool" || text.starts_with("answer\n") => {
+                        let server = open.server.clone();
+                        let mut over_acp = |method: &str, params: Value| {
+                            send(&json!({
+                                "jsonrpc": "2.0", "id": "mcp", "method": "mcp/message",
+                                "params": {
+                                    "serverId": server["serverId"], "requestId": method,
+                                    "method": method, "params": params,
+                                },
+                            }));
+                            loop {
+                                let line = lines.next().unwrap().unwrap();
+                                let answer: Value = serde_json::from_str(&line).unwrap();
+                                if answer["id"] == "mcp" {
+                                    return answer["result"]["result"].clone();
+                                }
+                            }
+                        };
+                        let said = if server.is_null() {
+                            "no tool".into()
+                        } else {
+                            tool::use_it(&server, text, &mut over_acp)
+                        };
+                        say(&session, prompt, &said);
+                        idle(&session, "end_turn");
                     }
                     "crash" => return,
                     "careful" => {

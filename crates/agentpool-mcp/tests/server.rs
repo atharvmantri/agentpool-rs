@@ -56,6 +56,7 @@ fn folder() -> Folder {
         profile("in-session", example("fake_agent"), &["in-session"]),
         profile("forgets", example("fake_v1_agent"), &["forgets"]),
         profile("levels", example("fake_agent"), &["levels"]),
+        profile("over-acp", example("fake_agent"), &["over-acp"]),
     ] });
     std::fs::write(&profiles, agents.to_string()).unwrap();
     // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -1525,4 +1526,181 @@ fn an_agent_that_can_not_open_sessions_again_keeps_its_worktree() {
     drop(client.stdin.take());
     assert!(client.server.wait().unwrap().success());
     assert!(!folder.exists());
+}
+
+/// A schema for `{"count": 1}`.
+fn count() -> Value {
+    let count = json!({ "count": { "type": "integer", "minimum": 1 } });
+    json!({ "type": "object", "properties": count, "required": ["count"] })
+}
+
+#[test]
+fn an_answer_comes_after_the_schema() {
+    for agent in ["fake", "v1", "over-acp"] {
+        let mut client = Client::with_tasks();
+        let prompt = "answer\n{\"count\": \"two\"}\n{}\n{\"count\": 2}";
+        let task = client.start(prompt, json!({ "agent": agent, "schema": count() }));
+        let result = client.wait(&task)["result"].take();
+        let fields = json!({ "answer": { "count": 2 }, "session": "session-1" });
+        assert_eq!(result["structuredContent"], fields, "{agent}: {result}");
+        let expected = ("{\"count\":2}".to_owned(), "session: session-1".to_owned());
+        assert_eq!(texts(&result), expected);
+    }
+}
+
+#[test]
+fn what_does_not_match_is_told_to_the_agent() {
+    let mut client = Client::with_tasks();
+    let prompt = "answer\n{\"count\": \"two\"}\n{}";
+    let error = client.failure(prompt, json!({ "schema": count() }));
+    let (_, said) = error.split_once(" It said:\n").unwrap();
+    assert!(
+        error.contains("tried last did not match:\n- /: \"count\" is a"),
+        "{error}"
+    );
+    let said: Vec<&str> = said.lines().collect();
+    assert!(
+        said[0].starts_with("error: The answer does not match"),
+        "{said:?}"
+    );
+    assert_eq!(said[1], "- /count: \"two\" is not of type \"integer\"");
+    // It was asked once more.
+    assert!(
+        said.last().unwrap().contains("(prompt 2, small, edit)"),
+        "{said:?}"
+    );
+}
+
+#[test]
+fn an_agent_that_forgets_the_tool_is_reminded() {
+    let mut client = Client::with_tasks();
+    let more = json!({ "schema": count() });
+    let (answer, _) = client.finish("answer later\n{\"count\": 3}", more.clone());
+    assert_eq!(answer, "{\"count\":3}");
+    let error = client.failure("hello", more.clone());
+    assert!(
+        error.starts_with("The agent handed in no answer") && error.contains("hello (prompt 1"),
+        "{error}"
+    );
+    // Not one that has another problem.
+    let error = client.failure("fail", more.clone());
+    assert!(!error.contains("handed in"), "{error}");
+    // What it was asked before has no answer to a later prompt.
+    let more = json!({ "session": "session-1", "schema": count() });
+    client.failure("hello", more);
+}
+
+#[test]
+fn a_schema_need_not_be_for_an_object() {
+    let mut client = Client::with_tasks();
+    let schema = json!({
+        "$defs": { "tree": { "type": "array", "items": { "$ref": "#/$defs/tree" } } },
+        "oneOf": [{ "$ref": "#/$defs/tree" }, { "type": "null" }, { "items": { "$ref": "#" } }],
+    });
+    let more = json!({ "schema": schema });
+    let (_, about) = client.finish("answer\n{\"answer\": [[], [[]]]}", {
+        let mut more = more.clone();
+        more["schema"]["oneOf"].as_array_mut().unwrap().pop();
+        more
+    });
+    assert_eq!(about, "session: session-1");
+    let error = client.failure("tool", more);
+    let tool = error.lines().find(|line| line.starts_with('[')).unwrap();
+    let tool: Value = serde_json::from_str(tool).unwrap();
+    let input = &tool[0]["inputSchema"];
+    assert_eq!(input["type"], "object");
+    assert_eq!(input["$defs"], schema["$defs"]);
+    let answers = &input["properties"]["answer"]["oneOf"];
+    assert_eq!(answers[0]["$ref"], "#/$defs/tree");
+    assert_eq!(answers[2]["items"]["$ref"], "#/properties/answer");
+
+    let nothing = client.start("answer\n{\"answer\": null}", json!({ "schema": {} }));
+    let result = client.wait(&nothing)["result"].take();
+    let answer = result["structuredContent"]
+        .as_object()
+        .unwrap()
+        .get("answer");
+    assert_eq!(answer, Some(&Value::Null), "{result}");
+}
+
+#[test]
+fn a_schema_that_is_not_valid_asks_nobody() {
+    let mut client = Client::with_tasks();
+    for schema in [
+        json!({ "type": "objekt" }),
+        json!({ "$ref": "#/$defs/missing" }),
+        json!({ "$ref": "https://example.com/schema.json" }),
+    ] {
+        let error = client.failure("hello", json!({ "schema": schema }));
+        assert!(error.contains("`schema` is not valid"), "{error}");
+    }
+    assert_eq!(client.overview()["agents"], json!([]));
+}
+
+#[test]
+fn a_session_can_get_a_schema_later_and_another_one() {
+    let mut client = Client::with_idle("0.3");
+    let options = json!({ "mode": "read-only" });
+    assert_eq!(
+        client.finish("tool", json!({ "options": options })).0,
+        "no tool"
+    );
+    let mut answer = |input: &str, schema: Value| {
+        let more = json!({ "session": "session-1", "schema": schema });
+        client.finish(&format!("answer\n{input}"), more).0
+    };
+    assert_eq!(answer("{\"count\": 1}", count()), "{\"count\":1}");
+    assert_eq!(answer("{\"count\": 2}", count()), "{\"count\":2}");
+    let text = json!({ "type": "string" });
+    assert_eq!(answer("{\"answer\": \"x\"}", text.clone()), "\"x\"");
+
+    // Without a schema, the tool is still there but nobody waits for it.
+    let more = json!({ "session": "session-1" });
+    let (said, _) = client.finish("answer\n{\"answer\": \"x\"}", more.clone());
+    assert!(said.starts_with("error: Nobody waits"), "{said}");
+    let (said, _) = client.finish("hello", more.clone());
+    assert_eq!(said, "hello (prompt 6, small, read-only)");
+
+    client.wait_for_end_of_agents();
+    let more = json!({ "session": "session-1", "schema": text });
+    let (said, _) = client.finish("answer\n{\"answer\": \"y\"}", more);
+    assert_eq!(said, "\"y\"");
+}
+
+#[test]
+fn an_agent_that_can_not_open_sessions_again_gets_a_schema_only_at_first() {
+    let mut client = Client::with_tasks();
+    client.finish("hello", json!({ "agent": "forgets" }));
+    let more = json!({ "agent": "forgets", "session": "session-1", "schema": count() });
+    let error = client.failure("hello", more);
+    assert!(
+        error.contains("only get a `schema` with the first prompt"),
+        "{error}"
+    );
+}
+
+#[test]
+fn nobody_is_asked_whether_the_agent_may_answer() {
+    let mut client = Client::with_tasks();
+    let more = json!({ "schema": count() });
+    let error = client.failure("ask to answer", more);
+    assert!(error.contains("permission: yes"), "{error}");
+}
+
+#[test]
+fn an_answer_after_a_schema_can_come_from_a_worktree() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let more = json!({ "cwd": repo, "worktree": true });
+    client.finish("edit", more);
+    let more = json!({ "cwd": repo, "session": "session-1", "schema": count() });
+    let task = client.start("answer\n{\"count\": 1}", more);
+    let result = client.wait(&task)["result"].take();
+    let fields = &result["structuredContent"];
+    assert_eq!(fields["answer"], json!({ "count": 1 }));
+    let folder = fields["worktree"]["folder"].as_str().unwrap();
+    assert!(Path::new(folder).join("new.txt").exists());
+    assert_eq!(fields["worktree"]["commits"], json!([]));
+    let diff = fields["worktree"]["diff"].as_str().unwrap();
+    assert!(diff.contains("+changed"), "{diff}");
 }

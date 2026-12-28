@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod agent;
+mod answers;
 mod models;
 mod pick;
 mod prompts;
@@ -58,6 +59,8 @@ async fn main() -> Result<()> {
                     _ => bail!("--idle needs a number of seconds\n\n{USAGE}"),
                 }
             }
+            // Started by agents, see `answers`.
+            "answer" => return shared::pass_on(&answers::connect()?),
             "--version" => {
                 println!("agentpool-mcp {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());

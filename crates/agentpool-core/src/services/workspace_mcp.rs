@@ -984,7 +984,8 @@ impl WorkspaceMcpHttpServer {
     }
 }
 
-pub(crate) fn random_token() -> std::io::Result<String> {
+/// For somebody who may come in: 32 random bytes in hex.
+pub fn random_token() -> std::io::Result<String> {
     let mut buf = [0u8; 32];
     getrandom::fill(&mut buf)
         .map_err(|err| std::io::Error::other(format!("OS CSPRNG failed: {err}")))?;

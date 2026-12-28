@@ -153,6 +153,7 @@ fn local_tools_approver(pending: PendingPermissions, event_tx: Sender<AgentEvent
                 option_id: id.to_string(),
                 name: name.to_string(),
                 is_allow,
+                allows_once: id == LOCAL_ALLOW_ONCE,
                 refuses_once: !is_allow,
             };
             let _ = event_tx.try_send(AgentEvent::PermissionRequested(PendingPermission {
@@ -558,6 +559,7 @@ fn permission_request_events(
                 opt.kind,
                 PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways
             ),
+            allows_once: matches!(opt.kind, PermissionOptionKind::AllowOnce),
             refuses_once: matches!(opt.kind, PermissionOptionKind::RejectOnce),
         })
         .collect();

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use agentpool_core::delegation::extract_turn_outcome;
 use agentpool_core::secrets;
 use agentpool_core::services::agent::{
-    AgentEvent, AgentProfile, AgentRequest, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi,
-    ConfigOptionValueUi, ConnectionStatus, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, run_acp_worker,
+    AgentEvent, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
+    ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, McpServerConfig, PromptCapabilitiesInfo,
+    QuotaPoolUi, SessionActivity, SessionSetupOptions, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -18,6 +18,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value};
 use tokio::sync::watch;
 
+use crate::answers::{self, AnswerTool};
 use crate::questions::{Question, Reply};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
 
@@ -84,6 +85,8 @@ pub struct Prompt {
     pub options: BTreeMap<String, Value>,
     /// `_meta` of the request that opens the session.
     pub meta: Option<Map<String, Value>>,
+    /// Have the answer handed in with this.
+    pub tool: Option<Arc<AnswerTool>>,
 }
 
 /// What came of a [`Prompt`].
@@ -91,6 +94,8 @@ pub struct Prompt {
 pub struct Answer {
     pub session: String,
     pub text: String,
+    /// What was handed in with the prompt's tool.
+    pub data: Option<Value>,
     /// Why the turn ended, unless it simply was done.
     pub stop_reason: Option<String>,
     pub failed: bool,
@@ -156,6 +161,8 @@ struct State {
     options: Loading,
     /// Sessions that were only opened to learn the quota, until the agent has closed them.
     closing: HashSet<String>,
+    /// The tool that a session was opened with.
+    tools: HashMap<String, Arc<AnswerTool>>,
     /// The turn running in a session.
     turns: HashMap<String, Turn>,
     /// Sessions whose turn was cancelled before the agent had its prompt.
@@ -234,6 +241,7 @@ impl Agent {
             resumed: HashMap::new(),
             options: Loading::Waiting,
             closing: HashSet::new(),
+            tools: HashMap::new(),
             turns: HashMap::new(),
             doomed: HashSet::new(),
             errors: HashMap::new(),
@@ -430,7 +438,7 @@ impl Agent {
                 return Some(told);
             }
         }
-        let session = self.create(cwd, None).await.ok()?;
+        let session = self.create(cwd, None, None).await.ok()?;
         let told = self.ask_quota().await;
         {
             let mut state = self.lock();
@@ -454,7 +462,7 @@ impl Agent {
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
-    pub async fn ask(self: &Arc<Self>, prompt: Prompt, user: &impl User) -> Result<Answer> {
+    pub async fn ask(self: &Arc<Self>, mut prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.connected().await?;
         let is_new = prompt.session.is_none();
         let (session, running) = match &prompt.session {
@@ -471,8 +479,8 @@ impl Agent {
                 self.set_defaults(&session, &prompt).await;
             } else {
                 self.enter_worktree(&session).await?;
-                self.resume(&session, &prompt.cwd, prompt.meta.clone())
-                    .await?;
+                self.enter_with_tool(&session, &mut prompt).await?;
+                self.resume(&session, &prompt).await?;
             }
             user.session(&session);
             self.run(&session, prompt, user).await
@@ -497,7 +505,8 @@ impl Agent {
             cwd = fresh.cwd();
             worktree = Some(fresh);
         }
-        let session = self.create(&cwd, prompt.meta.clone()).await?;
+        let tool = prompt.tool.as_ref();
+        let session = self.create(&cwd, prompt.meta.clone(), tool).await?;
         let running = RunningTurn::claim(self, &session)?;
         let opened = Opened {
             cwd,
@@ -525,6 +534,25 @@ impl Agent {
         let worktree = tokio::task::spawn_blocking(|| worktree.again()).await??;
         if let Some(opened) = self.lock().known.lock().get_mut(session) {
             opened.worktree = Some(worktree);
+        }
+        Ok(())
+    }
+
+    /// See that `session` has the tool of `prompt`, or one for the same schema. An agent only gets
+    /// tools when it opens a session: one that is open is closed first.
+    async fn enter_with_tool(&self, session: &str, prompt: &mut Prompt) -> Result<()> {
+        let Some(wanted) = &prompt.tool else {
+            return Ok(());
+        };
+        let has = self.lock().tools.get(session).cloned();
+        if let Some(tool) = has.filter(|tool| tool.has_schema_of(wanted)) {
+            prompt.tool = Some(tool);
+        } else if !self.close(session).await {
+            bail!(
+                "{} can't open a session again, so it can only get a `schema` with the first prompt \
+                 of a session.",
+                self.profile.name
+            );
         }
         Ok(())
     }
@@ -579,7 +607,7 @@ impl Agent {
         }
     }
 
-    /// One turn in `session`, which is open and claimed.
+    /// Set the options for `prompt` in `session`, which is open and claimed, and get its answer.
     async fn run(&self, session: &str, prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.set_again(session, &prompt.options).await?;
         // The model first: which modes and levels there are can depend on it.
@@ -588,18 +616,57 @@ impl Agent {
         for (key, value) in options {
             self.set_option(session, key, value).await?;
         }
+        let Some(tool) = prompt.tool else {
+            return self.turn(session, prompt.text, prompt.files, user).await;
+        };
+        let waiting = tool.wait();
+        let text = format!("{}\n\n{}", prompt.text, answers::REQUEST);
+        let mut answer = self.turn(session, text, prompt.files, user).await?;
+        if !waiting.is_answered() && !answer.failed && answer.stop_reason.is_none() {
+            let text = std::mem::take(&mut answer.text);
+            let reminder = answers::REMINDER.to_owned();
+            answer = self.turn(session, reminder, Vec::new(), user).await?;
+            answer.text = format!("{text}\n\n{}", answer.text).trim().to_owned();
+        }
+        match waiting.end() {
+            Ok(data) => answer.data = Some(data),
+            // Why the turn failed is said already.
+            Err(_) if answer.failed => {}
+            Err(problem) => {
+                let problem = problem.map_or(String::new(), |problem| {
+                    format!(" What it tried last did not match:\n{problem}\n")
+                });
+                answer.failed = true;
+                answer.text = format!(
+                    "The agent handed in no answer for the `schema`.{problem} It said:\n{}",
+                    answer.text
+                );
+            }
+        }
+        Ok(answer)
+    }
+
+    /// One turn in `session`, which is open and claimed.
+    async fn turn(
+        &self,
+        session: &str,
+        text: String,
+        files: Vec<PathBuf>,
+        user: &impl User,
+    ) -> Result<Answer> {
         let before = {
             let mut state = self.lock();
             let before = state.thread(session).map_or(0, |t| t.entries().len());
+            // Without what is left of the one before.
             if let Some(turn) = state.turns.get_mut(session) {
-                turn.sent = true;
+                *turn = Turn {
+                    sent: true,
+                    ..Turn::default()
+                };
             }
-            state.conn.prompt(
-                Some(session.to_owned()),
-                prompt.text,
-                prompt.files,
-                Vec::new(),
-            );
+            state
+                .conn
+                .prompt(Some(session.to_owned()), text, files, Vec::new());
             before
         };
 
@@ -613,7 +680,11 @@ impl Agent {
                     }
                     if let Some(question) = turn.questions.front() {
                         let mut question = question.clone();
-                        if let Some(call) = state.call_of(session, &question) {
+                        let call = state.call_of(session, &question);
+                        if let Some(yes) = question.yes_to_answer(call) {
+                            return Some(Step::Answer(question.id(), yes));
+                        }
+                        if let Some(call) = call {
                             question.explain(call);
                         }
                         return Some(Step::Question(question));
@@ -646,6 +717,7 @@ impl Agent {
                     doing = title;
                 }
                 Step::Question(question) => self.answer(session, &question, user).await?,
+                Step::Answer(question, reply) => self.lock().reply(session, question, reply),
             }
         };
         let (text, _, error) = {
@@ -663,6 +735,7 @@ impl Agent {
             || stop_reason.as_ref().is_some_and(|r| r.starts_with("error"));
         Ok(Answer {
             session: session.to_owned(),
+            data: None,
             text: match rejected.or(error) {
                 Some(error) if text.is_empty() => error,
                 Some(error) if failed => format!("{text}\n\n{error}"),
@@ -674,7 +747,13 @@ impl Agent {
         })
     }
 
-    async fn create(&self, cwd: &Path, meta: Option<Map<String, Value>>) -> Result<String> {
+    async fn create(
+        &self,
+        cwd: &Path,
+        meta: Option<Map<String, Value>>,
+        tool: Option<&Arc<AnswerTool>>,
+    ) -> Result<String> {
+        let mcp_servers = self.servers(tool)?;
         let request = {
             let mut state = self.lock();
             state.requests += 1;
@@ -683,26 +762,52 @@ impl Agent {
                 cwd: Some(cwd.to_path_buf()),
                 setup: SessionSetupOptions {
                     meta: meta.map(Box::new),
+                    mcp_servers,
                     ..Default::default()
                 },
                 delegation_id: Some(request),
             });
             request
         };
-        self.within(REQUEST_TIMEOUT, "open a session", |state| {
+        let created = self.within(REQUEST_TIMEOUT, "open a session", |state| {
             state.created.remove(&request)
-        })
-        .await?
-        .map_err(|error| anyhow!("{}: {error}", self.profile.name))
+        });
+        let session = created
+            .await?
+            .map_err(|error| anyhow!("{}: {error}", self.profile.name))?;
+        self.keep_tool(&session, tool);
+        Ok(session)
+    }
+
+    /// The MCP server to open a session with, for `tool`.
+    fn servers(&self, tool: Option<&Arc<AnswerTool>>) -> Result<Vec<McpServerConfig>> {
+        let Some(tool) = tool else {
+            return Ok(Vec::new());
+        };
+        let is_remote = matches!(self.profile.source, AgentSource::Remote { .. });
+        let state = self.lock();
+        let capabilities = &state.conn.capabilities;
+        // One that the agent starts ends with the session. A remote agent can't start ours.
+        let can_start = capabilities.can_mcp_stdio && !is_remote;
+        if !can_start && !capabilities.can_mcp_acp {
+            bail!(
+                "{} takes no MCP server from here, which it needs for a `schema`.",
+                self.profile.name
+            );
+        }
+        Ok(vec![tool.server(!can_start)])
+    }
+
+    fn keep_tool(&self, session: &str, tool: Option<&Arc<AnswerTool>>) {
+        if let Some(tool) = tool {
+            let mut state = self.lock();
+            state.tools.insert(session.to_owned(), Arc::clone(tool));
+        }
     }
 
     /// Open `session` again if this process has not got it open already.
-    async fn resume(
-        &self,
-        session: &str,
-        cwd: &Path,
-        meta: Option<Map<String, Value>>,
-    ) -> Result<()> {
+    async fn resume(&self, session: &str, prompt: &Prompt) -> Result<()> {
+        let mcp_servers = self.servers(prompt.tool.as_ref())?;
         {
             let mut state = self.lock();
             let known = state.known.lock().get(session).cloned();
@@ -713,7 +818,7 @@ impl Agent {
             // Another call may be opening it right now, with its own `meta` or none. And one that
             // only lost its process is open for the caller.
             let is_opening = matches!(state.resumed.get(session), Some(Resume::Waiting(_)));
-            if meta.is_some() && (is_open || is_opening || known.is_some()) {
+            if prompt.meta.is_some() && (is_open || is_opening || known.is_some()) {
                 bail!(
                     "`meta` only counts when a session is opened, and `{session}` is open: \
                      leave it out, or start a new session."
@@ -726,8 +831,8 @@ impl Agent {
                 Some(Resume::Open | Resume::Waiting(_)) => {}
                 None | Some(Resume::Failed(_)) => {
                     let opened = known.unwrap_or_else(|| Opened {
-                        cwd: cwd.to_path_buf(),
-                        meta,
+                        cwd: prompt.cwd.clone(),
+                        meta: prompt.meta.clone(),
                         options: Vec::new(),
                         worktree: None,
                     });
@@ -741,6 +846,7 @@ impl Agent {
                         cursor: None,
                         setup: SessionSetupOptions {
                             meta: meta.map(Box::new),
+                            mcp_servers,
                             ..Default::default()
                         },
                     });
@@ -756,7 +862,9 @@ impl Agent {
                 Resume::Failed(error) => Some(Err(anyhow!("{error}"))),
             },
         )
-        .await?
+        .await??;
+        self.keep_tool(session, prompt.tool.as_ref());
+        Ok(())
     }
 
     /// Set the options that `session` had in an earlier process, or else a restriction such as a
@@ -855,11 +963,7 @@ impl Agent {
             result = user.ask(&self.profile.name, question) => result,
         };
         let reply = result.map_or_else(|| question.refusal(), |result| question.reply(&result));
-        let mut state = self.lock();
-        if let Some(turn) = state.turns.get_mut(session) {
-            turn.questions.retain(|open| open.id() != question.id());
-        }
-        state.respond(question.id(), reply);
+        self.lock().reply(session, question.id(), reply);
         Ok(())
     }
 }
@@ -868,6 +972,8 @@ enum Step {
     Settle,
     End(Result<Option<String>, String>),
     Question(Question),
+    /// To a question that the user is not asked.
+    Answer(u64, Reply),
     Doing(String),
 }
 
@@ -1050,6 +1156,14 @@ impl State {
         find_call(self.conn.sessions.get(session)?, id)
     }
 
+    /// Answer a question of the turn in `session`.
+    fn reply(&mut self, session: &str, question: u64, reply: Reply) {
+        if let Some(turn) = self.turns.get_mut(session) {
+            turn.questions.retain(|open| open.id() != question);
+        }
+        self.respond(question, reply);
+    }
+
     fn respond(&mut self, id: u64, reply: Reply) {
         match reply {
             Reply::Permission(decision) => self.conn.respond_permission(id, decision),
@@ -1086,6 +1200,7 @@ impl State {
             // One that could not be opened is closed too, before the error tells why.
             AgentEvent::SessionClosed { session_id } => {
                 self.closing.remove(session_id);
+                self.tools.remove(session_id);
                 if matches!(self.resumed.get(session_id), Some(Resume::Open)) {
                     self.resumed.remove(session_id);
                 }
