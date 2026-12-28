@@ -109,6 +109,8 @@ The command says what it wants with its exit code or with JSON on stdout:
 
 ## Open
 
+- MCP events are to be a second source later: the engine (filter, command, answer) stays apart from the ACP
+  wrapper that feeds it.
 - `jaq` (jq in Rust: `jaq-core`, `jaq-std`, `jaq-json`) is not measured yet: the filters run for every
   chunk of text. The state is only worth keeping while there are hooks.
 - A filter that never ends would stop the connection; whether jaq can be interrupted has to be looked up.
