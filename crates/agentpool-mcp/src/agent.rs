@@ -129,6 +129,25 @@ impl InUse {
     pub fn new(agent: &Arc<Agent>) -> Self {
         Self(Arc::clone(agent))
     }
+
+    /// Open the session of `claimed` with its worktree and the tool of `prompt`, or else a new one.
+    async fn enter(
+        self,
+        claimed: Option<RunningTurn>,
+        mut prompt: Prompt,
+    ) -> Result<(RunningTurn, Prompt)> {
+        let Some(running) = claimed else {
+            let running = self.open(&prompt).await?;
+            self.set_defaults(&running.session, &prompt).await;
+            return Ok((running, prompt));
+        };
+        let session = &running.session;
+        self.check(session, &prompt)?;
+        self.enter_worktree(session).await?;
+        self.enter_with_tool(session, &mut prompt).await?;
+        self.resume(session, &prompt).await?;
+        Ok((running, prompt))
+    }
 }
 
 impl std::ops::Deref for InUse {
@@ -462,33 +481,18 @@ impl Agent {
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
-    pub async fn ask(self: &Arc<Self>, mut prompt: Prompt, user: &impl User) -> Result<Answer> {
+    pub async fn ask(self: &Arc<Self>, prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.connected().await?;
-        let is_new = prompt.session.is_none();
-        let (session, running) = match &prompt.session {
-            Some(session) => (session.clone(), RunningTurn::claim(self, session)?),
-            None => self.open(&prompt).await?,
-        };
-        let leaving = Leaving {
-            agent: InUse::new(self),
-            session: session.clone(),
-            is_done: false,
-        };
-        let answer = async {
-            if is_new {
-                self.set_defaults(&session, &prompt).await;
-            } else {
-                self.enter_worktree(&session).await?;
-                self.enter_with_tool(&session, &mut prompt).await?;
-                self.resume(&session, &prompt).await?;
-            }
-            user.session(&session);
-            self.run(&session, prompt, user).await
-        };
-        let answer = answer.await;
-        let worktree = self.leave_worktree(&session).await;
-        leaving.done();
-        drop(running);
+        let session = prompt.session.as_ref();
+        let claimed = session.map(|session| RunningTurn::claim(self, session));
+        let claimed = claimed.transpose()?;
+        // What opens and leaves a session runs to its end also if nobody waits for it any more:
+        // the next prompt must not find it half done.
+        let entering = tokio::spawn(InUse::new(self).enter(claimed, prompt));
+        let (running, prompt) = entering.await??;
+        user.session(&running.session);
+        let answer = self.run(&running.session, prompt, user).await;
+        let worktree = tokio::spawn(running.leave()).await.ok().flatten();
         match (answer, worktree) {
             (Ok(answer), worktree) => Ok(Answer { worktree, ..answer }),
             (Err(error), Some(worktree)) => Err(anyhow!("{error:#}\n{worktree}")),
@@ -497,7 +501,7 @@ impl Agent {
     }
 
     /// A new session for `prompt`, and its turn.
-    async fn open(&self, prompt: &Prompt) -> Result<(String, RunningTurn<'_>)> {
+    async fn open(self: &Arc<Self>, prompt: &Prompt) -> Result<RunningTurn> {
         let mut cwd = prompt.cwd.clone();
         let mut worktree = None;
         if let Some(origin) = prompt.worktree.clone() {
@@ -514,8 +518,26 @@ impl Agent {
             options: Vec::new(),
             worktree: worktree.map(Fresh::keep),
         };
-        self.lock().known.lock().insert(session.clone(), opened);
-        Ok((session, running))
+        self.lock().known.lock().insert(session, opened);
+        Ok(running)
+    }
+
+    /// Whether `prompt` can go on in `session` at all, before anything is done for it.
+    fn check(&self, session: &str, prompt: &Prompt) -> Result<()> {
+        self.servers(prompt.tool.as_ref())?;
+        let state = self.lock();
+        if matches!(state.resumed.get(session), Some(Resume::Waiting(_))) {
+            bail!("`{session}` is still being opened.");
+        }
+        // One that only lost its process is open for the caller.
+        let is_open = state.thread(session).is_some() || state.known.lock().contains_key(session);
+        if prompt.meta.is_some() && is_open {
+            bail!(
+                "`meta` only counts when a session is opened, and `{session}` is open: \
+                 leave it out, or start a new session."
+            );
+        }
+        Ok(())
     }
 
     /// Make the worktree of `session` anew if it is not there any more.
@@ -681,7 +703,9 @@ impl Agent {
                     if let Some(question) = turn.questions.front() {
                         let mut question = question.clone();
                         let call = state.call_of(session, &question);
-                        if let Some(yes) = question.yes_to_answer(call) {
+                        // Only while the answer is waited for.
+                        let tool = state.tools.get(session).filter(|tool| tool.is_open());
+                        if let Some(yes) = tool.and_then(|_| question.yes_to_answer(call?)) {
                             return Some(Step::Answer(question.id(), yes));
                         }
                         if let Some(call) = call {
@@ -815,43 +839,29 @@ impl Agent {
                 Some(resume) => matches!(resume, Resume::Open),
                 None => state.thread(session).is_some(),
             };
-            // Another call may be opening it right now, with its own `meta` or none. And one that
-            // only lost its process is open for the caller.
-            let is_opening = matches!(state.resumed.get(session), Some(Resume::Waiting(_)));
-            if prompt.meta.is_some() && (is_open || is_opening || known.is_some()) {
-                bail!(
-                    "`meta` only counts when a session is opened, and `{session}` is open: \
-                     leave it out, or start a new session."
-                );
-            }
             if is_open {
                 return Ok(());
             }
-            match state.resumed.get(session) {
-                Some(Resume::Open | Resume::Waiting(_)) => {}
-                None | Some(Resume::Failed(_)) => {
-                    let opened = known.unwrap_or_else(|| Opened {
-                        cwd: prompt.cwd.clone(),
-                        meta: prompt.meta.clone(),
-                        options: Vec::new(),
-                        worktree: None,
-                    });
-                    let (cwd, meta) = (opened.cwd.clone(), opened.meta.clone());
-                    let waiting = Resume::Waiting(opened);
-                    state.resumed.insert(session.to_owned(), waiting);
-                    state.conn.send(AgentRequest::ResumeSession {
-                        session_id: session.to_owned(),
-                        cwd,
-                        title: None,
-                        cursor: None,
-                        setup: SessionSetupOptions {
-                            meta: meta.map(Box::new),
-                            mcp_servers,
-                            ..Default::default()
-                        },
-                    });
-                }
-            }
+            let opened = known.unwrap_or_else(|| Opened {
+                cwd: prompt.cwd.clone(),
+                meta: prompt.meta.clone(),
+                options: Vec::new(),
+                worktree: None,
+            });
+            let (cwd, meta) = (opened.cwd.clone(), opened.meta.clone());
+            let waiting = Resume::Waiting(opened);
+            state.resumed.insert(session.to_owned(), waiting);
+            state.conn.send(AgentRequest::ResumeSession {
+                session_id: session.to_owned(),
+                cwd,
+                title: None,
+                cursor: None,
+                setup: SessionSetupOptions {
+                    meta: meta.map(Box::new),
+                    mcp_servers,
+                    ..Default::default()
+                },
+            });
         }
         self.within(
             REQUEST_TIMEOUT,
@@ -977,68 +987,40 @@ enum Step {
     Doing(String),
 }
 
-/// Leaves the worktree of a session also if its turn is cancelled.
-struct Leaving {
+/// The one turn a session can run. Dropped before it is left, it cancels the turn, and leaves the
+/// session's worktree once the agent has stopped.
+struct RunningTurn {
     agent: InUse,
     session: String,
-    is_done: bool,
+    is_left: bool,
 }
 
-impl Leaving {
-    fn done(mut self) {
-        self.is_done = true;
-    }
-}
-
-impl Drop for Leaving {
-    fn drop(&mut self) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        if self.is_done || self.agent.lock().known.worktree(&self.session).is_none() {
-            return;
-        }
-        let (agent, session) = (self.agent.clone(), self.session.clone());
-        runtime.spawn(async move {
-            // The agent needs a moment to stop.
-            let running = agent.within(REQUEST_TIMEOUT, "stop", |state| {
-                let claimed = RunningTurn::claim_in(state, &agent, &session);
-                claimed.ok()
-            });
-            let running = running.await;
-            if running.is_ok() || agent.is_over() {
-                agent.leave_worktree(&session).await;
-            }
-        });
-    }
-}
-
-/// The one turn a session can run. Dropped before its end, it cancels the turn.
-struct RunningTurn<'a> {
-    agent: &'a Agent,
-    session: String,
-}
-
-impl<'a> RunningTurn<'a> {
-    fn claim(agent: &'a Agent, session: &str) -> Result<Self> {
+impl RunningTurn {
+    fn claim(agent: &Arc<Agent>, session: &str) -> Result<Self> {
         Self::claim_in(&mut agent.lock(), agent, session)
     }
 
-    fn claim_in(state: &mut State, agent: &'a Agent, session: &str) -> Result<Self> {
+    fn claim_in(state: &mut State, agent: &Arc<Agent>, session: &str) -> Result<Self> {
         let busy = state.thread(session).is_some_and(|t| t.is_running());
         if busy || state.turns.contains_key(session) || state.doomed.contains(session) {
             bail!("Session `{session}` is still busy with another prompt.");
         }
         state.turns.insert(session.to_owned(), Turn::default());
         Ok(Self {
-            agent,
+            agent: InUse::new(agent),
             session: session.to_owned(),
+            is_left: false,
         })
     }
-}
 
-impl Drop for RunningTurn<'_> {
-    fn drop(&mut self) {
+    /// The end of the turn, with what was done in the session's worktree.
+    async fn leave(mut self) -> Option<Report> {
+        self.is_left = true;
+        self.agent.leave_worktree(&self.session).await
+    }
+
+    /// Cancel it if it still runs. The session is free for another one.
+    fn give_back(&self) {
         let Ok(mut state) = self.agent.state.lock() else {
             return;
         };
@@ -1058,6 +1040,32 @@ impl Drop for RunningTurn<'_> {
                 session_id: Some(self.session.clone()),
             });
         }
+    }
+}
+
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
+        self.give_back();
+        // Somebody may wait for the session.
+        self.agent.changed.send_replace(());
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.is_left || self.agent.lock().known.worktree(&self.session).is_none() {
+            return;
+        }
+        let (agent, session) = (self.agent.clone(), self.session.clone());
+        runtime.spawn(async move {
+            // The agent needs a moment to stop.
+            let running = agent.within(REQUEST_TIMEOUT, "stop", |state| {
+                RunningTurn::claim_in(state, &agent, &session).ok()
+            });
+            if let Ok(running) = running.await {
+                running.leave().await;
+            } else if agent.is_over() {
+                agent.leave_worktree(&session).await;
+            }
+        });
     }
 }
 

@@ -7,7 +7,7 @@
 //! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
 //! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
 //! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
-//! permission first, `other fails` is `fail` for that kind of agent, anything else is echoed with the
+//! permission first as Claude Code does, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent, anything else is echoed with the
 //! session's options.
 //!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
@@ -15,7 +15,8 @@
 //!
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`, or takes MCP
-//! servers only `over-acp`, or is the `other` one, with models of another maker.
+//! servers only `over-acp`, is `slow` to open a session again and to set an option,
+//! tells its options only in a session that is opened `early`, or is the `other` one, with models of another maker.
 
 mod tool;
 
@@ -176,6 +177,11 @@ fn main() {
             }
             continue;
         };
+        if is("slow") && ["session/resume", "session/set_config_option"].contains(&method) {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            std::fs::write(home.join("slow"), method).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
         match method {
             "initialize" => {
                 let mcp = if is("over-acp") {
@@ -183,7 +189,7 @@ fn main() {
                 } else {
                     json!({ "stdio": {}, "acp": {} })
                 };
-                respond(json!({
+                let mut about = json!({
                     "protocolVersion": 2,
                     "info": { "name": "fake", "version": "1" },
                     "capabilities": {
@@ -191,7 +197,12 @@ fn main() {
                         "quota": {},
                     },
                     "_meta": { "fake": { "steering": true } },
-                }));
+                });
+                if is("early") {
+                    let session = about["capabilities"]["session"].as_object_mut();
+                    session.unwrap().remove("options");
+                }
+                respond(about);
             }
             "quota/status" if !is("quota") || used < 40.0 => {
                 if is("quota") || !sessions.is_empty() {
@@ -212,6 +223,12 @@ fn main() {
                 respond(json!({}));
             }
             "session/options" => respond(json!({ "configOptions": options("small", "edit") })),
+            "session/new" if !Path::new(params["cwd"].as_str().unwrap()).is_dir() => {
+                send(&json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": { "code": -32602, "message": "no such folder" },
+                }));
+            }
             "session/new" => {
                 folder = params["cwd"].as_str().unwrap().into();
                 made += 1;
@@ -295,11 +312,16 @@ fn main() {
                             },
                         }));
                     }
-                    "permission" | "ask to answer" => {
+                    "permission" | "ask to answer" | "ask like it" => {
                         let title = if text == "permission" {
                             "Clean up"
                         } else {
                             "mcp__agentpool-answer__answer"
+                        };
+                        let (kind, input) = if text == "ask to answer" {
+                            ("other", json!({ "count": 1 }))
+                        } else {
+                            ("execute", json!({ "command": ["rm", "-rf", "build"] }))
                         };
                         asked += 1;
                         asking.insert(asked, (session.clone(), prompt));
@@ -314,7 +336,8 @@ fn main() {
                                     "toolCall": {
                                         "toolCallId": format!("call-{prompt}"),
                                         "title": title,
-                                        "rawInput": { "command": ["rm", "-rf", "build"] },
+                                        "kind": kind,
+                                        "rawInput": input,
                                     },
                                 },
                                 "options": [

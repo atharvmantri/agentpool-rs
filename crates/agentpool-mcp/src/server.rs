@@ -559,7 +559,7 @@ impl Agents {
 
     async fn ask(
         &self,
-        request: AskAgent,
+        mut request: AskAgent,
         client: Option<String>,
         user: &impl User,
     ) -> Result<Asking> {
@@ -585,9 +585,12 @@ impl Agents {
         }
         let own = request.session.as_ref();
         let own = own.and_then(|session| self.worktree(&profiles.first()?.id, session));
-        // A worktree can be gone for the moment.
-        if own.is_none() && !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
-            bail!("`cwd` is no folder: {}", request.cwd.display());
+        if !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
+            // A worktree can be gone for the moment, but an agent may need a folder to start in.
+            let Some(own) = &own else {
+                bail!("`cwd` is no folder: {}", request.cwd.display());
+            };
+            request.cwd = own.repository().to_owned();
         }
         let schema = request.schema.map(Schema::new).transpose()?;
         let schema = schema.map(Arc::new);

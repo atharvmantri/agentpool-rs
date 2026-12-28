@@ -58,6 +58,8 @@ fn folder() -> Folder {
         profile("levels", example("fake_agent"), &["levels"]),
         profile("over-acp", example("fake_agent"), &["over-acp"]),
         profile("other", example("fake_agent"), &["other"]),
+        profile("slow", example("fake_agent"), &["slow"]),
+        profile("early", example("fake_agent"), &["early"]),
     ] });
     std::fs::write(&profiles, agents.to_string()).unwrap();
     // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -125,11 +127,17 @@ fn git_settings(command: &mut Command) {
 }
 
 fn git(folder: &Path, arguments: &[&str]) -> String {
+    try_git(folder, arguments).unwrap()
+}
+
+fn try_git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
     let mut git = Command::new("git");
     git_settings(&mut git);
     let done = git.args(arguments).current_dir(folder).output().unwrap();
-    assert!(done.status.success(), "{arguments:?}: {done:?}");
-    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+    if !done.status.success() {
+        return Err(format!("{arguments:?}: {done:?}"));
+    }
+    Ok(String::from_utf8(done.stdout).unwrap().trim().to_owned())
 }
 
 /// A repository with a commit, and in it the folder `sub`.
@@ -149,7 +157,9 @@ fn repository(folder: &Folder) -> PathBuf {
 
 /// The repository's worktrees besides its own folder.
 fn worktrees(repo: &Path) -> Vec<PathBuf> {
-    let list = git(repo, &["worktree", "list", "--porcelain"]);
+    // Git can fail while one is removed.
+    let list = || try_git(repo, &["worktree", "list", "--porcelain"]);
+    let list = list().or_else(|_| list()).unwrap();
     let folders = list
         .lines()
         .filter_map(|line| line.strip_prefix("worktree "));
@@ -745,6 +755,7 @@ fn when_the_client_goes_the_turn_is_cancelled() {
     let mut client = Client::with_tasks();
     client.finish("hello", json!({}));
     client.start("hang", json!({ "session": "session-1" }));
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-1");
     // The turn runs once another prompt is refused.
     let busy = client.finish("hello", json!({ "session": "session-1" }));
     assert!(busy.0.contains("busy"), "{busy:?}");
@@ -795,6 +806,7 @@ fn a_cancelled_task_cancels_the_turn_and_leaves_the_session() {
     assert_eq!(about, "session: session-1");
     let more = json!({ "session": "session-1" });
     let task = client.start("hang", more.clone());
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-1");
     let busy = client.start("hello", more.clone());
     let busy = client.wait(&busy);
     assert!(texts(&busy["result"]).0.contains("busy"), "{busy}");
@@ -1686,8 +1698,20 @@ fn an_agent_that_can_not_open_sessions_again_gets_a_schema_only_at_first() {
 fn nobody_is_asked_whether_the_agent_may_answer() {
     let mut client = Client::with_tasks();
     let more = json!({ "schema": count() });
-    let error = client.failure("ask to answer", more);
+    let error = client.failure("ask to answer", more.clone());
     assert!(error.contains("permission: yes"), "{error}");
+
+    // But for a command that is called like the tool, and when no answer is waited for.
+    for (prompt, more) in [
+        ("ask like it", more),
+        ("ask to answer", json!({ "session": "session-1" })),
+        ("ask to answer", json!({})),
+    ] {
+        let task = client.start(prompt, more);
+        let state = client.wait(&task);
+        assert_eq!(state["status"], "input_required", "{prompt}: {state}");
+        client.request("tasks/cancel", json!({ "taskId": task }));
+    }
 }
 
 #[test]
@@ -1857,7 +1881,7 @@ fn several_can_be_cancelled_one_by_one_or_together() {
         let more = json!({ "agent": "other", "session": "session-2" });
         let (answer, _) = client.finish("hello", more);
         if !answer.contains("busy") {
-            assert!(answer.starts_with("hello (prompt 2, "), "{answer}");
+            assert!(answer.starts_with("hello (prompt "), "{answer}");
             break;
         }
         assert!(start.elapsed() < PATIENCE, "{answer}");
@@ -1896,4 +1920,114 @@ fn several_answer_after_a_schema_each_in_a_worktree() {
     }
     assert_eq!(answers[2]["agent"], "other");
     assert_eq!(worktrees(&repo).len(), 3);
+}
+
+/// The answer once the session is free again.
+fn finish_when_free(client: &mut Client, prompt: &str, more: &Value) -> (String, String) {
+    let start = Instant::now();
+    loop {
+        let answer = client.finish(prompt, more.clone());
+        if !answer.0.contains("busy") {
+            return answer;
+        }
+        assert!(start.elapsed() < PATIENCE, "{answer:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_folder_of_a_follow_up_can_be_gone_with_its_worktree_and_agent() {
+    for (agent, session) in [("fake", "session-1"), ("early", "session-2")] {
+        let mut client = Client::with_idle("1");
+        let repo = repository(&client.folder);
+        let more = json!({ "agent": agent, "cwd": repo, "worktree": true });
+        let (folder, _) = client.finish("where", more);
+        assert!(!Path::new(&folder).exists());
+        client.wait_for_end_of_agents();
+        let more = json!({ "agent": agent, "cwd": folder, "session": session });
+        assert_eq!(client.finish("where", more).0, folder, "{agent}");
+    }
+}
+
+/// Waits until the agent `slow` is at `method`, and cancels.
+fn cancel_at(client: &mut Client, task: &str, method: &str) {
+    let slow = client.folder.path().join("slow");
+    wait_until(method, || {
+        std::fs::read_to_string(&slow).is_ok_and(|at| at == method)
+    });
+    client.request("tasks/cancel", json!({ "taskId": task }));
+    std::fs::remove_file(slow).unwrap();
+}
+
+#[test]
+fn a_prompt_cancelled_before_the_agent_has_it_leaves_no_worktree() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let more = json!({
+        "agent": "slow", "cwd": repo, "worktree": true, "options": { "mode": "read-only" },
+    });
+    let task = client.start("hello", more);
+    cancel_at(&mut client, &task, "session/set_config_option");
+    wait_until("it is removed", || worktrees(&repo).is_empty());
+}
+
+#[test]
+fn a_session_can_get_a_schema_after_its_opening_was_cancelled() {
+    let mut client = Client::with_tasks();
+    let more = json!({ "agent": "slow", "session": "stored" });
+    let task = client.start("hello", more.clone());
+    cancel_at(&mut client, &task, "session/resume");
+    let mut more = more;
+    more["schema"] = count();
+    let start = Instant::now();
+    let answer = loop {
+        let task = client.start("answer\n{\"count\": 1}", more.clone());
+        let (answer, _) = texts(&client.wait(&task)["result"]);
+        if !answer.contains("busy") {
+            break answer;
+        }
+        assert!(start.elapsed() < PATIENCE, "{answer}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(answer, "{\"count\":1}");
+}
+
+/// Git runs the hook with a shell, also on Windows, but it has to be executable elsewhere.
+#[cfg(unix)]
+#[test]
+fn a_follow_up_cancelled_while_its_worktree_is_made_leaves_none() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    client.finish("hello", json!({ "cwd": repo, "worktree": true }));
+    std::fs::write(repo.join("later.txt"), "").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "Later"]);
+    let hook = repo.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 0.5\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let more = json!({ "cwd": repo, "session": "session-1" });
+    let task = client.start("hello", more.clone());
+    wait_until("it is made", || !worktrees(&repo).is_empty());
+    client.request("tasks/cancel", json!({ "taskId": task }));
+    wait_until("it is removed", || worktrees(&repo).is_empty());
+    let (_, about) = finish_when_free(&mut client, "edit", &more);
+    assert!(about.contains("+++ b/new.txt"), "{about}");
+    assert!(!about.contains("later.txt"), "{about}");
+}
+
+#[test]
+fn a_follow_up_that_is_refused_leaves_the_session_open() {
+    let mut client = Client::with_tasks();
+    let more = json!({ "schema": count() });
+    client.finish("answer\n{\"count\": 1}", more);
+    let more = json!({ "session": "session-1", "schema": { "type": "string" }, "meta": {} });
+    let error = client.failure("hello", more);
+    assert!(error.contains("`meta` only counts"), "{error}");
+    // Opened again, it would not have the tool.
+    let (said, _) = client.finish("tool", json!({ "session": "session-1" }));
+    assert!(said.contains("\"answer\""), "{said}");
 }

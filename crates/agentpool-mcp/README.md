@@ -141,7 +141,8 @@ The result has the data in its `structuredContent`, with what else there is to s
   address, is an error before an agent starts.
 - An agent only takes MCP servers when it opens a session. A follow-up with another schema than before closes
   the session and opens it again, which an agent that can't do that refuses.
-- If the agent asks for permission to use this tool, the answer is yes without asking anyone.
+- If Claude Code or Codex asks for permission to use this tool, the answer is yes without asking anyone. The
+  user is asked if another agent does.
 - Agents start the tool's server themselves (`agentpool-mcp answer`, which only passes on to the
   running server). A remote agent has to support MCP over ACP for it.
 

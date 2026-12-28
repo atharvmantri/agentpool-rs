@@ -8,6 +8,8 @@ use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentpool_core::persistence::state_dir;
 use anyhow::{Context as _, Result, bail};
@@ -18,6 +20,9 @@ use serde_json::{Value, json};
 const MAX_DIFF: usize = 10_000;
 /// So many commits are shown, and so many files in the statistics.
 const MAX_LINES: usize = 50;
+
+/// Git can fail to add a worktree while another one is removed. Several can be added at once.
+static REMOVING: RwLock<()> = RwLock::new(());
 
 /// The folder of a call, in a repository with a commit.
 #[derive(Debug, Clone)]
@@ -80,7 +85,11 @@ impl Origin {
         // Forced, as git may still know a folder that somebody has deleted.
         add.args(["worktree", "add", "--force", "--detach", "--quiet"]);
         add.arg(&worktree.folder).arg(&worktree.start);
-        if let Err(error) = run(&worktree.origin.repo, add) {
+        let added = {
+            let _nobody_removes = REMOVING.read();
+            run(&worktree.origin.repo, add)
+        };
+        if let Err(error) = added {
             // A hook can fail after the checkout. Nobody has worked in it yet.
             let _ = worktree.remove_with(&["--force"]);
             let _ = std::fs::remove_dir(&worktree.folder);
@@ -128,6 +137,10 @@ impl Worktree {
         &self.folder
     }
 
+    pub fn repository(&self) -> &Path {
+        &self.origin.repo
+    }
+
     /// Where the agent works.
     pub fn cwd(&self) -> PathBuf {
         // Joined with nothing, the path would end with a separator.
@@ -155,6 +168,7 @@ impl Worktree {
         let mut remove = command();
         remove.args(["worktree", "remove"]).args(options);
         remove.arg(&self.folder);
+        let _nobody_adds = REMOVING.write();
         run(&self.origin.repo, remove).map(drop)
     }
 
@@ -188,7 +202,10 @@ impl Worktree {
 
         // Git only shows new files that its index knows: in a copy, as the index is the agent's.
         let index = git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-        let copy = Copy(PathBuf::from(format!("{index}.agentpool")));
+        // The server's end can look at a worktree that is being left.
+        static COPIES: AtomicU64 = AtomicU64::new(0);
+        let copy = COPIES.fetch_add(1, Ordering::Relaxed);
+        let copy = Copy(PathBuf::from(format!("{index}.agentpool-{copy}")));
         if Path::new(&index).exists() {
             std::fs::copy(&index, &copy.0)?;
         }

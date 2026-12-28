@@ -10,8 +10,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use agentpool_core::services::agent::McpServerConfig;
+use agentpool_core::services::agent::{McpServerConfig, ToolCallBlock};
 use agentpool_core::services::workspace_mcp::random_token;
+use agentpool_core::thread::ToolCallEntry;
 use anyhow::{Context as _, Result, anyhow, bail};
 use jsonschema::Validator;
 use rmcp::model::*;
@@ -168,6 +169,11 @@ struct State {
 }
 
 impl AnswerTool {
+    /// Whether a prompt waits for an answer.
+    pub fn is_open(&self) -> bool {
+        self.lock().is_open
+    }
+
     pub fn has_schema_of(&self, other: &Self) -> bool {
         self.schema.schema == other.schema.schema
     }
@@ -253,18 +259,22 @@ impl Drop for Waiting {
     }
 }
 
-/// Whether a question with this title is for permission to use the tool. Agents write the names of
-/// tools in different ways: `mcp__agentpool-answer__answer`, `agentpool-answer: answer`.
-pub fn is_the_tool(title: &str) -> bool {
-    let is_name = |c: char| c.is_alphanumeric() || " _-:./()".contains(c);
-    let words = title.split(|c: char| !c.is_alphanumeric());
-    let words: Vec<String> = words
-        .map(str::to_lowercase)
-        .filter(|word| !["", "mcp", "server", "tool"].contains(&word.as_str()))
-        .collect();
-    title.chars().all(is_name)
-        && (words == ["agentpool", "answer", "answer"]
-            || words == ["answer", "agentpool", "answer"])
+/// Whether an agent's call is one of the tool, in the form that Claude Code or Codex gives it. The
+/// title alone does not tell: that of a command is the command.
+pub fn is_the_tool(call: &ToolCallEntry) -> bool {
+    let input = call.raw_input.as_deref().unwrap_or_default();
+    let input: Value = serde_json::from_str(input).unwrap_or_default();
+    let is_diff = |block: &ToolCallBlock| matches!(block, ToolCallBlock::Diff { .. });
+    if !call.locations.is_empty() || call.blocks.iter().any(is_diff) {
+        return false;
+    }
+    if call.title == format!("mcp__{SERVER}__{TOOL}") {
+        return call.kind.as_deref() == Some("other");
+    }
+    call.title == format!("{SERVER}: {TOOL}")
+        && input["server"] == SERVER
+        && input["tool"] == TOOL
+        && input.get("command").is_none()
 }
 
 type Tools = Arc<Mutex<HashMap<String, Weak<AnswerTool>>>>;
@@ -393,26 +403,39 @@ impl ServerHandler for Server {
 
 #[cfg(test)]
 mod tests {
+    use agentpool_core::thread::ToolCallEntry;
+    use serde_json::{Value, json};
+
     use super::is_the_tool;
 
     #[test]
     fn only_the_tool_itself_needs_no_permission() {
-        for title in [
-            "mcp__agentpool-answer__answer",
-            "agentpool-answer: answer",
-            "agentpool-answer.answer",
-            "answer (agentpool-answer MCP Server)",
-        ] {
-            assert!(is_the_tool(title), "{title}");
-        }
-        for title in [
-            "mcp__agentpool__answer",
-            "agentpool-answer: delete",
-            "rm answer agentpool-answer",
-            "agentpool-answer answer > file",
-            "agentpool-answer `answer`",
-        ] {
-            assert!(!is_the_tool(title), "{title}");
-        }
+        let is_it = |title: &str, kind: &str, input: Value| {
+            is_the_tool(&ToolCallEntry::new(
+                "1".into(),
+                title.into(),
+                Some(kind.into()),
+                "pending".into(),
+                Vec::new(),
+                Vec::new(),
+                Some(input.to_string()),
+                None,
+                false,
+            ))
+        };
+        let (claude, codex) = ("mcp__agentpool-answer__answer", "agentpool-answer: answer");
+        let input = json!({ "count": 1 });
+        let call = json!({ "server": "agentpool-answer", "tool": "answer", "arguments": input });
+        assert!(is_it(claude, "other", input.clone()));
+        assert!(is_it(codex, "execute", call.clone()));
+        // The caller's schema can have such a field.
+        assert!(is_it(claude, "other", json!({ "command": "ls" })));
+
+        assert!(!is_it(claude, "execute", json!({ "command": claude })));
+        assert!(!is_it(codex, "execute", json!({ "command": codex })));
+        assert!(!is_it("agentpool-answer/answer", "other", call.clone()));
+        assert!(!is_it("mcp__other__answer", "other", call));
+        let other = json!({ "server": "other", "tool": "answer", "arguments": {} });
+        assert!(!is_it(codex, "execute", other));
     }
 }
