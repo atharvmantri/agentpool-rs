@@ -81,14 +81,31 @@ fn of_two_makers_the_id_has_to_say_which() {
     assert_eq!(id(scores.find("three/twin-1")), None);
     assert_eq!(id(scores.find("gateway/two/twin-1")), Some("two/twin-1"));
     assert_eq!(id(scores.find_by_name("Twin 1")), None);
+    assert_eq!(id(scores.find_by_name("Two: Twin 1")), Some("two/twin-1"));
 }
 
 #[test]
-fn a_name_with_a_version_can_lack_its_first_words() {
+fn a_name_without_part_of_its_version_is_another_model() {
+    let list = br#"{"data": [
+        {"id": "google/gemini-1.5-flash-8b", "name": "Google: Gemini 1.5 Flash 8B"},
+        {"id": "deepseek/r1-distill-qwen-32b", "name": "DeepSeek: R1 Distill Qwen 32B"}
+    ]}"#;
+    let scores = Scores::from_json(list).unwrap();
+    for other in ["Flash 8B", "Qwen 32B", "Distill Qwen 32B"] {
+        assert_eq!(id(scores.find_by_name(other)), None, "{other}");
+    }
+}
+
+#[test]
+fn a_name_with_a_version_can_lack_its_first_word() {
     let scores = scores();
     let named = |name: &str| id(scores.find_by_name(name));
     assert_eq!(named("Opus 5.6"), Some("anthropic/claude-opus-5.6"));
     assert_eq!(named("Claude Opus 5.6"), Some("anthropic/claude-opus-5.6"));
+    assert_eq!(
+        named("Anthropic: Claude Opus 5.6"),
+        Some("anthropic/claude-opus-5.6")
+    );
     assert_eq!(named("GPT-6.1 Terra"), Some("openai/gpt-6.1-terra"));
     assert_eq!(
         named("Mistral Large 4"),

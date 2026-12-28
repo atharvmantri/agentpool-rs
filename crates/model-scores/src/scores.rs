@@ -88,13 +88,16 @@ impl Scores {
         with_maker.or_else(|| self.only(|entry| last(&entry.id) == last(&id)))
     }
 
-    /// The model people call `name`. It can lack the first words if it has a version: "Opus 5.6"
-    /// is "Claude Opus 5.6", but "Opus" is none. None is found if the name fits several.
+    /// The model people call `name`, with or without its maker ("Anthropic: Claude Opus 5.6"). The
+    /// first word can be missing if the rest has a version: "Opus 5.6" is "Claude Opus 5.6", but
+    /// "Opus" is none. None is found if the name fits several.
     pub fn find_by_name(&self, name: &str) -> Option<&Model> {
         let name = comparable(name);
         // The variants of a model (`:batch`) have its name too.
         let named = |entry: &Entry| !entry.id.contains(':') && !entry.name.is_empty();
-        let whole = self.only(|entry| named(entry) && entry.name == name);
+        let whole = self.only(|entry| {
+            named(entry) && (entry.name == name || comparable(&entry.model.name) == name)
+        });
         // Without words, half a version would do: "6 Sol" is also the end of "GPT-5.6 Sol".
         let has_version = name.contains(|c: char| c.is_ascii_digit());
         let has_words = name.starts_with(char::is_alphabetic);
@@ -103,7 +106,7 @@ impl Scores {
         }
         self.only(|entry| {
             let before = entry.name.strip_suffix(&name);
-            named(entry) && before.is_some_and(|before| before.is_empty() || before.ends_with('-'))
+            named(entry) && before.is_some_and(is_only_a_family)
         })
     }
 
@@ -131,6 +134,13 @@ fn read(entry: &Value) -> Option<Entry> {
             intelligence: scores["intelligence_index"].as_f64(),
         },
     })
+}
+
+/// What people leave out: `claude-` says nothing that "Opus 5.6" does not. But "Flash 8B" is not
+/// `gemini-1-5-flash-8b`, and "Qwen 32B" not `r1-distill-qwen-32b`.
+fn is_only_a_family(before: &str) -> bool {
+    let word = before.strip_suffix('-');
+    before.is_empty() || word.is_some_and(|word| word.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Some write `5.6`, others `5-6`; some `GPT-6 Sol`, others `gpt 6 sol`.
