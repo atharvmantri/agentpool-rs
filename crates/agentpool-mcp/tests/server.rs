@@ -161,7 +161,7 @@ fn texts(result: &Value) -> (String, String) {
 #[test]
 fn lists_models_modes_and_quota_and_says_what_is_broken() {
     let mut client = Client::with_tasks();
-    let (text, _) = texts(&client.call("list_agents", json!({})));
+    let (text, _) = texts(&client.call("agent_info", json!({})));
     let list: Value = serde_json::from_str(&text).unwrap();
     let [fake, v1, v1_echo, broken] = list["agents"].as_array().unwrap().as_slice() else {
         panic!("{list}");
@@ -169,17 +169,30 @@ fn lists_models_modes_and_quota_and_says_what_is_broken() {
     assert_eq!(fake["id"], "fake");
     assert_eq!(
         fake["options"][0],
-        json!({ "id": "model", "name": "model", "default": "small", "values": ["small", "large"] })
+        json!({ "id": "model", "default": "small", "values": ["small", "large"] })
     );
     let options = json!([
-        { "id": "model", "name": "Model", "default": "small", "values": ["small", "large"] },
-        { "id": "mode", "name": "Mode", "default": "edit", "values": ["edit", "read-only"] },
+        { "id": "model", "default": "small", "values": ["small", "large"] },
+        { "id": "mode", "default": "edit", "values": ["edit", "read-only"] },
     ]);
     assert_eq!(v1["options"], options, "{v1}");
     assert_eq!(v1_echo["options"], options, "{v1_echo}");
+    assert_eq!(fake["accepts"], json!(["text", "image"]));
+    assert_eq!(v1["accepts"], json!(["text"]));
+    assert!(fake.get("initialize").is_none());
     assert_eq!(fake["quota"][0]["meters"][0]["used_percent"], 42.0);
     assert_eq!(broken["id"], "broken");
     assert!(broken["unavailable"].is_string(), "{broken}");
+}
+
+#[test]
+fn one_agent_is_shown_with_all_it_says_of_itself() {
+    let mut client = Client::with_tasks();
+    let (text, _) = texts(&client.call("agent_info", json!({ "agent": "fake" })));
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let said = &list["agents"][0]["initialize"];
+    assert_eq!(said["info"]["name"], "fake");
+    assert_eq!(said["_meta"]["fake"]["steering"], true);
 }
 
 #[test]
@@ -334,12 +347,12 @@ fn a_cancelled_task_cancels_the_turn_and_leaves_the_session() {
 #[test]
 fn a_v1_agent_works_like_a_v2_agent() {
     let mut client = Client::with_tasks();
-    client.call("list_agents", json!({}));
+    client.call("agent_info", json!({}));
     for agent in ["v1", "v1-echo"] {
         let options = json!({ "mode": "read-only", "model": "large" });
         let more = json!({ "agent": agent, "options": options });
         let (answer, about) = client.finish("hello", more);
-        // The session that `list_agents` read the options from is deleted.
+        // The session that `agent_info` read the options from is deleted.
         assert_eq!(answer, "hello (prompt 1, large, read-only, 1 open)");
         assert_eq!(about, "session: session-2");
         let more = json!({ "agent": agent, "session": "session-2" });

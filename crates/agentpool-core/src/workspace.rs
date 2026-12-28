@@ -121,6 +121,8 @@ pub struct HeadlessConnection {
     pub request_tx: Sender<AgentRequest>,
     pub status: ConnectionStatus,
     pub capabilities: SessionCapabilitiesInfo,
+    /// The agent's answer to `initialize`.
+    pub description: Option<serde_json::Value>,
     pub auth_status: Option<AuthStatusInfo>,
     pub quota: Option<Vec<QuotaPoolUi>>,
     pub providers: Vec<ProviderInfoUi>,
@@ -149,6 +151,7 @@ impl HeadlessConnection {
             request_tx,
             status: ConnectionStatus::Disconnected,
             capabilities: SessionCapabilitiesInfo::default(),
+            description: None,
             auth_status: None,
             quota: None,
             providers: Vec::new(),
@@ -358,6 +361,10 @@ impl HeadlessConnection {
             }
             AgentEvent::ProvidersListed(providers) => {
                 self.providers = providers;
+                ConnectionEventEffect::None
+            }
+            AgentEvent::Described(answer) => {
+                self.description = Some(answer);
                 ConnectionEventEffect::None
             }
             AgentEvent::Initialized {

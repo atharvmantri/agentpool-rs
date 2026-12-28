@@ -1138,6 +1138,7 @@ impl AcpThread {
             }
             AgentEvent::AuthStatusUpdated(_)
             | AgentEvent::QuotaUpdated(_)
+            | AgentEvent::Described(_)
             | AgentEvent::Initialized { .. }
             | AgentEvent::SessionStatusReported { .. }
             | AgentEvent::SessionOptionsLoaded { .. }

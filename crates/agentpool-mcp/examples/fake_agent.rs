@@ -97,7 +97,8 @@ fn main() {
             "initialize" => respond(json!({
                 "protocolVersion": 2,
                 "info": { "name": "fake", "version": "1" },
-                "capabilities": { "session": { "options": {} }, "quota": {} },
+                "capabilities": { "session": { "options": {}, "prompt": { "image": {} } }, "quota": {} },
+                "_meta": { "fake": { "steering": true } },
             })),
             "quota/status" => respond(json!({ "pools": [{
                 "poolId": "plan",

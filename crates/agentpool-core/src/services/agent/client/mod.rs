@@ -1479,6 +1479,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                 return Err(agent_client_protocol::Error::invalid_params()
                     .data("agent supports neither ACP v2 nor v1"));
             };
+            if let Ok(answer) = serde_json::to_value(&init_resp) {
+                let _ = cmd_tx.try_send(AgentEvent::Described(answer));
+            }
 
             let Some(session_caps) = init_resp.capabilities.session.as_ref() else {
                 return Err(agent_client_protocol::Error::invalid_params()

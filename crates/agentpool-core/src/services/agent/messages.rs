@@ -363,6 +363,9 @@ pub enum AgentEvent {
     },
     /// Configurable LLM providers returned by `providers/list`.
     ProvidersListed(Vec<ProviderInfoUi>),
+    /// The agent's whole answer to `initialize`, with the `_meta` that nothing else here has.
+    /// An ACP v1 agent's is in the form of v2.
+    Described(serde_json::Value),
     /// ACP handshake finished; the picker can query options before creating a session.
     Initialized {
         agent_name: String,

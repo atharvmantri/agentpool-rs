@@ -9,8 +9,8 @@ use agentpool_core::delegation::extract_turn_outcome;
 use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentProfile, AgentRequest, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi,
-    ConfigOptionValueUi, ConnectionStatus, QuotaPoolUi, SessionActivity, SessionSetupOptions,
-    run_acp_worker,
+    ConfigOptionValueUi, ConnectionStatus, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
+    SessionSetupOptions, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -59,6 +59,8 @@ pub struct Answer {
 
 /// What an agent offers.
 pub struct Offer {
+    /// What a prompt can have besides text.
+    pub prompt: PromptCapabilitiesInfo,
     pub options: Vec<ConfigOptionUi>,
     pub quota: Option<Vec<QuotaPoolUi>>,
 }
@@ -251,6 +253,11 @@ impl Agent {
         .await
     }
 
+    /// Its answer to `initialize`, once it has started. All it says there is about itself.
+    pub fn description(&self) -> Option<Value> {
+        self.lock().conn.description.clone()
+    }
+
     /// The options of a session in `cwd` (models, modes, ...) and the account's quota.
     pub async fn offer(&self, cwd: &Path) -> Result<Offer> {
         self.connected().await?;
@@ -288,7 +295,12 @@ impl Agent {
         } else {
             None
         };
-        Ok(Offer { options, quota })
+        let prompt = self.lock().conn.capabilities.prompt.clone();
+        Ok(Offer {
+            prompt,
+            options,
+            quota,
+        })
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.

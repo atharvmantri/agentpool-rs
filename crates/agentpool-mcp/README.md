@@ -6,7 +6,7 @@ profiles of the agentpool-rs app.
 
 | Tool | |
 |---|---|
-| `list_agents` | the agents, with their models, modes and other session options, and the remaining quota where an agent tells it |
+| `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
 
 There are no roles and no built-in prompts: the caller writes the prompt.
@@ -18,6 +18,9 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
   request. A client that can't ask anyone refuses them. In Claude Code, an `Elicitation` hook can
   answer instead of the user.
+- **Everything about one agent.** `agent_info` with an `agent` adds that agent's whole answer to
+  ACP's `initialize`: version, logins, capabilities and `_meta`. An ACP v1 agent's is shown in the
+  form of v2.
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
   the prompt isn't sent.
 
@@ -55,10 +58,12 @@ still running then ends too.
 
 ## Limits
 
-- ACP v1 lists models and modes only for a session, so `list_agents` opens one in an agent that
+- ACP v1 lists models and modes only for a session, so `agent_info` opens one in an agent that
   speaks v1 and closes and deletes it again. If the agent can't delete, it may stay in its list.
 - On MCP 2026-07-28, only clients with tasks can be asked. Without them the agent's permission
   requests are refused.
+- `accepts` in `agent_info` is what the agent says of itself. ACP tells it neither for each model
+  nor for video, and `ask_agent` only sends text so far.
 - `claude -p` cancels a background task that asks something.
 - `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. To use the subscription, give the
   profile's `source` an `"env": {"ANTHROPIC_API_KEY": ""}`.

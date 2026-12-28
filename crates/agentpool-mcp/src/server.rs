@@ -1,4 +1,4 @@
-//! The MCP side: `list_agents` and `ask_agent`.
+//! The MCP side: `agent_info` and `ask_agent`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigOptionKindUi, ConfigOptionUi,
-    QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
+    PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use rmcp::handler::server::common::schema_for_type;
@@ -21,32 +21,33 @@ use tokio::sync::Mutex;
 use crate::agent::{Agent, Answer, Prompt, User, category_name};
 use crate::questions::Question;
 
-const LIST_AGENTS: &str = "list_agents";
+const AGENT_INFO: &str = "agent_info";
 const ASK_AGENT: &str = "ask_agent";
 
 /// A result stays readable for a day after the call, and so does a question.
 const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const TASK_POLL_MS: u64 = 1000;
-/// Some agents offer hundreds of models: `list_agents` for one agent has them all.
+/// Some agents offer hundreds of models: `agent_info` for one agent has them all.
 const MAX_CHOICES: usize = 30;
 
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
-    a second opinion or a piece of work. `list_agents` tells which there are, with their models, \
+    a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
     modes and remaining quota; `ask_agent` gives one a prompt. The agent sees only that prompt and \
     the folder, nothing of this conversation. Each answer names its session: pass it back to \
     follow up in the same context.";
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ListAgents {
-    /// Only this agent (ID or name), with all choices of its options.
+struct AgentInfo {
+    /// Leave it out to see which agents there are. With it (ID or name): only this one, with all choices of its options and all it says of itself:
+    /// version, logins, capabilities and extensions (`_meta`).
     agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AskAgent {
-    /// The agent's ID or name from `list_agents`.
+    /// The agent's ID or name from `agent_info`.
     agent: String,
     /// What to do, with everything the agent needs to know.
     prompt: String,
@@ -55,7 +56,7 @@ struct AskAgent {
     /// The session of an earlier answer of this agent, to go on in the same context.
     session: Option<String>,
     /// Session options to set first, e.g. {"model": "...", "mode": "..."}: IDs and values as in
-    /// `list_agents`. Without: the agent's own defaults, or the session's current values.
+    /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
     options: BTreeMap<String, Value>,
 }
@@ -140,17 +141,24 @@ impl Agents {
             let agent = self.running(profile.clone(), &cwd).await;
             let (cwd, all) = (cwd.clone(), only.is_some());
             described.spawn(async move {
-                let offer = match agent {
-                    Ok(agent) => agent.offer(&cwd).await,
-                    Err(error) => Err(error),
+                let (offer, description) = match agent {
+                    Ok(agent) => (agent.offer(&cwd).await, agent.description()),
+                    Err(error) => (Err(error), None),
                 };
                 let mut entry = json!({ "id": profile.id, "name": profile.name });
                 if matches!(profile.source, AgentSource::Remote { .. }) {
                     // It works on its own machine: a folder of this one means nothing there.
                     entry["remote"] = json!(true);
                 }
+                // Also of an agent that is not logged in.
+                if let Some(Value::Object(mut description)) = description.filter(|_| all) {
+                    // It is v2's form in any case, not what the agent speaks.
+                    description.remove("protocolVersion");
+                    entry["initialize"] = Value::Object(description);
+                }
                 match offer {
                     Ok(offer) => {
+                        entry["accepts"] = accepts(&offer.prompt);
                         let options: Vec<Value> =
                             offer.options.iter().map(|o| describe(o, all)).collect();
                         entry["options"] = json!(options);
@@ -191,8 +199,25 @@ impl Agents {
     }
 }
 
+/// The kinds of content the agent takes in a prompt. It says so for itself, not for each model.
+fn accepts(prompt: &PromptCapabilitiesInfo) -> Value {
+    let kinds = [
+        ("text", true),
+        ("image", prompt.image),
+        ("audio", prompt.audio),
+    ];
+    kinds
+        .iter()
+        .filter(|(_, taken)| *taken)
+        .map(|(kind, _)| *kind)
+        .collect()
+}
+
 fn describe(option: &ConfigOptionUi, all: bool) -> Value {
-    let mut entry = json!({ "id": option.id, "name": option.name });
+    let mut entry = json!({ "id": option.id });
+    if says_more(&option.name, &option.id) {
+        entry["name"] = json!(option.name);
+    }
     if let Some(category) = category_name(option.category)
         && category != option.id
     {
@@ -212,10 +237,10 @@ fn describe(option: &ConfigOptionUi, all: bool) -> Value {
                 .iter()
                 .take(shown)
                 .map(|choice| {
-                    if choice.name == choice.value {
-                        json!(choice.value)
-                    } else {
+                    if says_more(&choice.name, &choice.value) {
                         json!({ "value": choice.value, "name": choice.name })
+                    } else {
+                        json!(choice.value)
                     }
                 })
                 .collect();
@@ -226,6 +251,15 @@ fn describe(option: &ConfigOptionUi, all: bool) -> Value {
         }
     }
     entry
+}
+
+/// Whether a name tells more than the ID it belongs to: "Read-only" is only `read-only` again.
+fn says_more(name: &str, id: &str) -> bool {
+    let letters = |text: &str| -> String {
+        let letters = text.chars().filter(|c| c.is_alphanumeric());
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    letters(name) != letters(id)
 }
 
 fn describe_quota(pool: &QuotaPoolUi) -> Value {
@@ -377,11 +411,12 @@ impl ServerHandler for Server {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let list = Tool::new(
-            LIST_AGENTS,
-            "The agents that can be asked: their session options (models, modes, ...) with the \
-             default and possible values, and the account's quota where the agent tells it. \
-             Starts agents that are not running yet, so the first call can take a while.",
-            schema_for_type::<ListAgents>(),
+            AGENT_INFO,
+            "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
+             its session options (models, modes, ...) with the default and possible values, and the \
+             account's quota where the agent tells it. Starts agents that are not running yet, so \
+             the first call can take a while.",
+            schema_for_type::<AgentInfo>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
         let ask = Tool::new(
@@ -400,8 +435,8 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         match request.name.as_ref() {
-            LIST_AGENTS => {
-                let ListAgents { agent } = arguments(request.arguments)?;
+            AGENT_INFO => {
+                let AgentInfo { agent } = arguments(request.arguments)?;
                 let result = match self.agents.list(agent.as_deref()).await {
                     Ok(agents) => {
                         CallToolResult::success(vec![ContentBlock::text(agents.to_string())])

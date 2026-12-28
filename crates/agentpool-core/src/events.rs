@@ -223,6 +223,9 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
             "providers/list",
             format!("{} provider(s)", providers.len()),
         ),
+        AgentEvent::Described(answer) => {
+            (DebugDirection::Incoming, "described", answer.to_string())
+        }
         AgentEvent::Initialized { agent_name, .. } => {
             (DebugDirection::Incoming, "initialized", agent_name.clone())
         }
