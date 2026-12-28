@@ -641,32 +641,39 @@ impl Agent {
     }
 
     /// Set the options that `session` had in an earlier process, or else a restriction such as a
-    /// read-only mode would be gone. An error, unless `wanted` sets the option anyway.
+    /// read-only mode would be gone. What `wanted` sets is taken from there.
     async fn set_again(&self, session: &str, wanted: &BTreeMap<String, Value>) -> Result<()> {
-        let (options, replaced) = {
+        // The model first: which options and values there are can depend on it.
+        let (mut set, model) = {
             let state = self.lock();
             if !state.unset.contains(session) {
                 return Ok(());
             }
-            let options = state
-                .thread(session)
-                .map_or(&[][..], |t| t.config_options());
-            let id = |key: &str| find_option(options, key).map(|option| option.id.clone());
-            let replaced: HashSet<String> = wanted.keys().filter_map(|key| id(key)).collect();
-            let model = id("model");
+            let model = state.option_id(session, "model");
             let known = state.known.lock();
-            let mut set = known.get(session).map_or(Vec::new(), |s| s.options.clone());
-            set.sort_by_key(|(id, _)| Some(id) != model.as_ref());
-            (set, replaced)
+            let set = known.get(session).map_or(Vec::new(), |s| s.options.clone());
+            (set, model)
         };
-        for (id, value) in options {
-            if let Err(error) = self.set_option(session, &id, &value).await
-                && !replaced.contains(&id)
-            {
-                return Err(error.context(format!(
-                    "`{session}` was opened again, but not all its options could be set"
-                )));
+        set.sort_by_key(|(id, _)| Some(id) != model.as_ref());
+        for (id, value) in set {
+            let (is_there, instead) = {
+                let state = self.lock();
+                let mut wanted = wanted.iter();
+                let instead = wanted.find(|(key, _)| {
+                    **key == id || state.option_id(session, key).as_ref() == Some(&id)
+                });
+                let is_there = state.option_id(session, &id).is_some();
+                (is_there, instead.map(|(_, value)| value))
+            };
+            // The model the caller changes to does not have it.
+            if !is_there && instead.is_none() && wanted.contains_key("model") {
+                continue;
             }
+            let value = instead.unwrap_or(&value);
+            let done = self.set_option(session, &id, value).await;
+            done.with_context(|| {
+                format!("`{session}` was opened again, but not all its options could be set")
+            })?;
         }
         self.lock().unset.remove(session);
         Ok(())
@@ -828,6 +835,12 @@ fn find_call<'a>(thread: &'a AcpThread, id: &str) -> Option<&'a ToolCallEntry> {
 impl State {
     fn thread(&self, session: &str) -> Option<&AcpThread> {
         self.conn.sessions.get(session)
+    }
+
+    /// The ID of the option that `key` means in `session`.
+    fn option_id(&self, session: &str, key: &str) -> Option<String> {
+        let option = find_option(self.thread(session)?.config_options(), key)?;
+        Some(option.id.clone())
     }
 
     /// Remember an option that was set.

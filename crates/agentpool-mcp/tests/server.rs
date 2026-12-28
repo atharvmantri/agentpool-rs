@@ -55,6 +55,7 @@ fn folder() -> Folder {
         profile("quota", example("fake_agent"), &["quota"]),
         profile("in-session", example("fake_agent"), &["in-session"]),
         profile("forgets", example("fake_v1_agent"), &["forgets"]),
+        profile("levels", example("fake_agent"), &["levels"]),
     ] });
     std::fs::write(&profiles, agents.to_string()).unwrap();
     // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -857,6 +858,23 @@ fn an_agent_that_is_not_used_ends_and_its_sessions_go_on() {
     other["options"] = json!({ "model": "small" });
     let (answer, _) = client.finish("hello", other);
     assert_eq!(answer, "hello (prompt 5, small, read-only)");
+}
+
+#[test]
+fn options_that_only_one_model_has_are_set_again_or_replaced() {
+    let mut client = Client::with_idle("0.1");
+    let options = json!({ "mode": "read-only", "model": "large" });
+    client.finish("hello", json!({ "agent": "levels", "options": options }));
+    for (options, expected) in [
+        (json!({}), "hello (prompt 2, large, read-only)"),
+        (json!({ "mode": "edit" }), "hello (prompt 3, large, edit)"),
+        // This model has no modes.
+        (json!({ "model": "small" }), "hello (prompt 4, small, edit)"),
+    ] {
+        client.wait_for_end_of_agents();
+        let more = json!({ "agent": "levels", "session": "session-1", "options": options });
+        assert_eq!(client.finish("hello", more).0, expected);
+    }
 }
 
 #[test]

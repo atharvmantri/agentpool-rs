@@ -186,8 +186,10 @@ pub fn pass_on(server: &TcpStream) -> Result<()> {
     let left = Arc::new(AtomicBool::new(false));
     let has_left = Arc::clone(&left);
     std::thread::spawn(move || {
-        let _ = copy(std::io::stdin().lock(), &mut to_server);
-        has_left.store(true, Ordering::Relaxed);
+        // An error is the server's: the other direction ends too, and says so.
+        if copy(std::io::stdin().lock(), &mut to_server).is_ok() {
+            has_left.store(true, Ordering::Relaxed);
+        }
         // The server cancels what still runs for this client and closes the connection.
         let _ = to_server.shutdown(Shutdown::Write);
         std::thread::sleep(LEAVE_LIMIT);

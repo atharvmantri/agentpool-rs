@@ -569,13 +569,13 @@ impl Agents {
         let mut options = request.options;
         let mut choice = None;
         let (profile, picked) = if let Some(pick) = &request.pick {
-            let made = self.choose(pick, profiles, &request.cwd).await?;
+            let mut made = self.choose(pick, profiles, &request.cwd).await?;
             // The option has an ID of the agent's own, which the caller can name too.
             if let Some(id) = made.model_option().filter(|id| options.contains_key(*id)) {
                 bail!("The `pick` chooses the model: leave `{id}` out of the `options`.");
             }
             options.insert("model".into(), json!(made.best().model));
-            let agent = made.agent().context("the picked agent is gone")?;
+            let agent = made.take_agent().context("the picked agent is gone")?;
             user.progress(&format!("Picked {}", made.best()));
             choice = Some(made);
             (agent.profile().clone(), Some(agent))
@@ -675,8 +675,17 @@ impl Choice {
         asked.find(|asked| asked.profile.id == self.best().agent)
     }
 
-    fn agent(&self) -> Option<InUse> {
-        self.asked()?.agent.clone()
+    /// The picked agent. The others are free again: they may end while it works.
+    fn take_agent(&mut self) -> Option<InUse> {
+        let best = self.best().agent.clone();
+        let mut picked = None;
+        for asked in &mut self.asked {
+            let agent = asked.agent.take();
+            if asked.profile.id == best {
+                picked = agent;
+            }
+        }
+        picked
     }
 
     /// What the picked agent calls its option for the model.

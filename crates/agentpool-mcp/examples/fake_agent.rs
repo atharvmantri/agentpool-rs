@@ -90,6 +90,9 @@ fn options(model: &str, mode: &str) -> Value {
             json!({ "value": format!("voice-{n}"), "name": format!("Voice {n}"), "description": description })
         })
         .collect();
+    if is("levels") && model == "small" {
+        return json!([select("model", model, &models)]);
+    }
     json!([
         select("model", model, &models),
         select("mode", mode, &["edit", "read-only"]),

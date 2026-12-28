@@ -115,17 +115,24 @@ fn start(program: &Path, agents: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", program.display()))?;
     let start = Instant::now();
-    while !SharedServer::find(agents).is_some_and(|found| found.is_there()) {
+    let is_up = loop {
+        if SharedServer::find(agents).is_some_and(|found| found.is_there()) {
+            break true;
+        }
         let has_ended = matches!(server.try_wait(), Ok(Some(_)) | Err(_));
-        if has_ended || start.elapsed() > PATIENCE {
-            return Err(format!(
-                "The shared server did not start. `{PROGRAM} serve` in a terminal tells why."
-            ));
+        // It may first have to wait for one that is ending.
+        if has_ended || start.elapsed() > PATIENCE * 2 {
+            break false;
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
     // Or it would stay as a zombie if it ends before the app.
     std::thread::spawn(move || server.wait());
+    if !is_up {
+        return Err(format!(
+            "The shared server did not start. `{PROGRAM} serve` in a terminal tells why."
+        ));
+    }
     Ok(())
 }
 

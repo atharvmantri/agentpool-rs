@@ -244,14 +244,35 @@ impl SharedServer {
     }
 }
 
-/// The same for all ways to name a file, also for one that is not there (yet).
+/// The same for all ways to name a file, and before and after it or its folders are made.
 fn full_path(file: &Path) -> PathBuf {
-    if let Ok(path) = std::fs::canonicalize(file) {
-        return path;
-    }
     let path = std::path::absolute(file).unwrap_or_else(|_| file.to_owned());
-    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
-        (Some(Ok(folder)), Some(name)) => folder.join(name),
-        _ => path,
+    for there in path.ancestors() {
+        if let (Ok(full), Ok(rest)) = (std::fs::canonicalize(there), path.strip_prefix(there)) {
+            // Joining nothing would add a slash.
+            return if there == path { full } else { full.join(rest) };
+        }
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_stays_the_same_when_its_folders_are_made() {
+        let folder = std::env::temp_dir().join(format!("agentpool-path-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("real")).unwrap();
+        let base = folder.join(if cfg!(unix) { "link" } else { "real" });
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder.join("real"), &base).unwrap();
+        let file = base.join("config/app/agents.json");
+        let before = full_path(&file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(before, full_path(&file));
+        assert_eq!(before, std::fs::canonicalize(&file).unwrap());
+        let _ = std::fs::remove_dir_all(folder);
     }
 }
