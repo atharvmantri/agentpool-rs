@@ -201,4 +201,4 @@ jobs:
 
 # Note: `agentpool-rs` currently depends on `rune*` via git revisions and is distributed as
 # prebuilt GitHub Release binaries above, as is `agentpool-mcp` (always with the app's version).
-# Standalone library crates (`mcp-registry`, `models-dev`, `excalidraw-core`, `agentpool-core`) are published independently via `publish-crates.yml`.
+# Standalone library crates (`mcp-registry`, `model-scores`, `models-dev`, `excalidraw-core`, `agentpool-core`) are published independently via `publish-crates.yml`.

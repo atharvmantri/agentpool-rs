@@ -129,6 +129,7 @@ dependencies = [
  "agentpool-core",
  "anyhow",
  "async-channel",
+ "model-scores",
  "models-dev",
  "rmcp",
  "schemars 1.2.3",
@@ -2231,6 +2232,17 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "model-scores"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

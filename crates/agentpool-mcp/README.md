@@ -24,7 +24,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   ACP's `initialize`: version, logins, capabilities and `_meta`. An ACP v1 agent's is shown in the
   form of v2.
 - **Models.** With an `agent` or a `search`, each model has the content it accepts, its context, API
-  prices, knowledge cutoff and release date. `search` finds these too: "gemini video".
+  prices, knowledge cutoff and release date, and its scores in two benchmarks. `search` also finds
+  the content: "gemini video".
 - **Long lists** come in pages of 50 values (`page`), and `search` finds values by words of their
   ID, name or description, in one agent or in all: opencode alone has more than a thousand models.
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
@@ -83,6 +84,10 @@ still running then ends too.
 - Agents say little about their models. The rest comes from [models.dev](https://models.dev), asked
   for at most once a day (without a network it is missing), and is not known for every model. Its
   prices are those of the API, not of a subscription.
+- The scores are the Coding Agent Index and the Intelligence Index of
+  [Artificial Analysis](https://artificialanalysis.ai), from [OpenRouter](https://openrouter.ai)'s
+  list, asked for at most once a day too. Most models have none. Small differences mean little: the
+  reasoning effort of the measurement is not known.
 - `claude -p` cancels a background task that asks something.
 - `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. To use the subscription, give the
   profile's `source` an `"env": {"ANTHROPIC_API_KEY": ""}`.

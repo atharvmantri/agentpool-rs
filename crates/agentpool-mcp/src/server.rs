@@ -10,6 +10,7 @@ use agentpool_core::services::agent::{
     QuotaPoolStateUi, QuotaPoolUi,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
+use model_scores::Scores;
 use models_dev::{Catalog, Model};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::*;
@@ -46,8 +47,8 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
 struct AgentInfo {
     /// Leave it out to see which agents there are. With it (ID or name): only this one, with the
     /// descriptions of its option values, what is known of its models (content they accept,
-    /// context, API prices) and all it says of itself: version, logins, capabilities and
-    /// extensions (`_meta`).
+    /// context, API prices, benchmark scores) and all it says of itself: version, logins,
+    /// capabilities and extensions (`_meta`).
     agent: Option<String>,
     /// Only the option values that have all these words in their ID, name, description or the
     /// content they accept, e.g. "deepseek free" or "gemini video". Also without `agent`, to see
@@ -66,6 +67,7 @@ struct Selection {
     detailed: bool,
     /// Only for the details.
     catalog: Option<Arc<Catalog>>,
+    scores: Option<Arc<Scores>>,
 }
 
 impl Selection {
@@ -79,6 +81,13 @@ impl Selection {
         let catalog = self.catalog.as_deref()?;
         let is_model = option.category == ConfigCategoryUi::Model;
         is_model.then(|| models::find(catalog, &choice.value, &choice.name))?
+    }
+
+    /// The benchmark scores of a value of `option`.
+    fn scores(&self, option: &ConfigOptionUi, choice: &ConfigSelectOption) -> Option<Value> {
+        let scores = self.scores.as_deref()?;
+        let is_model = option.category == ConfigCategoryUi::Model;
+        is_model.then(|| models::scores(scores, &choice.value, &choice.name))?
     }
 
     fn has(&self, choice: &ConfigSelectOption, model: Option<&Model>) -> bool {
@@ -196,16 +205,17 @@ impl Agents {
                 self.profiles.display()
             );
         }
-        let catalog = if detailed {
-            self.models.catalog().await
+        let (catalog, scores) = if detailed {
+            self.models.load().await
         } else {
-            None
+            (None, None)
         };
         let selection = Selection {
             words: search.split_whitespace().map(str::to_owned).collect(),
             page: request.page.unwrap_or(1).saturating_sub(1),
             detailed,
             catalog,
+            scores,
         };
         let cwd = std::env::current_dir().context("no working directory")?;
         let mut described = tokio::task::JoinSet::new();
@@ -256,7 +266,11 @@ impl Agents {
             let (index, entry) = done?;
             agents[index] = entry;
         }
-        Ok(json!({ "agents": agents }))
+        let mut list = json!({ "agents": agents });
+        if has_scores(&list) {
+            list["scores_from"] = json!(models::SCORES_FROM);
+        }
+        Ok(list)
     }
 
     async fn ask(&self, request: AskAgent, user: &impl User) -> Result<Answer> {
@@ -286,6 +300,16 @@ impl Agents {
         };
         agent.ask(prompt, user).await
     }
+}
+
+/// Whether a value in the list of agents is shown with scores.
+fn has_scores(list: &Value) -> bool {
+    fn all<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+        value[key].as_array().into_iter().flatten()
+    }
+    let options = all(list, "agents").flat_map(|agent| all(agent, "options"));
+    let mut values = options.flat_map(|option| all(option, "values"));
+    values.any(|value| value.get("scores").is_some())
 }
 
 /// The kinds of content the agent takes in a prompt. It says so for itself, not for each model.
@@ -331,7 +355,10 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
             let start = selection.page.saturating_mul(PAGE_SIZE);
             let page = found.iter().skip(start).take(PAGE_SIZE);
             let page: Vec<Value> = page
-                .map(|(choice, model)| describe_choice(choice, *model, selection.detailed))
+                .map(|(choice, model)| {
+                    let scores = selection.scores(option, choice);
+                    describe_choice(choice, *model, scores, selection.detailed)
+                })
                 .collect();
             if page.is_empty() && !selection.is_all() {
                 return None;
@@ -347,7 +374,12 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
 }
 
 /// Only the value itself, if there is no more to say.
-fn describe_choice(choice: &ConfigSelectOption, model: Option<&Model>, detailed: bool) -> Value {
+fn describe_choice(
+    choice: &ConfigSelectOption,
+    model: Option<&Model>,
+    scores: Option<Value>,
+    detailed: bool,
+) -> Value {
     let mut entry = json!({ "value": choice.value });
     if says_more(&choice.name, &choice.value) {
         entry["name"] = json!(choice.name);
@@ -365,6 +397,9 @@ fn describe_choice(choice: &ConfigSelectOption, model: Option<&Model>, detailed:
         (entry.as_object_mut(), model.map(models::describe))
     {
         entry.extend(about);
+    }
+    if let Some(scores) = scores {
+        entry["scores"] = scores;
     }
     if entry.as_object().is_some_and(|entry| entry.len() == 1) {
         return json!(choice.value);

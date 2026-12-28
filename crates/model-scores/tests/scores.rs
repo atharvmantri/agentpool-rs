@@ -1,0 +1,112 @@
+use model_scores::{Model, Scores};
+
+const JSON: &str = include_str!("models.json");
+
+fn scores() -> Scores {
+    Scores::from_json(JSON.as_bytes()).unwrap()
+}
+
+fn id(model: Option<&Model>) -> Option<&str> {
+    model.map(|model| model.id.as_str())
+}
+
+#[test]
+fn reads_the_two_scores() {
+    let scores = scores();
+    let known = |id: &str| {
+        let model = scores.find(id).unwrap();
+        (model.coding_agent, model.intelligence)
+    };
+    assert_eq!(known("anthropic/claude-opus-5.6"), (Some(60.0), Some(65.0)));
+    assert_eq!(known("openai/gpt-6.1-sol"), (Some(52.0), None));
+    assert_eq!(known("moonshotai/kimi-k3.2-flash"), (None, Some(44.0)));
+    assert_eq!(known("one/twin-1"), (None, Some(1.5)));
+    // It is listed, but nobody measured it.
+    assert_eq!(known("anthropic/claude-opus-5"), (None, None));
+}
+
+#[test]
+fn what_it_does_not_know_does_not_hurt() {
+    let scores = scores();
+    let odd = scores.find("odd/scores").unwrap();
+    assert_eq!((odd.coding_agent, odd.intelligence), (Some(7.0), None));
+    assert!(scores.find("odd/benchmarks").is_some());
+    for no_list in ["[]", "{}", r#"{"data":[]}"#, r#"{"data":[1]}"#, "<html>"] {
+        assert!(Scores::from_json(no_list.as_bytes()).is_err(), "{no_list}");
+    }
+}
+
+#[test]
+fn an_id_can_be_written_in_several_ways() {
+    let scores = scores();
+    let opus = Some("anthropic/claude-opus-5.6");
+    for way in [
+        "claude-opus-5-6",
+        "claude-opus-5.6",
+        "anthropic/claude-opus-5-6",
+        "openrouter/anthropic/claude-opus-5.6",
+        "gateway/Claude-Opus-5.6",
+    ] {
+        assert_eq!(id(scores.find(way)), opus, "{way}");
+    }
+    assert_eq!(id(scores.find("GLM-5.3:tee")), Some("z-ai/glm-5.3:tee"));
+}
+
+#[test]
+fn an_id_is_never_a_part_of_another() {
+    let scores = scores();
+    let terra = Some("openai/gpt-6.1-terra");
+    assert_eq!(id(scores.find("gpt-6.1-terra")), terra);
+    let pro = scores.find("gpt-6.1-terra-pro").unwrap();
+    assert_eq!((pro.coding_agent, pro.intelligence), (None, None));
+    for other in [
+        "gpt-6.1",
+        "gpt-6.1-terra-healthcare",
+        "gpt-6.1-terra-20261026",
+        "gpt-6.1-terra/high",
+        "gpt-6.1-terra:8b",
+        "claude-opus-5-6[1m]",
+        "terra",
+        "openai/",
+        "",
+    ] {
+        assert_eq!(id(scores.find(other)), None, "{other}");
+    }
+}
+
+#[test]
+fn of_two_makers_the_id_has_to_say_which() {
+    let scores = scores();
+    assert_eq!(id(scores.find("twin-1")), None);
+    assert_eq!(id(scores.find("three/twin-1")), None);
+    assert_eq!(id(scores.find("gateway/two/twin-1")), Some("two/twin-1"));
+    assert_eq!(id(scores.find_by_name("Twin 1")), None);
+}
+
+#[test]
+fn a_name_with_a_version_can_lack_its_first_words() {
+    let scores = scores();
+    let named = |name: &str| id(scores.find_by_name(name));
+    assert_eq!(named("Opus 5.6"), Some("anthropic/claude-opus-5.6"));
+    assert_eq!(named("Claude Opus 5.6"), Some("anthropic/claude-opus-5.6"));
+    assert_eq!(named("GPT-6.1 Terra"), Some("openai/gpt-6.1-terra"));
+    assert_eq!(
+        named("Mistral Large 4"),
+        Some("mistralai/mistral-large-4-0")
+    );
+    // This one has no scores: it must not become Opus 5.5 or 5.6.
+    assert_eq!(named("Opus 5"), Some("anthropic/claude-opus-5"));
+    for other in [
+        "pus 5.6",
+        "5.6",
+        // Only GPT-5.6 Sol ends like this here.
+        "6 Sol",
+        // Only one name here ends with it, but it says too little.
+        "Flash",
+        "Opus",
+        "Opus 5.6 (1M context)",
+        "",
+    ] {
+        assert_eq!(named(other), None, "{other}");
+    }
+}

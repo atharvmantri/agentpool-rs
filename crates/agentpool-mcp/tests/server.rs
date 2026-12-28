@@ -43,7 +43,7 @@ impl Client {
             profile("broken", folder.path().join("missing"), &[]),
         ] });
         std::fs::write(&profiles, agents.to_string()).unwrap();
-        // A recent copy of the model catalog, so that no test needs the network.
+        // Recent copies of the model catalog and the scores, so that no test needs the network.
         let models = folder.path().join("agentpool-rs/models");
         std::fs::create_dir_all(&models).unwrap();
         let catalog = json!({ "maker": { "id": "maker", "name": "Maker", "models": { "large": {
@@ -55,6 +55,10 @@ impl Client {
             },
         } } } });
         std::fs::write(models.join("models-dev.txt"), format!("\n{catalog}")).unwrap();
+        let scores = json!({ "data": [{ "id": "maker/large", "name": "Maker: Large", "benchmarks": {
+            "artificial_analysis": { "coding_agent_index": 60, "intelligence_index": null },
+        } }, { "id": "maker/small", "name": "Maker: Small" }] });
+        std::fs::write(models.join("model-scores.json"), scores.to_string()).unwrap();
 
         let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"))
             .arg("--agents")
@@ -251,7 +255,12 @@ fn models_are_described_with_what_the_catalog_knows() {
     let mut models = |arguments: Value| {
         let (text, _) = texts(&client.call("agent_info", arguments));
         let list: Value = serde_json::from_str(&text).unwrap();
-        list["agents"][0]["options"][0]["values"].clone()
+        let values = list["agents"][0]["options"][0]["values"].clone();
+        // Who measured the scores is said wherever there are some.
+        let source = list["scores_from"].as_str().unwrap_or_default();
+        let has_scores = values.to_string().contains("scores");
+        assert_eq!(source.contains("Artificial Analysis"), has_scores, "{list}");
+        values
     };
     let large = json!({
         "value": "large", "description": "Sees everything", "accepts": ["text", "video"],
@@ -259,6 +268,7 @@ fn models_are_described_with_what_the_catalog_knows() {
             "input": 3.0, "output": 15.5,
             "long_context": [{ "over_tokens": 500, "input": 6.0, "output": 20.0 }],
         },
+        "scores": { "coding_agent": 60.0 },
     });
     assert_eq!(models(json!({ "agent": "fake" })), json!(["small", large]));
     assert_eq!(models(json!({ "search": "video" })), json!([large]));

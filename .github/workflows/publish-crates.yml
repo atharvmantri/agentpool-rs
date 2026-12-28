@@ -9,6 +9,7 @@ on:
         type: choice
         options:
           - mcp-registry
+          - model-scores
           - models-dev
           - excalidraw-core
           - agentpool-core
@@ -50,7 +51,7 @@ jobs:
             cargo clippy -p agentpool-core --no-default-features --all-targets -- -D warnings
             cargo test -p agentpool-core --no-default-features --locked
           fi
-          if [ "${{ inputs.crate }}" = "mcp-registry" ] || [ "${{ inputs.crate }}" = "models-dev" ]; then
+          if [ "${{ inputs.crate }}" = "mcp-registry" ] || [ "${{ inputs.crate }}" = "model-scores" ] || [ "${{ inputs.crate }}" = "models-dev" ]; then
             cargo check -p ${{ inputs.crate }} --no-default-features
           fi
           cargo package -p ${{ inputs.crate }} --locked
