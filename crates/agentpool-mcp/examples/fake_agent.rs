@@ -54,9 +54,20 @@ fn options(model: &str, mode: &str) -> Value {
             "options": values.map(|value| json!({ "value": value, "name": value })),
         })
     };
+    // More than anyone wants to read at once.
+    let voices: Vec<Value> = (1..=120)
+        .map(|n| {
+            let description = format!("Speaks like number {n}");
+            json!({ "value": format!("voice-{n}"), "name": format!("Voice {n}"), "description": description })
+        })
+        .collect();
     json!([
         select("model", model, ["small", "large"]),
         select("mode", mode, ["edit", "read-only"]),
+        {
+            "configId": "voice", "name": "Voice", "type": "select", "currentValue": "voice-1",
+            "options": voices,
+        },
     ])
 }
 

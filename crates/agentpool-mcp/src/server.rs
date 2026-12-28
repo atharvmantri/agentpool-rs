@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigOptionKindUi, ConfigOptionUi,
-    PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
+    ConfigSelectOption, PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
+    QuotaPoolUi,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use rmcp::handler::server::common::schema_for_type;
@@ -27,8 +28,10 @@ const ASK_AGENT: &str = "ask_agent";
 /// A result stays readable for a day after the call, and so does a question.
 const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const TASK_POLL_MS: u64 = 1000;
-/// Some agents offer hundreds of models: `agent_info` for one agent has them all.
-const MAX_CHOICES: usize = 30;
+/// Some agents offer more than a thousand models: an option shows so many values at once.
+const PAGE_SIZE: usize = 50;
+/// Some descriptions are whole prompts.
+const MAX_DESCRIPTION: usize = 200;
 
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
@@ -39,9 +42,37 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AgentInfo {
-    /// Leave it out to see which agents there are. With it (ID or name): only this one, with all choices of its options and all it says of itself:
-    /// version, logins, capabilities and extensions (`_meta`).
+    /// Leave it out to see which agents there are. With it (ID or name): only this one, with the
+    /// descriptions of its option values and all it says of itself: version, logins, capabilities
+    /// and extensions (`_meta`).
     agent: Option<String>,
+    /// Only the option values that have all these words in their ID, name or description,
+    /// e.g. "deepseek free". Also without `agent`, to see who has a model.
+    search: Option<String>,
+    /// Long lists come in pages, from 1. An agent with more values says its `next_page`.
+    page: Option<usize>,
+}
+
+/// The option values a call asks for.
+#[derive(Clone)]
+struct Selection {
+    words: Vec<String>,
+    page: usize,
+    /// With the descriptions, for one agent.
+    described: bool,
+}
+
+impl Selection {
+    /// Whether the agent as a whole is asked for, not some values of it.
+    fn is_all(&self) -> bool {
+        self.words.is_empty() && self.page == 0
+    }
+
+    fn has(&self, choice: &ConfigSelectOption) -> bool {
+        let description = choice.description.as_deref().unwrap_or_default();
+        let text = format!("{} {} {description}", choice.value, choice.name).to_lowercase();
+        self.words.iter().all(|word| text.contains(word))
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -123,7 +154,14 @@ impl Agents {
         while ending.join_next().await.is_some() {}
     }
 
-    async fn list(&self, only: Option<&str>) -> Result<Value> {
+    async fn list(&self, request: AgentInfo) -> Result<Value> {
+        let only = request.agent.as_deref();
+        let search = request.search.unwrap_or_default().to_lowercase();
+        let selection = Selection {
+            words: search.split_whitespace().map(str::to_owned).collect(),
+            page: request.page.unwrap_or(1).saturating_sub(1),
+            described: only.is_some(),
+        };
         let profiles = match only {
             Some(agent) => vec![self.find(agent)?],
             None => self.profiles(),
@@ -139,7 +177,7 @@ impl Agents {
         let count = profiles.len();
         for (index, profile) in profiles.into_iter().enumerate() {
             let agent = self.running(profile.clone(), &cwd).await;
-            let (cwd, all) = (cwd.clone(), only.is_some());
+            let (cwd, selection) = (cwd.clone(), selection.clone());
             described.spawn(async move {
                 let (offer, description) = match agent {
                     Ok(agent) => (agent.offer(&cwd).await, agent.description()),
@@ -151,7 +189,10 @@ impl Agents {
                     entry["remote"] = json!(true);
                 }
                 // Also of an agent that is not logged in.
-                if let Some(Value::Object(mut description)) = description.filter(|_| all) {
+                if let Some(Value::Object(mut description)) = description
+                    && selection.described
+                    && selection.is_all()
+                {
                     // It is v2's form in any case, not what the agent speaks.
                     description.remove("protocolVersion");
                     entry["initialize"] = Value::Object(description);
@@ -159,10 +200,14 @@ impl Agents {
                 match offer {
                     Ok(offer) => {
                         entry["accepts"] = accepts(&offer.prompt);
+                        let options = offer.options.iter();
                         let options: Vec<Value> =
-                            offer.options.iter().map(|o| describe(o, all)).collect();
+                            options.filter_map(|o| describe(o, &selection)).collect();
+                        if options.iter().any(|o| o.get("more_values").is_some()) {
+                            entry["next_page"] = json!(selection.page + 2);
+                        }
                         entry["options"] = json!(options);
-                        if let Some(quota) = offer.quota {
+                        if let Some(quota) = offer.quota.filter(|_| selection.is_all()) {
                             entry["quota"] = quota.iter().map(describe_quota).collect();
                         }
                     }
@@ -213,7 +258,7 @@ fn accepts(prompt: &PromptCapabilitiesInfo) -> Value {
         .collect()
 }
 
-fn describe(option: &ConfigOptionUi, all: bool) -> Value {
+fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
     let mut entry = json!({ "id": option.id });
     if says_more(&option.name, &option.id) {
         entry["name"] = json!(option.name);
@@ -225,6 +270,9 @@ fn describe(option: &ConfigOptionUi, all: bool) -> Value {
     }
     match &option.kind {
         ConfigOptionKindUi::Boolean { current_value } => {
+            if !selection.is_all() {
+                return None;
+            }
             entry["default"] = json!(current_value);
         }
         ConfigOptionKindUi::Select {
@@ -232,23 +280,40 @@ fn describe(option: &ConfigOptionUi, all: bool) -> Value {
             options,
         } => {
             entry["default"] = json!(current_value);
-            let shown = if all { options.len() } else { MAX_CHOICES };
-            let choices: Vec<Value> = options
-                .iter()
-                .take(shown)
-                .map(|choice| {
-                    if says_more(&choice.name, &choice.value) {
-                        json!({ "value": choice.value, "name": choice.name })
-                    } else {
-                        json!(choice.value)
-                    }
-                })
+            let found: Vec<_> = options.iter().filter(|o| selection.has(o)).collect();
+            let start = selection.page.saturating_mul(PAGE_SIZE);
+            let page = found.iter().skip(start).take(PAGE_SIZE);
+            let page: Vec<Value> = page
+                .map(|choice| describe_choice(choice, selection.described))
                 .collect();
-            entry["values"] = json!(choices);
-            if options.len() > shown {
-                entry["more_values"] = json!(options.len() - shown);
+            if page.is_empty() && !selection.is_all() {
+                return None;
+            }
+            let more = found.len().saturating_sub(start + page.len());
+            entry["values"] = json!(page);
+            if more > 0 {
+                entry["more_values"] = json!(more);
             }
         }
+    }
+    Some(entry)
+}
+
+/// Only the value itself, if there is no more to say.
+fn describe_choice(choice: &ConfigSelectOption, described: bool) -> Value {
+    let mut entry = json!({ "value": choice.value });
+    if says_more(&choice.name, &choice.value) {
+        entry["name"] = json!(choice.name);
+    }
+    if let Some(description) = choice.description.as_deref().filter(|_| described) {
+        let mut short: String = description.chars().take(MAX_DESCRIPTION).collect();
+        if short.len() < description.len() {
+            short.push('…');
+        }
+        entry["description"] = json!(short);
+    }
+    if entry.as_object().is_some_and(|entry| entry.len() == 1) {
+        return json!(choice.value);
     }
     entry
 }
@@ -436,8 +501,8 @@ impl ServerHandler for Server {
     ) -> Result<CallToolResponse, ErrorData> {
         match request.name.as_ref() {
             AGENT_INFO => {
-                let AgentInfo { agent } = arguments(request.arguments)?;
-                let result = match self.agents.list(agent.as_deref()).await {
+                let request: AgentInfo = arguments(request.arguments)?;
+                let result = match self.agents.list(request).await {
                     Ok(agents) => {
                         CallToolResult::success(vec![ContentBlock::text(agents.to_string())])
                     }

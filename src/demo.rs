@@ -228,10 +228,12 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                             ConfigSelectOption {
                                 value: "claude-sonnet-4-6".into(),
                                 name: "Claude Sonnet 4.6".into(),
+                                description: None,
                             },
                             ConfigSelectOption {
                                 value: "claude-opus-4-6".into(),
                                 name: "Claude Opus 4.6".into(),
+                                description: None,
                             },
                         ],
                     },
@@ -247,10 +249,12 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                             ConfigSelectOption {
                                 value: "code".into(),
                                 name: "Code".into(),
+                                description: None,
                             },
                             ConfigSelectOption {
                                 value: "plan".into(),
                                 name: "Plan".into(),
+                                description: None,
                             },
                         ],
                     },
@@ -266,10 +270,12 @@ fn seed_rich_connected_workspace(s: &mut AppState, dark: bool) {
                             ConfigSelectOption {
                                 value: "off".into(),
                                 name: "Off".into(),
+                                description: None,
                             },
                             ConfigSelectOption {
                                 value: "on".into(),
                                 name: "On".into(),
+                                description: None,
                             },
                         ],
                     },

@@ -196,6 +196,41 @@ fn one_agent_is_shown_with_all_it_says_of_itself() {
 }
 
 #[test]
+fn long_lists_come_in_pages_and_can_be_searched() {
+    let mut client = Client::with_tasks();
+    let mut info = |arguments: Value| {
+        let (text, _) = texts(&client.call("agent_info", arguments));
+        let list: Value = serde_json::from_str(&text).unwrap();
+        list["agents"][0].clone()
+    };
+
+    let first = info(json!({}));
+    let voice = &first["options"][2];
+    assert_eq!(voice["values"].as_array().unwrap().len(), 50);
+    assert_eq!(voice["values"][0], "voice-1");
+    assert_eq!(
+        (&voice["more_values"], &first["next_page"]),
+        (&json!(70), &json!(2))
+    );
+
+    let last = info(json!({ "agent": "fake", "page": 3 }));
+    // Only what goes on: the short lists and the rest were on the first page.
+    assert_eq!(last["options"].as_array().unwrap().len(), 1);
+    let values = last["options"][0]["values"].as_array().unwrap();
+    assert_eq!(values.len(), 20);
+    assert_eq!(
+        values[19],
+        json!({ "value": "voice-120", "description": "Speaks like number 120" })
+    );
+    assert!(last.get("next_page").is_none() && last.get("initialize").is_none());
+
+    let found = info(json!({ "search": "Number 12" }));
+    let values = json!(["voice-12", "voice-112", "voice-120"]);
+    assert_eq!(found["options"][0]["values"], values);
+    assert_eq!(info(json!({ "search": "nothing" }))["options"], json!([]));
+}
+
+#[test]
 fn a_session_keeps_its_context_and_options() {
     let mut client = Client::with_tasks();
     let options = json!({ "options": { "mode": "read-only", "model": "large" } });

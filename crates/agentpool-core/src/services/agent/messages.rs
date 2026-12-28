@@ -1244,6 +1244,7 @@ pub enum ConfigOptionKindUi {
 pub struct ConfigSelectOption {
     pub value: String,
     pub name: String,
+    pub description: Option<String>,
 }
 
 /// Exit information reported when an ACP v2 agent-owned terminal finishes.

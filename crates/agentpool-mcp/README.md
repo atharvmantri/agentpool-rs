@@ -21,6 +21,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 - **Everything about one agent.** `agent_info` with an `agent` adds that agent's whole answer to
   ACP's `initialize`: version, logins, capabilities and `_meta`. An ACP v1 agent's is shown in the
   form of v2.
+- **Long lists** come in pages of 50 values (`page`), and `search` finds values by words of their
+  ID, name or description, in one agent or in all: opencode alone has more than a thousand models.
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
   the prompt isn't sent.
 

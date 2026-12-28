@@ -1391,6 +1391,7 @@ pub(super) fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<C
                             .map(|item| ConfigSelectOption {
                                 value: item.value.to_string(),
                                 name: item.name,
+                                description: item.description,
                             })
                             .collect(),
                         SessionConfigSelectOptions::Grouped(groups) => groups
@@ -1403,6 +1404,7 @@ pub(super) fn convert_config_options(options: Vec<SessionConfigOption>) -> Vec<C
                                     .map(move |item| ConfigSelectOption {
                                         value: item.value.to_string(),
                                         name: format!("{group_name} / {}", item.name),
+                                        description: item.description,
                                     })
                             })
                             .collect(),
