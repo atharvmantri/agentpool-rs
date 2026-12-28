@@ -20,9 +20,9 @@ struct Client {
 }
 
 /// Next to the server's binary: `cargo test` builds the examples too.
-fn fake_agent() -> PathBuf {
+fn example(name: &str) -> PathBuf {
     let server = Path::new(env!("CARGO_BIN_EXE_agentpool-mcp"));
-    let name = format!("fake_agent{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     server.parent().unwrap().join("examples").join(name)
 }
 
@@ -30,15 +30,17 @@ impl Client {
     fn new(capabilities: Value) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let profiles = folder.path().join("agents.json");
-        let profile = |id: &str, command: PathBuf| {
+        let profile = |id: &str, command: PathBuf, args: &[&str]| {
             json!({
                 "id": id, "name": format!("The {id}"),
-                "source": { "type": "custom", "command": command },
+                "source": { "type": "custom", "command": command, "args": args },
             })
         };
         let agents = json!({ "agents": [
-            profile("fake", fake_agent()),
-            profile("broken", folder.path().join("missing")),
+            profile("fake", example("fake_agent"), &[]),
+            profile("v1", example("fake_v1_agent"), &[]),
+            profile("v1-echo", example("fake_v1_agent"), &["echo"]),
+            profile("broken", folder.path().join("missing"), &[]),
         ] });
         std::fs::write(&profiles, agents.to_string()).unwrap();
 
@@ -161,7 +163,7 @@ fn lists_models_modes_and_quota_and_says_what_is_broken() {
     let mut client = Client::with_tasks();
     let (text, _) = texts(&client.call("list_agents", json!({})));
     let list: Value = serde_json::from_str(&text).unwrap();
-    let [fake, broken] = list["agents"].as_array().unwrap().as_slice() else {
+    let [fake, v1, v1_echo, broken] = list["agents"].as_array().unwrap().as_slice() else {
         panic!("{list}");
     };
     assert_eq!(fake["id"], "fake");
@@ -169,6 +171,12 @@ fn lists_models_modes_and_quota_and_says_what_is_broken() {
         fake["options"][0],
         json!({ "id": "model", "name": "model", "default": "small", "values": ["small", "large"] })
     );
+    let options = json!([
+        { "id": "model", "name": "Model", "default": "small", "values": ["small", "large"] },
+        { "id": "mode", "name": "Mode", "default": "edit", "values": ["edit", "read-only"] },
+    ]);
+    assert_eq!(v1["options"], options, "{v1}");
+    assert_eq!(v1_echo["options"], options, "{v1_echo}");
     assert_eq!(fake["quota"][0]["meters"][0]["used_percent"], 42.0);
     assert_eq!(broken["id"], "broken");
     assert!(broken["unavailable"].is_string(), "{broken}");
@@ -321,4 +329,87 @@ fn a_cancelled_task_cancels_the_turn_and_leaves_the_session() {
         assert!(start.elapsed() < PATIENCE, "{answer}");
     };
     assert_eq!(answer, "still there? (prompt 3, small, edit)");
+}
+
+#[test]
+fn a_v1_agent_works_like_a_v2_agent() {
+    let mut client = Client::with_tasks();
+    client.call("list_agents", json!({}));
+    for agent in ["v1", "v1-echo"] {
+        let options = json!({ "mode": "read-only", "model": "large" });
+        let more = json!({ "agent": agent, "options": options });
+        let (answer, about) = client.finish("hello", more);
+        // The session that `list_agents` read the options from is deleted.
+        assert_eq!(answer, "hello (prompt 1, large, read-only, 1 open)");
+        assert_eq!(about, "session: session-2");
+        let more = json!({ "agent": agent, "session": "session-2" });
+        let (answer, _) = client.finish("again", more);
+        assert_eq!(answer, "again (prompt 2, large, read-only, 1 open)");
+    }
+}
+
+#[test]
+fn a_v1_agent_opens_an_earlier_session() {
+    let mut client = Client::with_tasks();
+    let (answer, _) = client.finish("hello", json!({ "agent": "v1", "session": "stored" }));
+    assert_eq!(answer, "hello (prompt 1, small, edit, 1 open)");
+    let task = client.start("hello", json!({ "agent": "v1", "session": "unknown" }));
+    let state = client.wait(&task);
+    assert_eq!(state["result"]["isError"], true, "{state}");
+}
+
+#[test]
+fn a_v1_agents_failed_prompt_is_an_error() {
+    let mut client = Client::with_tasks();
+    let task = client.start("fail", json!({ "agent": "v1" }));
+    let state = client.wait(&task);
+    assert_eq!(state["result"]["isError"], true, "{state}");
+    assert_eq!(
+        texts(&state["result"]).1,
+        "session: session-1\nstopped early: error: Internal error: out of quota"
+    );
+}
+
+#[test]
+fn a_v1_agents_permission_is_the_users_to_give() {
+    let mut client = Client::with_tasks();
+    for (action, content, outcome) in [
+        ("accept", json!({ "decision": "yes" }), "yes"),
+        ("decline", Value::Null, "no"),
+    ] {
+        let task = client.start("permission", json!({ "agent": "v1" }));
+        let state = client.wait(&task);
+        assert_eq!(state["status"], "input_required", "{state}");
+        let requests = state["inputRequests"].as_object().unwrap();
+        let (key, question) = requests.iter().next().unwrap();
+        let message = question["params"]["message"].as_str().unwrap();
+        assert_eq!(message, "The v1: Clean up\nrm -rf build");
+        let answer = json!({ key: { "action": action, "content": content } });
+        client.request(
+            "tasks/update",
+            json!({ "taskId": task, "inputResponses": answer }),
+        );
+        let state = client.wait(&task);
+        let expected = format!("permission: {outcome}");
+        assert_eq!(texts(&state["result"]).0, expected, "{state}");
+    }
+}
+
+#[test]
+fn cancelling_a_v1_agent_leaves_the_session() {
+    let mut client = Client::with_tasks();
+    let more = json!({ "agent": "v1", "session": "session-1" });
+    client.finish("hello", json!({ "agent": "v1" }));
+    for prompt in ["hang", "permission"] {
+        let task = client.start(prompt, more.clone());
+        if prompt == "permission" {
+            assert_eq!(client.wait(&task)["status"], "input_required");
+        }
+        client.request("tasks/cancel", json!({ "taskId": task }));
+        assert_eq!(client.wait(&task)["status"], "cancelled");
+        let start = Instant::now();
+        while client.finish("ready?", more.clone()).0.contains("busy") {
+            assert!(start.elapsed() < PATIENCE);
+        }
+    }
 }

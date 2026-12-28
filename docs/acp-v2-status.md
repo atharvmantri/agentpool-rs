@@ -53,6 +53,18 @@ Enabled in `crates/agentpool-core/Cargo.toml` on `agent-client-protocol 5.10.0`:
 
 ---
 
+## Agents That Only Speak ACP v1
+
+`V1Compat` (`client/v1_compat/`) wraps every transport and translates for agents that answer `initialize` with v1. v2 agents pass unchanged. What v1 does not have:
+
+- `session/rewind`, `tool_call/cancel`, `terminal/cancel` and skills in a prompt are refused, as is everything else the agent does not advertise.
+- One turn at a time: a prompt sent while a turn runs waits for its end.
+- Without `session/options`, the options come from a session that is opened for them, then closed and deleted if the agent can.
+- Without `session/load`, an earlier session goes on without showing its messages.
+- The client offers no file system and no terminals to the agent.
+
+---
+
 ## Remaining Unstable ACP v2 Extensions
 
 All 11 `unstable_*` ACP v2 extensions shipped in `agent-client-protocol 5.10.0` are implemented. Optional/niche extensions intentionally deferred: multimodal sub-capabilities (`image`/`audio`/`embedded_context`) on `PromptSuggestionsCapabilities` and raw `_`-prefixed vendor `ExtMethodRequest`/`ExtNotification` passthrough.

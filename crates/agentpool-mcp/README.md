@@ -1,8 +1,8 @@
 # agentpool-mcp
 
 An MCP server that lets one coding agent ask others: Claude Code asks Codex for a review, or the
-other way round. The others run over [ACP](https://agentclientprotocol.com) v2, in the profiles
-of the agentpool-rs app.
+other way round. The others run over [ACP](https://agentclientprotocol.com) (v2 or v1), in the
+profiles of the agentpool-rs app.
 
 | Tool | |
 |---|---|
@@ -44,7 +44,8 @@ file given with `--agents`:
 {
   "agents": [
     {"id": "codex", "name": "Codex", "source": {"type": "registry", "registry_id": "codex-acp"}},
-    {"id": "claude", "name": "Claude", "source": {"type": "custom", "command": "claude-agent-acp"}}
+    {"id": "claude", "name": "Claude", "source": {"type": "custom", "command": "claude-agent-acp"}},
+    {"id": "gemini", "name": "Gemini", "source": {"type": "custom", "command": "agy", "args": ["acp"]}}
   ]
 }
 ```
@@ -54,7 +55,8 @@ still running then ends too.
 
 ## Limits
 
-- ACP v2 only. Agents that still speak v1 are listed as `unavailable`.
+- ACP v1 lists models and modes only for a session, so `list_agents` opens one in an agent that
+  speaks v1 and closes and deletes it again. If the agent can't delete, it may stay in its list.
 - On MCP 2026-07-28, only clients with tasks can be asked. Without them the agent's permission
   requests are refused.
 - `claude -p` cancels a background task that asks something.

@@ -34,7 +34,7 @@ impl Question {
         if let Self::Permission(permission) = self
             && permission.command.is_none()
         {
-            let about = about_call(call);
+            let about = about_call(call, &permission.title);
             let description = permission.description.get_or_insert_default();
             if !about.is_empty() && !description.contains(&about) {
                 if !description.is_empty() {
@@ -193,8 +193,8 @@ fn permission_text(agent: &str, permission: &PendingPermission) -> String {
     text
 }
 
-/// The command, the changes or else the input of a tool call.
-fn about_call(call: &ToolCallEntry) -> String {
+/// The command, the changes or else the input of a tool call, without repeating the question's title.
+fn about_call(call: &ToolCallEntry, title: &str) -> String {
     let input: Option<Value> = call
         .raw_input
         .as_deref()
@@ -220,7 +220,7 @@ fn about_call(call: &ToolCallEntry) -> String {
         .iter()
         .map(|location| location.path.display().to_string())
         .collect();
-    let mut about = vec![call.title.clone()];
+    let mut about = vec![title.to_owned(), call.title.clone()];
     if let Some(command) = command {
         about.push(command);
     } else if !patches.is_empty() {
@@ -231,7 +231,7 @@ fn about_call(call: &ToolCallEntry) -> String {
         about.push(input.clone());
     }
     about.dedup();
-    let about = about.join("\n");
+    let about = about[1..].join("\n");
     let about = about.trim();
     match about.char_indices().nth(MAX_ABOUT) {
         Some((end, _)) => format!(

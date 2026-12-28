@@ -1,4 +1,5 @@
 //! ACP v2 client worker backed by `agent-client-protocol` (`unstable_protocol_v2`).
+//! Agents that only speak v1 are translated on the transport, in `v1_compat`.
 
 mod convert;
 #[cfg(test)]
@@ -8,6 +9,7 @@ mod remote;
 mod terminal_auth;
 #[cfg(test)]
 mod tests;
+mod v1_compat;
 
 use convert::{
     build_fork_session_request, build_new_session_request, build_resume_session_request,
@@ -17,6 +19,7 @@ use convert::{
     handle_session_update, llm_protocol_to_wire, permission_subject, register_announced_subagents,
 };
 pub use terminal_auth::spawn_terminal_auth;
+use v1_compat::V1Compat;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1394,7 +1397,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
             },
             agent_client_protocol::on_receive_request!(),
         )
-        .connect_with(transport, move |connection: ConnectionTo<Agent>| async move {
+        .connect_with(V1Compat(transport), move |connection: ConnectionTo<Agent>| async move {
             // 1. ACP v2 Handshake (advertising terminal auth, form/url elicitation, prompt suggestions, agent skills)
             let init_req = InitializeRequest::new(
                 ProtocolVersion::V2,
@@ -1474,7 +1477,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
             };
             let InitializeOutcome::Initialized(init_resp) = init_outcome else {
                 return Err(agent_client_protocol::Error::invalid_params()
-                    .data("agent does not support ACP protocol v2"));
+                    .data("agent supports neither ACP v2 nor v1"));
             };
 
             let Some(session_caps) = init_resp.capabilities.session.as_ref() else {

@@ -2,7 +2,8 @@
 
 A native desktop chat client for agents that speak **ACP v2** (Agent Client Protocol): local
 commands such as `agentpool serve-acp`, `claude-agent-acp` or `codex-acp`, agents from the ACP
-Registry, and remote servers over WebSocket or HTTP. Written in Rust, for Linux, macOS and Windows.
+Registry, and remote servers over WebSocket or HTTP. Agents that only speak ACP v1 work too, with
+[fewer functions](acp-coverage.md). Written in Rust, for Linux, macOS and Windows.
 
 ![The workspace: sessions on the left, a transcript with code, diff and terminal](https://raw.githubusercontent.com/phil65/agentpool-rs/main/assets/screenshots/agentpool-rs-dark.png#only-dark)
 ![The workspace: sessions on the left, a transcript with code, diff and terminal](https://raw.githubusercontent.com/phil65/agentpool-rs/main/assets/screenshots/agentpool-rs-light.png#only-light)
