@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentpool_core::services::agent::{
-    AgentProfile, AgentProfileStore, AgentSource, ConfigOptionKindUi, ConfigOptionUi,
-    ConfigSelectOption, PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi,
-    QuotaPoolUi,
+    AgentProfile, AgentProfileStore, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
+    ConfigOptionUi, ConfigSelectOption, PromptCapabilitiesInfo, QuotaMeterStatusUi, QuotaMeterUi,
+    QuotaPoolStateUi, QuotaPoolUi,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
+use models_dev::{Catalog, Model};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::*;
 use rmcp::service::{Peer, RequestContext, RoleServer};
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::agent::{Agent, Answer, Prompt, User, category_name};
+use crate::models::{self, Models};
 use crate::questions::Question;
 
 const AGENT_INFO: &str = "agent_info";
@@ -43,11 +45,13 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
 #[serde(deny_unknown_fields)]
 struct AgentInfo {
     /// Leave it out to see which agents there are. With it (ID or name): only this one, with the
-    /// descriptions of its option values and all it says of itself: version, logins, capabilities
-    /// and extensions (`_meta`).
+    /// descriptions of its option values, what is known of its models (content they accept,
+    /// context, API prices) and all it says of itself: version, logins, capabilities and
+    /// extensions (`_meta`).
     agent: Option<String>,
-    /// Only the option values that have all these words in their ID, name or description,
-    /// e.g. "deepseek free". Also without `agent`, to see who has a model.
+    /// Only the option values that have all these words in their ID, name, description or the
+    /// content they accept, e.g. "deepseek free" or "gemini video". Also without `agent`, to see
+    /// who has a model.
     search: Option<String>,
     /// Long lists come in pages, from 1. An agent with more values says its `next_page`.
     page: Option<usize>,
@@ -58,8 +62,10 @@ struct AgentInfo {
 struct Selection {
     words: Vec<String>,
     page: usize,
-    /// With the descriptions, for one agent.
-    described: bool,
+    /// With all that is known of each value: for one agent, or what was searched for.
+    detailed: bool,
+    /// Only for the details.
+    catalog: Option<Arc<Catalog>>,
 }
 
 impl Selection {
@@ -68,9 +74,24 @@ impl Selection {
         self.words.is_empty() && self.page == 0
     }
 
-    fn has(&self, choice: &ConfigSelectOption) -> bool {
-        let description = choice.description.as_deref().unwrap_or_default();
-        let text = format!("{} {} {description}", choice.value, choice.name).to_lowercase();
+    /// What the catalog knows of a value of `option`.
+    fn model(&self, option: &ConfigOptionUi, choice: &ConfigSelectOption) -> Option<&Model> {
+        let catalog = self.catalog.as_deref()?;
+        let is_model = option.category == ConfigCategoryUi::Model;
+        is_model.then(|| models::find(catalog, &choice.value, &choice.name))?
+    }
+
+    fn has(&self, choice: &ConfigSelectOption, model: Option<&Model>) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let mut text = vec![choice.value.clone(), choice.name.clone()];
+        text.extend(choice.description.clone());
+        if let Some(model) = model {
+            text.extend(models::accepts(model));
+            text.extend(model.description.clone());
+        }
+        let text = text.join(" ").to_lowercase();
         self.words.iter().all(|word| text.contains(word))
     }
 }
@@ -96,6 +117,7 @@ struct AskAgent {
 pub struct Agents {
     profiles: PathBuf,
     running: Mutex<HashMap<String, Arc<Agent>>>,
+    models: Models,
 }
 
 impl Agents {
@@ -103,6 +125,7 @@ impl Agents {
         Self {
             profiles,
             running: Mutex::default(),
+            models: Models::default(),
         }
     }
 
@@ -157,11 +180,7 @@ impl Agents {
     async fn list(&self, request: AgentInfo) -> Result<Value> {
         let only = request.agent.as_deref();
         let search = request.search.unwrap_or_default().to_lowercase();
-        let selection = Selection {
-            words: search.split_whitespace().map(str::to_owned).collect(),
-            page: request.page.unwrap_or(1).saturating_sub(1),
-            described: only.is_some(),
-        };
+        let detailed = only.is_some() || !search.trim().is_empty();
         let profiles = match only {
             Some(agent) => vec![self.find(agent)?],
             None => self.profiles(),
@@ -172,6 +191,17 @@ impl Agents {
                 self.profiles.display()
             );
         }
+        let catalog = if detailed {
+            self.models.catalog().await
+        } else {
+            None
+        };
+        let selection = Selection {
+            words: search.split_whitespace().map(str::to_owned).collect(),
+            page: request.page.unwrap_or(1).saturating_sub(1),
+            detailed,
+            catalog,
+        };
         let cwd = std::env::current_dir().context("no working directory")?;
         let mut described = tokio::task::JoinSet::new();
         let count = profiles.len();
@@ -190,7 +220,7 @@ impl Agents {
                 }
                 // Also of an agent that is not logged in.
                 if let Some(Value::Object(mut description)) = description
-                    && selection.described
+                    && selection.detailed
                     && selection.is_all()
                 {
                     // It is v2's form in any case, not what the agent speaks.
@@ -280,11 +310,14 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
             options,
         } => {
             entry["default"] = json!(current_value);
-            let found: Vec<_> = options.iter().filter(|o| selection.has(o)).collect();
+            let found = options.iter().map(|o| (o, selection.model(option, o)));
+            let found: Vec<_> = found
+                .filter(|(choice, model)| selection.has(choice, *model))
+                .collect();
             let start = selection.page.saturating_mul(PAGE_SIZE);
             let page = found.iter().skip(start).take(PAGE_SIZE);
             let page: Vec<Value> = page
-                .map(|choice| describe_choice(choice, selection.described))
+                .map(|(choice, model)| describe_choice(choice, *model, selection.detailed))
                 .collect();
             if page.is_empty() && !selection.is_all() {
                 return None;
@@ -300,17 +333,24 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
 }
 
 /// Only the value itself, if there is no more to say.
-fn describe_choice(choice: &ConfigSelectOption, described: bool) -> Value {
+fn describe_choice(choice: &ConfigSelectOption, model: Option<&Model>, detailed: bool) -> Value {
     let mut entry = json!({ "value": choice.value });
     if says_more(&choice.name, &choice.value) {
         entry["name"] = json!(choice.name);
     }
-    if let Some(description) = choice.description.as_deref().filter(|_| described) {
+    let known = model.and_then(|model| model.description.as_ref());
+    let description = choice.description.as_ref().or(known);
+    if let Some(description) = description.filter(|_| detailed) {
         let mut short: String = description.chars().take(MAX_DESCRIPTION).collect();
         if short.len() < description.len() {
             short.push('…');
         }
         entry["description"] = json!(short);
+    }
+    if let (Some(entry), Some(Value::Object(about))) =
+        (entry.as_object_mut(), model.map(models::describe))
+    {
+        entry.extend(about);
     }
     if entry.as_object().is_some_and(|entry| entry.len() == 1) {
         return json!(choice.value);

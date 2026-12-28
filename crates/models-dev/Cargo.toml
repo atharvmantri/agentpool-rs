@@ -1,0 +1,24 @@
+[package]
+name = "models-dev"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "The models.dev catalog in Rust: what AI models take, how much context they have and what they cost"
+license = "MIT"
+repository = "https://github.com/phil65/agentpool-rs"
+readme = "README.md"
+keywords = ["models-dev", "llm", "ai", "pricing", "catalog"]
+categories = ["api-bindings", "development-tools"]
+
+[features]
+default = ["client"]
+# Loading the catalog over HTTP, with a copy on disk.
+client = ["dep:ureq"]
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ureq = { version = "3", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

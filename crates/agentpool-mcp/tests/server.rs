@@ -43,10 +43,24 @@ impl Client {
             profile("broken", folder.path().join("missing"), &[]),
         ] });
         std::fs::write(&profiles, agents.to_string()).unwrap();
+        // A recent copy of the model catalog, so that no test needs the network.
+        let models = folder.path().join("agentpool-rs/models");
+        std::fs::create_dir_all(&models).unwrap();
+        let catalog = json!({ "maker": { "id": "maker", "name": "Maker", "models": { "large": {
+            "id": "large", "name": "Large", "canonical_model_id": "maker/large",
+            "description": "Sees everything", "modalities": { "input": ["text", "video"] },
+            "limit": { "context": 1000 }, "cost": {
+                "input": 3, "output": 15.5,
+                "tiers": [{ "tier": { "type": "context", "size": 500 }, "input": 6, "output": 20 }],
+            },
+        } } } });
+        std::fs::write(models.join("models-dev.txt"), format!("\n{catalog}")).unwrap();
 
         let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"))
             .arg("--agents")
             .arg(&profiles)
+            .env("XDG_CACHE_HOME", folder.path())
+            .env("LOCALAPPDATA", folder.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -225,9 +239,30 @@ fn long_lists_come_in_pages_and_can_be_searched() {
     assert!(last.get("next_page").is_none() && last.get("initialize").is_none());
 
     let found = info(json!({ "search": "Number 12" }));
-    let values = json!(["voice-12", "voice-112", "voice-120"]);
-    assert_eq!(found["options"][0]["values"], values);
+    let values = found["options"][0]["values"].as_array().unwrap();
+    let values: Vec<_> = values.iter().map(|found| &found["value"]).collect();
+    assert_eq!(values, ["voice-12", "voice-112", "voice-120"]);
     assert_eq!(info(json!({ "search": "nothing" }))["options"], json!([]));
+}
+
+#[test]
+fn models_are_described_with_what_the_catalog_knows() {
+    let mut client = Client::with_tasks();
+    let mut models = |arguments: Value| {
+        let (text, _) = texts(&client.call("agent_info", arguments));
+        let list: Value = serde_json::from_str(&text).unwrap();
+        list["agents"][0]["options"][0]["values"].clone()
+    };
+    let large = json!({
+        "value": "large", "description": "Sees everything", "accepts": ["text", "video"],
+        "context": 1000, "api_usd_per_mtok": {
+            "input": 3.0, "output": 15.5,
+            "long_context": [{ "over_tokens": 500, "input": 6.0, "output": 20.0 }],
+        },
+    });
+    assert_eq!(models(json!({ "agent": "fake" })), json!(["small", large]));
+    assert_eq!(models(json!({ "search": "video" })), json!([large]));
+    assert_eq!(models(json!({})), json!(["small", "large"]));
 }
 
 #[test]

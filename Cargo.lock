@@ -129,6 +129,7 @@ dependencies = [
  "agentpool-core",
  "anyhow",
  "async-channel",
+ "models-dev",
  "rmcp",
  "schemars 1.2.3",
  "serde",
@@ -2230,6 +2231,16 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "models-dev"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 # Project Specification & Architecture
 
-> **Workspace:** `agentpool-rs` (Rune desktop shell) · `agentpool-core` · `excalidraw-core` · `mcp-registry` · **License:** MIT
+> **Workspace:** `agentpool-rs` (Rune desktop shell) · `agentpool-core` · `excalidraw-core` · `mcp-registry` · `models-dev` · **License:** MIT
 > **Stack:** Rust (Edition 2024) · Rune (`rune`, `rune-kit`, `rune-theme-opencode`) · `agent-client-protocol 5.10` (ACP v2) · `shlens 0.3`
 
 ---
@@ -13,7 +13,7 @@
 1. **Compile-Time Headless Core / UI Separation:** All ACP v2 networking, MCP bridges, conversation/session state machines, keyring secrets, settings, persistence, and workspace helpers live in `crates/agentpool-core/` with **zero GUI toolkit dependencies** (`#![forbid(unsafe_code)]` in the desktop shell). Alternative frontends (CLI, TUI, web) build directly on `agentpool-core`.
 2. **Feature-Gated Core SDK:** `agentpool-core` ships batteries-included by default (`remote`, `keyring`, `registry`, `speech`), while `--no-default-features` drops `tokio`, `reqwest`, `ureq`, `keyring`/`zbus`, and archive crates for lean stdio consumers (demonstrated by `crates/agentpool-core/examples/headless_cli.rs`).
 3. **ACP v2 Native Semantics:** State transitions mirror ACP v2 directly — asynchronous `session/prompt` acceptance + `session/update` streaming, `MaybeUndefined` three-way patches, `ReplayFrom::Start` session resume, dynamic session config options, structured elicitations, execution plans, quotas, and context compaction.
-4. **Standalone Reusable Workspace Crates:** `mcp-registry` and `excalidraw-core` live as self-contained crates with zero dependency on Rune or `agentpool-core`.
+4. **Standalone Reusable Workspace Crates:** `mcp-registry`, `models-dev` and `excalidraw-core` live as self-contained crates with zero dependency on Rune or `agentpool-core`.
 
 ---
 
@@ -63,6 +63,7 @@ flowchart LR
 | **Headless Thread & Workspace** | `crates/agentpool-core/src/thread/`, `workspace.rs`, `events.rs`, `delegation.rs`, `activity.rs`, `shell.rs`, `secrets.rs`, `settings.rs`, `persistence.rs`, `notifications.rs`, `speech.rs` | Yes | `HeadlessConnection`, `AcpThread` with O(1) entry & tail revision tracking, incremental `RowProjectionCache` & `OutlineCache`, `vt100`-backed `TerminalBuffer`, `SessionListState`, `MessageQueue`, `PromptHistory`, `@file` scanner, local `SKILL.md` scanner, transcript search/export, `DebugLog`, `shlens` shell flow analysis, `SecretsWorker` + platform keyring, and event coalescing |
 | **Excalidraw Core** | `crates/excalidraw-core/` | Yes | Excalidraw scene model, `.excalidraw` JSON format, Mermaid flowchart converter, roughjs-style path renderer, and optional `export` (SVG/PNG via `resvg`) |
 | **MCP Registry SDK** | `crates/mcp-registry/` | Yes | Typed `2025-12-11` Official MCP Registry models, runtime-agnostic `v0.1` `ureq` client (optional `client` feature), and launch/template-variable resolver |
+| **models.dev Catalog** | `crates/models-dev/` | Yes | Typed models.dev catalog (modalities, limits, prices), lookup by ID or name, and a runtime-agnostic `ureq` client with a copy on disk (optional `client` feature). |
 | **Rune Application State & Bridge** | `src/state/{mod,session_state,connections,sessions,events,delegation,modals}.rs`, `src/worker.rs`, `src/secrets.rs`, `src/speech.rs` | No | Plain-Rust `AppState` mutated synchronously on Rune frames, `smol` background executor bridging ACP workers with chunk coalescing and a bounded UI inbox, off-thread `SecretsWorker` wiring, synchronous settings flush on exit, and `cpal` voice capture |
 | **Rune UI Views** | `src/ui/` (`mod.rs`, `timeline/{mod,tools,shell,terminal}.rs`, `row_height.rs`, `transcript.rs`, `session_rail.rs`, `turn_strip.rs`, `composer.rs`, `sidebar.rs`, `inspector.rs`, `activity.rs`, `sketch.rs`, `overlays.rs`, `modals/{mod,picker,palette,agents,setup,settings,providers,skills}.rs`, `mcp_registry.rs`, `status_bar.rs`) | No | `SplitView` shell, virtualized transcript & debug log (`El::virtual_rows` with conservative lower-bound estimates), `rune-kit` Markdown + LaTeX math + native `rune-mermaid`, inline Excalidraw canvas, `shlens` hover cards, per-row memoized sidebar, Activity graph, FileTree, GitChanges, CodeView, and built-in headless `--snap` demo scenes (`src/demo.rs`) |
 

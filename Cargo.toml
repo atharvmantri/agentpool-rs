@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/agentpool-core", "crates/agentpool-mcp", "crates/excalidraw-core", "crates/mcp-registry"]
+members = [".", "crates/agentpool-core", "crates/agentpool-mcp", "crates/excalidraw-core", "crates/mcp-registry", "crates/models-dev"]
 resolver = "3"
 
 [package]
@@ -47,6 +47,8 @@ debug = false
 [profile.dev.package.agentpool-core]
 opt-level = 2
 [profile.dev.package.excalidraw-core]
+opt-level = 2
+[profile.dev.package.models-dev]
 opt-level = 2
 [profile.dev.package.mcp-registry]
 opt-level = 2

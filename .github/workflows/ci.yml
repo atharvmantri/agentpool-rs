@@ -59,13 +59,16 @@ jobs:
           cargo clippy -p agentpool-core --no-default-features --all-targets -- -D warnings
           cargo test -p agentpool-core --no-default-features
 
-      - name: Verify mcp-registry models-only build
-        run: cargo check -p mcp-registry --no-default-features
+      - name: Verify mcp-registry and models-dev without their clients
+        run: |
+          cargo check -p mcp-registry --no-default-features
+          cargo check -p models-dev --no-default-features
 
       - name: Verify Cargo package manifests & rustdoc
         run: |
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mcp-registry -p excalidraw-core -p agentpool-core
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mcp-registry -p models-dev -p excalidraw-core -p agentpool-core
           cargo package -p mcp-registry --list --allow-dirty
+          cargo package -p models-dev --list --allow-dirty
           cargo package -p excalidraw-core --list --allow-dirty
           cargo package -p agentpool-core --list --allow-dirty
 

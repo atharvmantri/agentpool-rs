@@ -21,6 +21,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 - **Everything about one agent.** `agent_info` with an `agent` adds that agent's whole answer to
   ACP's `initialize`: version, logins, capabilities and `_meta`. An ACP v1 agent's is shown in the
   form of v2.
+- **Models.** With an `agent` or a `search`, each model has the content it accepts, its context, API
+  prices, knowledge cutoff and release date. `search` finds these too: "gemini video".
 - **Long lists** come in pages of 50 values (`page`), and `search` finds values by words of their
   ID, name or description, in one agent or in all: opencode alone has more than a thousand models.
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
@@ -64,8 +66,11 @@ still running then ends too.
   speaks v1 and closes and deletes it again. If the agent can't delete, it may stay in its list.
 - On MCP 2026-07-28, only clients with tasks can be asked. Without them the agent's permission
   requests are refused.
-- `accepts` in `agent_info` is what the agent says of itself. ACP tells it neither for each model
-  nor for video, and `ask_agent` only sends text so far.
+- An agent's `accepts` is what it says of itself. A model's is what the model can do: the agent may
+  still not pass it on, and ACP has no content type for video. `ask_agent` only sends text so far.
+- Agents say little about their models. The rest comes from [models.dev](https://models.dev), asked
+  for at most once a day (without a network it is missing), and is not known for every model. Its
+  prices are those of the API, not of a subscription.
 - `claude -p` cancels a background task that asks something.
 - `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. To use the subscription, give the
   profile's `source` an `"env": {"ANTHROPIC_API_KEY": ""}`.
