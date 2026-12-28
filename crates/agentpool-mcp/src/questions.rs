@@ -54,6 +54,14 @@ impl Question {
         }
     }
 
+    /// What it says, with who asks.
+    pub fn message(&self, agent: &str) -> String {
+        match self {
+            Self::Permission(permission) => permission_text(agent, permission),
+            Self::Elicitation(elicitation) => format!("{agent}: {}", elicitation.message),
+        }
+    }
+
     /// The parameters of the `elicitation/create` request that asks `agent`'s question.
     pub fn params(&self, agent: &str) -> Value {
         match self {
@@ -64,13 +72,13 @@ impl Question {
                     .map(|option| json!({ "const": option.option_id, "title": option.name }))
                     .collect();
                 form(
-                    permission_text(agent, permission),
+                    self.message(agent),
                     json!({ DECISION: { "type": "string", "title": "Decision", "oneOf": choices } }),
                     &[DECISION],
                 )
             }
             Self::Elicitation(elicitation) => {
-                let message = format!("{agent}: {}", elicitation.message);
+                let message = self.message(agent);
                 match &elicitation.mode {
                     ElicitationModeUi::Url {
                         url,

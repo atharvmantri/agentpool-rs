@@ -1,0 +1,912 @@
+//! Programs in JavaScript that run on the server, prompt its agents, wait and decide. They belong to
+//! the server: a client starts one or waits for one, and can be gone meanwhile.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use chrono::{DateTime, Local, SecondsFormat};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
+use psychoscript::{
+    CompileOptions, CompiledModule, Diagnostic, DiagnosticKind, Extension, HostError, HostFunction,
+    HostValue, Limits, Outcome, Program, ProgramOptions, Runtime,
+};
+use rmcp::handler::server::common::schema_for_type;
+use rmcp::model::{CallToolResult, ContentBlock, Tool};
+use rmcp::schemars;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{oneshot, watch};
+use tokio::task::AbortHandle;
+
+use crate::agent::User;
+use crate::prompts::{Caller, start_of};
+use crate::questions::Question;
+use crate::server::Agents;
+
+pub const RUN_SCRIPT: &str = "run_script";
+
+/// More of a result is not shown; a script can get all of it.
+const SHOWN_BYTES: usize = 40_000;
+/// The last lines of a log are kept.
+const LOG_BYTES: usize = 16_000;
+const LOG_LINE_BYTES: usize = 4_000;
+/// What a program may keep in memory, so that a mistake in one does not end the server, and what it
+/// may return.
+const HEAP_BYTES: u64 = 256 << 20;
+const RESULT_BYTES: usize = 16 << 20;
+/// Ended scripts are kept for a day, unless there are too many or their results get too large.
+const KEPT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
+const KEPT_SCRIPTS: usize = 200;
+const KEPT_BYTES: usize = 64 << 20;
+/// How long the end of the server waits for its scripts.
+const END_LIMIT: Duration = Duration::from_secs(5);
+/// So many failed calls are remembered with the place they were made at.
+const FAILED_CALLS: usize = 100;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunScript {
+    /// The program.
+    code: Option<String>,
+    /// Any JSON, in the program as `args`.
+    args: Option<Value>,
+    /// The folder agents work in if an `ask` has no `cwd`, as an absolute path; in the program as
+    /// `cwd`. Without: your own.
+    cwd: Option<PathBuf>,
+    /// Instead of the above: a script that is there already, from `running_prompts`. Waits for its
+    /// end and returns its result, and its agents can ask your user.
+    id: Option<String>,
+}
+
+pub fn tool() -> Tool {
+    Tool::new(
+        RUN_SCRIPT,
+        "Run a JavaScript program (types are allowed) that prompts agents, waits, decides and goes \
+         on. It costs no tokens while it waits, and only what it returns comes back to you. Runs in \
+         the background if the client supports tasks. Top-level `await` and `return` work. It has \
+         no files, network or shell of its own: agents do that work.\n\n\
+         ask({agent | pick, prompt, cwd?, session?, schema?, worktree?, files?, options?, meta?}): \
+         the parameters of the tool `ask_agent`. Gives {agent, session, text, value?: the answer \
+         after the `schema`, worktree?: {folder, commits?, diff?, removed?}, picked?, \
+         stopped_early?}, and throws an Error if it fails. With `pick.count`: {answers: [one of \
+         these each, with `error` if it failed], about?}. Pass a `session` back to go on in it.\n\
+         agents({agent?, search?, pick?, limit?}): the result of `agent_info`, as an object.\n\
+         sessions({text?, folder?, since?, jq?, ...}): the result of `past_sessions`, as an object.\n\
+         result(id): what another script has returned.\n\
+         sleep(ms). console.log(...): the last lines come with the result. args, cwd, and script: \
+         its own ID.\n\n\
+         All of them but console.log give promises. Prompts that still run when the program ends \
+         are cancelled, so await what you need.\n\n\
+         Two opinions, and a third if they differ:\n\
+         const schema = {type: \"object\", properties: {ok: {type: \"boolean\"}, why: {type: \
+         \"string\"}}, required: [\"ok\", \"why\"]}\n\
+         const prompt = \"Review the last commit for bugs.\"\n\
+         const both = await Promise.all([\"codex\", \"claude\"].map(agent => ask({agent, prompt, \
+         schema})))\n\
+         if (both[0].value.ok === both[1].value.ok) return both.map(it => it.value)\n\
+         return (await ask({agent: \"gemini\", prompt: `Settle this: ${JSON.stringify(both.map(it \
+         => it.value))}`})).text\n\n\
+         A script belongs to the server: with `agentpool-mcp serve` it goes on when its client is \
+         gone, without it it ends with the client. Cancelling the task ends it, and so does \
+         `cancel_prompt`. `running_prompts` lists the scripts, also those that have ended in the \
+         last day; `id` gets the result of one. If an agent asks something and no client is there, \
+         the question waits until one calls this with the `id`.",
+        schema_for_type::<RunScript>(),
+    )
+}
+
+/// The scripts of a server, oldest first.
+#[derive(Default)]
+pub struct Scripts(Mutex<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    scripts: Vec<Arc<Script>>,
+    /// The server ends: no more are started.
+    is_over: bool,
+}
+
+impl Kept {
+    /// Forget the oldest results that are too old or too much.
+    fn tidy(&mut self) {
+        let (mut count, mut bytes) = (0, 0);
+        // The newest ones stay.
+        let mut keep: Vec<bool> = Vec::new();
+        for script in self.scripts.iter().rev() {
+            let state = script.lock();
+            keep.push(state.end.as_ref().is_none_or(|end| {
+                count += 1;
+                bytes += end.bytes;
+                end.at.elapsed() < KEPT_TIME && count <= KEPT_SCRIPTS && bytes <= KEPT_BYTES
+            }));
+        }
+        let mut keep = keep.into_iter().rev();
+        self.scripts.retain(|_| keep.next().unwrap_or(true));
+    }
+}
+
+impl Scripts {
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock().expect("scripts")
+    }
+
+    fn add(&self, script: &Arc<Script>) -> Result<()> {
+        let mut kept = self.lock();
+        if kept.is_over {
+            bail!("The server is ending.");
+        }
+        kept.tidy();
+        kept.scripts.push(Arc::clone(script));
+        Ok(())
+    }
+
+    pub fn find(&self, id: &str) -> Result<Arc<Script>> {
+        let mut kept = self.lock();
+        kept.tidy();
+        let found = kept.scripts.iter().find(|script| script.id == id.trim());
+        found.cloned().with_context(|| {
+            format!(
+                "There is no script `{id}`, see `running_prompts`. Results are kept for a day, \
+                 and not after the server has ended."
+            )
+        })
+    }
+
+    /// Those that run and those that have ended.
+    pub fn describe(&self) -> Vec<Value> {
+        let mut kept = self.lock();
+        kept.tidy();
+        kept.scripts
+            .iter()
+            .map(|script| script.describe())
+            .collect()
+    }
+
+    /// Cancel all and wait until they have ended.
+    pub async fn shut_down(&self) {
+        let scripts = {
+            let mut kept = self.lock();
+            kept.is_over = true;
+            kept.scripts.clone()
+        };
+        scripts.iter().for_each(|script| script.cancel());
+        let ended = futures_util::future::join_all(scripts.iter().map(|script| script.ended()));
+        let _ = tokio::time::timeout(END_LIMIT, ended).await;
+    }
+}
+
+/// The script a call is about, and whether the call has started it.
+pub fn open(
+    agents: &Arc<Agents>,
+    request: RunScript,
+    client: Option<String>,
+    folder: Option<PathBuf>,
+) -> Result<(Arc<Script>, bool)> {
+    let RunScript {
+        code,
+        args,
+        cwd,
+        id,
+    } = request;
+    match (code, id) {
+        (Some(code), None) => {
+            if cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+                bail!("`cwd` has to be an absolute path.");
+            }
+            let script = start(agents, code, args, client, cwd.or(folder))?;
+            Ok((script, true))
+        }
+        (None, Some(id)) => {
+            if args.is_some() || cwd.is_some() {
+                bail!("`args` and `cwd` are for a new script: leave them out with an `id`.");
+            }
+            Ok((agents.scripts().find(&id)?, false))
+        }
+        _ => bail!("Give either the `code` of a new script or the `id` of one that is there."),
+    }
+}
+
+/// Start a program. An error if it can't be read as one.
+fn start(
+    agents: &Arc<Agents>,
+    code: String,
+    args: Option<Value>,
+    client: Option<String>,
+    cwd: Option<PathBuf>,
+) -> Result<Arc<Script>> {
+    let script = Arc::new(Script::new(code, client, cwd));
+    let runtime = script.runtime(agents);
+    let options = CompileOptions::new().typescript(true);
+    let compiled = runtime.compile_with(&script.code, &options);
+    let compiled = compiled.map_err(|error| anyhow!("{}", script.explain(&error)))?;
+    let options = ProgramOptions::new().typescript(true).bindings([
+        ("args", args.unwrap_or_default()),
+        ("cwd", json!(script.cwd)),
+        ("script", json!(script.id)),
+    ]);
+    let program = runtime.program(&compiled, &options);
+    agents.scripts().add(&script)?;
+    run(program, &script)?;
+    Ok(script)
+}
+
+/// See to the end of `script`, on a thread of its own: most of what a program computes the engine does
+/// elsewhere, but one step of it can take very long (a match of a regular expression), and nothing can
+/// stop that.
+fn run(program: Program, script: &Arc<Script>) -> Result<()> {
+    let runtime = tokio::runtime::Handle::current();
+    let thread = std::thread::Builder::new().name(script.id.clone());
+    // Also if the engine panics, or there is no thread.
+    let own = EndsAnyway(Arc::clone(script));
+    thread.spawn(move || {
+        let EndsAnyway(script) = &own;
+        let _runtime = runtime.enter();
+        let outcome = runtime.block_on(async {
+            let mut cancelled = script.cancelled.subscribe();
+            tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => None,
+                outcome = program.run_async() => outcome.ok(),
+            }
+        });
+        match outcome {
+            Some(outcome) => script.end_with(&outcome),
+            None => script.end_cancelled(),
+        }
+    })?;
+    let script = Arc::clone(script);
+    tokio::spawn(async move {
+        // Nobody waits for the thread.
+        let mut cancelled = script.cancelled.subscribe();
+        tokio::select! {
+            () = script.ended() => {}
+            _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                script.end_cancelled();
+            }
+        }
+    });
+    Ok(())
+}
+
+struct EndsAnyway(Arc<Script>);
+
+impl Drop for EndsAnyway {
+    fn drop(&mut self) {
+        self.0
+            .end(How::Failed, Err("The script engine has crashed.".into()));
+    }
+}
+
+/// The functions that are written in JavaScript themselves.
+struct Prelude;
+
+impl Extension for Prelude {
+    fn boot_modules(&self) -> Vec<CompiledModule> {
+        static MODULE: LazyLock<CompiledModule> = LazyLock::new(|| {
+            let module = Runtime::make().compile_module(include_str!("scripts.js"), PRELUDE);
+            module.expect("scripts.js")
+        });
+        vec![MODULE.clone()]
+    }
+}
+
+/// What stack traces call the prelude and the program.
+const PRELUDE: &str = "agentpool";
+const PROGRAM: &str = "<program>";
+
+pub struct Script {
+    id: String,
+    code: String,
+    client: Option<String>,
+    cwd: Option<PathBuf>,
+    since: DateTime<Local>,
+    started: Instant,
+    cancelled: watch::Sender<bool>,
+    state: Mutex<State>,
+    /// For those who wait for its end or its questions.
+    changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct State {
+    /// For the IDs of what is below.
+    count: u64,
+    waits: BTreeMap<u64, String>,
+    /// The prompts that run, by what they wait as.
+    prompts: BTreeMap<u64, AbortHandle>,
+    questions: BTreeMap<u64, Open>,
+    log: Log,
+    /// The last thing that happened.
+    news: String,
+    /// Messages of errors, and where in the program the call was.
+    failed: VecDeque<(String, String)>,
+    end: Option<End>,
+}
+
+/// A question that only a client can answer.
+struct Open {
+    agent: String,
+    question: Question,
+    answer: oneshot::Sender<Value>,
+}
+
+struct End {
+    at: Instant,
+    time: DateTime<Local>,
+    how: How,
+    result: Result<Value, String>,
+    bytes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    Finished,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Default)]
+struct Log {
+    lines: VecDeque<String>,
+    bytes: usize,
+    left_out: usize,
+}
+
+impl Log {
+    fn add(&mut self, line: &str) {
+        let line = cut(line, LOG_LINE_BYTES);
+        self.bytes += line.len();
+        self.lines.push_back(line);
+        while self.bytes > LOG_BYTES {
+            let Some(oldest) = self.lines.pop_front() else {
+                break;
+            };
+            self.bytes -= oldest.len();
+            self.left_out += 1;
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut lines: Vec<String> = self.lines.iter().cloned().collect();
+        if self.left_out > 0 {
+            lines.insert(0, format!("[{} earlier lines are left out]", self.left_out));
+        }
+        lines.join("\n")
+    }
+}
+
+fn cut(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_owned();
+    }
+    let start = &text[..text.floor_char_boundary(bytes)];
+    format!("{start}\n[cut off here: {} bytes in all]", text.len())
+}
+
+/// Something a script waits for, while it does.
+struct Waits<'a> {
+    script: &'a Script,
+    id: u64,
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.script.lock().waits.remove(&self.id);
+    }
+}
+
+/// A prompt of a script. Dropped before it is over, it is cancelled.
+struct RunningPrompt<'a> {
+    waits: Waits<'a>,
+    label: String,
+}
+
+impl Drop for RunningPrompt<'_> {
+    fn drop(&mut self) {
+        let mut state = self.waits.script.lock();
+        if let Some(prompt) = state.prompts.remove(&self.waits.id)
+            && !prompt.is_finished()
+        {
+            prompt.abort();
+            let line = format!("Still running at the end, so cancelled: {}", self.label);
+            state.log.add(&line);
+        }
+    }
+}
+
+impl Script {
+    fn new(code: String, client: Option<String>, cwd: Option<PathBuf>) -> Self {
+        // Not a number: after a restart of the server it would be that of another script.
+        let random = RandomState::new().build_hasher().finish();
+        Self {
+            id: format!("script-{:08x}", random >> 32),
+            code,
+            client,
+            cwd,
+            since: Local::now(),
+            started: Instant::now(),
+            cancelled: watch::Sender::new(false),
+            state: Mutex::default(),
+            changed: watch::Sender::new(()),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("script")
+    }
+
+    /// What the program can reach.
+    fn runtime(self: &Arc<Self>, agents: &Arc<Agents>) -> Runtime {
+        let limits = Limits {
+            max_heap_bytes: Some(HEAP_BYTES),
+            max_result_bytes: Some(RESULT_BYTES),
+            ..Limits::default()
+        };
+        let (script, agents) = (Arc::clone(self), Arc::clone(agents));
+        let globals = move |_: &_| {
+            let log = {
+                let script = Arc::clone(&script);
+                HostFunction::new(move |args, _| {
+                    let line = args.first().and_then(HostValue::as_host_string);
+                    script.log(&line.unwrap_or_default().to_string_lossy());
+                    HostValue::Undefined
+                })
+            };
+            let function = |work| HostValue::from(script.function(Arc::clone(&agents), work));
+            [
+                ("__log", HostValue::from(log)),
+                ("__ask", function(Self::ask)),
+                ("__agents", function(Self::agents)),
+                ("__sessions", function(Self::sessions)),
+                ("__result", function(Self::result)),
+                ("__sleep", function(Self::sleep)),
+            ]
+        };
+        Runtime::make()
+            .extension(Prelude)
+            .globals(globals)
+            .limits(limits)
+    }
+
+    /// An asynchronous function of the server. Its first argument, where it was called, is taken off.
+    fn function(self: &Arc<Self>, agents: Arc<Agents>, work: Function) -> HostFunction {
+        let script = Arc::clone(self);
+        HostFunction::new_async(move |args, _| {
+            let mut args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
+            let at = args.next().unwrap_or_default();
+            let work = work(Arc::clone(&agents), Arc::clone(&script), args.collect());
+            let script = Arc::clone(&script);
+            async move {
+                match work.await {
+                    Ok(value) => Ok(HostValue::from_json(&value)),
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        script.failed(&message, at.as_str().unwrap_or_default());
+                        Err(HostError::located("Error", message))
+                    }
+                }
+            }
+        })
+    }
+
+    fn sleep(_: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [time] = arguments(args);
+            let time = milliseconds(&time)?;
+            let _waits = script.waits(format!("sleep({})", time.as_millis()));
+            tokio::time::sleep(time).await;
+            Ok(Value::Null)
+        })
+    }
+
+    fn agents(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [request] = arguments(args);
+            let request = serde_json::from_value(request).context("agents")?;
+            let _waits = script.waits("agents()".into());
+            agents.list(request, script.cwd.as_deref()).await
+        })
+    }
+
+    fn sessions(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [request] = arguments(args);
+            let request = serde_json::from_value(request).context("sessions")?;
+            let _waits = script.waits("sessions()".into());
+            let found: String = agents.past(request).await?;
+            Ok(serde_json::from_str(&found)?)
+        })
+    }
+
+    fn result(agents: Arc<Agents>, _: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [id] = arguments(args);
+            let id = id.as_str().context("`result` takes the ID of a script.")?;
+            agents.scripts().find(id)?.value()
+        })
+    }
+
+    fn ask(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [request] = arguments(args);
+            script.prompt(agents, request).await
+        })
+    }
+
+    async fn prompt(self: &Arc<Self>, agents: Arc<Agents>, mut request: Value) -> Result<Value> {
+        let fields = request.as_object_mut();
+        let fields = fields.context("`ask` takes an object, such as {agent, prompt}.")?;
+        if let Some(own) = &self.cwd {
+            let cwd = fields.get("cwd").and_then(Value::as_str);
+            let cwd = cwd.map_or_else(|| own.clone(), |cwd| own.join(cwd));
+            fields.insert("cwd".into(), json!(cwd));
+        }
+        let agent = fields.get("agent").and_then(Value::as_str);
+        let agent = agent.unwrap_or("a picked agent").to_owned();
+        let prompt = fields.get("prompt").and_then(Value::as_str);
+        let label = format!("{agent}, \"{}\"", start_of(prompt.unwrap_or_default()));
+        let request = serde_json::from_value(request).context("ask")?;
+
+        // In a task of its own: it goes on while the program computes, and can be stopped then.
+        let script = Arc::clone(self);
+        let asking = tokio::spawn(async move {
+            let caller = Caller {
+                client: script.client.clone(),
+                script: Some(script.id.clone()),
+            };
+            let user = ScriptUser { script: &script };
+            agents.ask(request, caller, &user).await?.describe()
+        });
+        let running = RunningPrompt {
+            waits: self.waits(format!("answer of {label}")),
+            label,
+        };
+        let id = running.waits.id;
+        self.lock().prompts.insert(id, asking.abort_handle());
+        let answer = asking.await;
+        self.lock().prompts.remove(&id);
+        answer.unwrap_or_else(|_| bail!("The prompt was cancelled."))
+    }
+
+    fn waits(&self, what: String) -> Waits<'_> {
+        let mut state = self.lock();
+        state.count += 1;
+        let id = state.count;
+        state.waits.insert(id, what);
+        Waits { script: self, id }
+    }
+
+    fn log(&self, line: &str) {
+        self.lock().log.add(line);
+        self.tell(line);
+    }
+
+    /// Say what happens to whoever waits for it.
+    fn tell(&self, news: &str) {
+        self.lock().news = cut(news, LOG_LINE_BYTES);
+        self.changed.send_replace(());
+    }
+
+    /// Remember where the call was that failed with `message`.
+    fn failed(&self, message: &str, stack: &str) {
+        let frame = stack.lines().find(|line| line.contains(PROGRAM));
+        let frame = frame.unwrap_or_default().to_owned();
+        let mut state = self.lock();
+        if state.failed.len() == FAILED_CALLS {
+            state.failed.pop_front();
+        }
+        state.failed.push_back((message.to_owned(), frame));
+        drop(state);
+        self.tell(&format!("Error: {message}"));
+    }
+
+    /// An error with the line of the program it is about.
+    fn explain(&self, error: &Diagnostic) -> String {
+        match &error.kind {
+            DiagnosticKind::ResultLimitExceeded => {
+                return format!("The result is over {} MB: return less.", RESULT_BYTES >> 20);
+            }
+            DiagnosticKind::MemoryLimitExceeded => {
+                return format!(
+                    "The program has used over {} MB of memory.",
+                    HEAP_BYTES >> 20
+                );
+            }
+            _ => {}
+        }
+        let message = error.message_lossy();
+        let is_ours = |line: &&str| {
+            let line = line.trim_start();
+            line.starts_with("at ") && line.contains(&format!("{PRELUDE}:"))
+        };
+        let lines = message.lines().filter(|line| !is_ours(line));
+        let mut message = lines.collect::<Vec<_>>().join("\n");
+        if !message.contains(PROGRAM) {
+            // The error of a promise only knows where it was awaited.
+            let state = self.lock();
+            let mut failed = state.failed.iter().rev();
+            if let Some((_, frame)) = failed.find(|(text, _)| message.contains(text.as_str())) {
+                message.push_str(&format!("\n{frame}"));
+            }
+        }
+        // A syntax error shows its line itself.
+        let line = message
+            .split_once(&format!("{PROGRAM}:"))
+            .and_then(|(_, at)| {
+                let number: String = at.chars().take_while(char::is_ascii_digit).collect();
+                let line = self
+                    .code
+                    .lines()
+                    .nth(number.parse::<usize>().ok()?.checked_sub(1)?)?;
+                Some(format!("\n\n> {number} | {}", cut(line, 200)))
+            });
+        if let Some(line) = line.filter(|_| !message.contains("\n> ")) {
+            message.push_str(&line);
+        }
+        message.trim_end().to_owned()
+    }
+
+    /// End it and its prompts.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    fn end_cancelled(&self) {
+        let prompts = std::mem::take(&mut self.lock().prompts);
+        prompts.values().for_each(AbortHandle::abort);
+        self.end(How::Cancelled, Err("The script was cancelled.".into()));
+    }
+
+    /// Only the first end counts.
+    fn end(&self, how: How, result: Result<Value, String>) {
+        let mut state = self.lock();
+        if state.end.is_some() {
+            return;
+        }
+        let bytes = match &result {
+            Ok(value) => value.to_string().len(),
+            Err(error) => error.len(),
+        };
+        state.end = Some(End {
+            at: Instant::now(),
+            time: Local::now(),
+            how,
+            result,
+            bytes,
+        });
+        state.questions.clear();
+        drop(state);
+        self.changed.send_replace(());
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.lock().end.is_some()
+    }
+
+    fn end_with(&self, outcome: &Outcome) {
+        for warning in &outcome.warnings {
+            self.log(&self.explain(warning));
+        }
+        match outcome.json() {
+            Ok(value) => self.end(How::Finished, Ok(value)),
+            Err(error) => self.end(How::Failed, Err(self.explain(&error))),
+        }
+    }
+
+    async fn ended(&self) {
+        self.until(|state| state.end.is_some()).await;
+    }
+
+    async fn until(&self, is_so: impl Fn(&State) -> bool) {
+        let mut changed = self.changed.subscribe();
+        while !is_so(&self.lock()) {
+            // The sender is ours.
+            let _ = changed.changed().await;
+        }
+    }
+
+    /// Wait for its end. Meanwhile `client` is asked what its agents want to know: several clients
+    /// can wait, and the first answer counts.
+    pub async fn follow(&self, client: &impl User) {
+        let mut changed = self.changed.subscribe();
+        let mut asked = HashSet::new();
+        let mut asking = FuturesUnordered::new();
+        let mut told = String::new();
+        loop {
+            let (news, new) = {
+                let state = self.lock();
+                if state.end.is_some() {
+                    return;
+                }
+                let new = state
+                    .questions
+                    .iter()
+                    .filter(|(id, _)| !asked.contains(*id));
+                let new = new.map(|(id, open)| (*id, open.agent.clone(), open.question.clone()));
+                (state.news.clone(), new.collect::<Vec<_>>())
+            };
+            if news != told {
+                client.progress(&news);
+                told = news;
+            }
+            for (id, agent, question) in new {
+                asked.insert(id);
+                asking.push(async move {
+                    let answer = tokio::select! {
+                        answer = client.ask(&agent, &question) => answer,
+                        () = self.until(|state| !state.questions.contains_key(&id)) => None,
+                    };
+                    (id, answer)
+                });
+            }
+            tokio::select! {
+                // The sender is ours.
+                _ = changed.changed() => {}
+                Some((id, Some(answer))) = asking.next() => {
+                    let open = self.lock().questions.remove(&id);
+                    if let Some(open) = open {
+                        let _ = open.answer.send(answer);
+                    }
+                    self.changed.send_replace(());
+                }
+            }
+        }
+    }
+
+    /// What it has returned, for another script.
+    fn value(&self) -> Result<Value> {
+        let state = self.lock();
+        match &state.end {
+            None => bail!("`{}` still runs.", self.id),
+            Some(End { result, .. }) => result.clone().map_err(|error| anyhow!(error)),
+        }
+    }
+
+    /// For the client that has waited for its end.
+    pub fn report(&self) -> CallToolResult {
+        let state = self.lock();
+        let Some(end) = &state.end else {
+            return CallToolResult::error(vec![ContentBlock::text("It still runs.")]);
+        };
+        let text = match &end.result {
+            Ok(Value::String(text)) => text.clone(),
+            Ok(value) => value.to_string(),
+            Err(error) => error.clone(),
+        };
+        let mut about = format!("script: {}", self.id);
+        if text.len() > SHOWN_BYTES {
+            about.push_str(&format!(
+                "\nThe result is cut. All of it is there for a day: get what you need of it with a \
+                 script such as `const all = await result(\"{}\"); return …`.",
+                self.id
+            ));
+        }
+        let log = state.log.text();
+        if !log.is_empty() {
+            about.push_str(&format!("\nlog:\n{log}"));
+        }
+        let content = [cut(&text, SHOWN_BYTES), about].map(ContentBlock::text);
+        match end.result {
+            Ok(_) => CallToolResult::success(content.to_vec()),
+            Err(_) => CallToolResult::error(content.to_vec()),
+        }
+    }
+
+    fn describe(&self) -> Value {
+        let state = self.lock();
+        let how = state.end.as_ref().map(|end| end.how);
+        let time = |time: &DateTime<Local>| time.to_rfc3339_opts(SecondsFormat::Secs, false);
+        let mut about = json!({
+            "id": self.id,
+            "state": match how {
+                None => "running",
+                Some(How::Finished) => "finished",
+                Some(How::Failed) => "failed",
+                Some(How::Cancelled) => "cancelled",
+            },
+            "since": time(&self.since),
+            "code": start_of(&self.code),
+        });
+        if let Some(client) = &self.client {
+            about["client"] = json!(client);
+        }
+        if let Some(cwd) = &self.cwd {
+            about["cwd"] = json!(cwd);
+        }
+        if let Some(end) = &state.end {
+            about["ended"] = json!(time(&end.time));
+            if let Err(error) = &end.result {
+                about["error"] = json!(cut(error, 500));
+            }
+            return about;
+        }
+        about["seconds"] = json!(self.started.elapsed().as_secs());
+        about["waits_for"] = state.waits.values().cloned().collect();
+        let questions = state.questions.values();
+        let questions: Vec<Value> = questions
+            .map(|open| cut(&open.question.message(&open.agent), 500).into())
+            .collect();
+        if !questions.is_empty() {
+            about["open_questions"] = json!(questions);
+        }
+        if let Some(line) = state.log.lines.back() {
+            about["last_log"] = json!(cut(line, 500));
+        }
+        about
+    }
+}
+
+type Work = Pin<Box<dyn Future<Output = Result<Value>> + Send>>;
+type Function = fn(Arc<Agents>, Arc<Script>, Vec<Value>) -> Work;
+
+/// What a program has given, or null.
+fn arguments<const N: usize>(args: Vec<Value>) -> [Value; N] {
+    let mut args = args.into_iter();
+    std::array::from_fn(|_| args.next().unwrap_or_default())
+}
+
+/// A time as programs give it.
+fn milliseconds(value: &Value) -> Result<Duration> {
+    let number = value
+        .as_f64()
+        .context("The time has to be a number of milliseconds.")?;
+    // One that is too long for a `Duration` is as good as for ever.
+    Ok(Duration::try_from_secs_f64(number.max(0.0) / 1000.0).unwrap_or(Duration::MAX))
+}
+
+/// Whom the agents of a script ask.
+struct ScriptUser<'a> {
+    script: &'a Script,
+}
+
+/// A question, as long as it is open.
+struct Asked<'a> {
+    script: &'a Script,
+    id: u64,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.script.lock().questions.remove(&self.id);
+        self.script.changed.send_replace(());
+    }
+}
+
+impl User for ScriptUser<'_> {
+    /// Stays open until a client answers it: nobody else says yes or no.
+    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+        let (answer, answered) = oneshot::channel();
+        let id = {
+            let mut state = self.script.lock();
+            state.count += 1;
+            let open = Open {
+                agent: agent.to_owned(),
+                question: question.clone(),
+                answer,
+            };
+            let id = state.count;
+            state.questions.insert(id, open);
+            id
+        };
+        let _asked = Asked {
+            script: self.script,
+            id,
+        };
+        self.script.tell(&question.message(agent));
+        answered.await.ok()
+    }
+
+    fn progress(&self, message: &str) {
+        self.script.tell(message);
+    }
+}

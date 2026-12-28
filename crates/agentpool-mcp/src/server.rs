@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use model_scores::Scores;
 use models_dev::{Catalog, Model};
 use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::*;
-use rmcp::service::{Peer, RequestContext, RoleServer};
+use rmcp::service::{NotificationContext, Peer, RequestContext, RoleServer};
 use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler, schemars};
 use serde::Deserialize;
@@ -32,8 +33,9 @@ use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
 use crate::models::{self, Models};
 use crate::past::{self, PAST_SESSIONS, Past};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
-use crate::prompts::Prompts;
+use crate::prompts::{Caller, Prompts};
 use crate::questions::Question;
+use crate::scripts::{self, RUN_SCRIPT, RunScript, Script, Scripts};
 use crate::worktree::{Origin, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
@@ -45,6 +47,9 @@ const CANCEL_PROMPT: &str = "cancel_prompt";
 /// A result stays readable for a day after the call, and so does a question.
 const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const TASK_POLL_MS: u64 = 1000;
+/// A script may wait for longer. That is the most that 31 bits of milliseconds can hold, which is
+/// what timers of clients can be.
+const SCRIPT_TTL_MS: u64 = 24 * TASK_TTL_MS;
 /// Some agents offer more than a thousand models: an option shows so many values at once.
 const PAGE_SIZE: usize = 50;
 /// Some descriptions are whole prompts.
@@ -62,11 +67,12 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
     answer names its session: pass it back to follow up in the same context. `past_sessions` searches \
     and queries all conversations that agents have had on this computer. With `set_hook` you can \
     react to all that goes on between client and agents, e.g. refuse a permission or run a command \
-    when a turn ends.";
+    when a turn ends. `run_script` runs a program that prompts agents, waits and decides without \
+    you.";
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AgentInfo {
+pub struct AgentInfo {
     /// Leave it out to see which agents there are. With it (ID or name): only this one, with the
     /// descriptions of its option values, what is known of its models (content they accept,
     /// context, API prices, benchmark scores, speed) and all it says of itself: version, logins,
@@ -101,9 +107,11 @@ struct RunningPrompts {}
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CancelPrompt {
-    /// The agent's ID or name.
-    agent: String,
-    session: String,
+    /// The agent's ID or name, with the `session`.
+    agent: Option<String>,
+    session: Option<String>,
+    /// Instead of these: the ID of a script, to end it with all its prompts.
+    script: Option<String>,
 }
 
 /// The option values a call asks for.
@@ -165,7 +173,7 @@ impl Selection {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct AskAgent {
+pub struct AskAgent {
     /// The agent's ID or name from `agent_info`. Either this or `pick`.
     agent: Option<String>,
     /// Have the agent and its model chosen by scores and quota. The answer says which it was: give
@@ -209,6 +217,7 @@ pub struct Agents {
     /// The last messages, by agent as well.
     recent: std::sync::Mutex<HashMap<String, Recent>>,
     prompts: Prompts,
+    scripts: Scripts,
     answers: Answers,
     models: Models,
 }
@@ -222,6 +231,7 @@ impl Agents {
             sessions: std::sync::Mutex::default(),
             recent: std::sync::Mutex::default(),
             prompts: Prompts::default(),
+            scripts: Scripts::default(),
             answers: Answers::new(),
             models: Models::default(),
         });
@@ -332,8 +342,17 @@ impl Agents {
         Ok(in_use)
     }
 
-    /// Cancel all turns and end all agents. Their unchanged worktrees go too.
+    pub fn scripts(&self) -> &Scripts {
+        &self.scripts
+    }
+
+    pub async fn past(&self, request: Past) -> Result<String> {
+        past::query(request, &self.profiles).await
+    }
+
+    /// Cancel all scripts and turns and end all agents. Their unchanged worktrees go too.
     pub async fn shut_down(&self) {
+        self.scripts.shut_down().await;
         let agents = std::mem::take(&mut *self.running.lock().await);
         shut_down(agents.into_values()).await;
         let worktrees: Vec<_> = {
@@ -365,11 +384,27 @@ impl Agents {
                 about
             })
             .collect();
-        json!({ "prompts": self.prompts.describe(), "agents": agents })
+        let mut overview = json!({ "prompts": self.prompts.describe(), "agents": agents });
+        let scripts = self.scripts.describe();
+        if !scripts.is_empty() {
+            overview["scripts"] = json!(scripts);
+        }
+        overview
     }
 
     fn cancel(&self, request: &CancelPrompt) -> Result<String> {
-        let CancelPrompt { agent, session } = request;
+        let (agent, session) = match (&request.agent, &request.session, &request.script) {
+            (None, None, Some(script)) => {
+                let script = self.scripts.find(script)?;
+                if script.is_over() {
+                    bail!("`{}` has ended already.", script.id());
+                }
+                script.cancel();
+                return Ok(format!("Cancelled `{}`.", script.id()));
+            }
+            (Some(agent), Some(session), None) => (agent, session),
+            _ => bail!("Give the `agent` and the `session` of a prompt, or a `script`."),
+        };
         // Its profile can be gone while it still works.
         let id = find_profile(&self.store(), agent).map_or_else(|_| agent.clone(), |p| p.id);
         if !self.prompts.cancel(&id, session) {
@@ -421,7 +456,7 @@ impl Agents {
     }
 
     /// `cwd` is the client's folder.
-    async fn list(&self, request: AgentInfo, cwd: Option<&Path>) -> Result<Value> {
+    pub async fn list(&self, request: AgentInfo, cwd: Option<&Path>) -> Result<Value> {
         let cwd = cwd.context("no working directory")?;
         if let Some(pick) = &request.pick {
             if request.agent.is_some() || request.search.is_some() || request.page.is_some() {
@@ -585,10 +620,10 @@ impl Agents {
         })
     }
 
-    async fn ask(
+    pub async fn ask(
         &self,
         mut request: AskAgent,
-        client: Option<String>,
+        caller: Caller,
         user: &impl User,
     ) -> Result<Asking> {
         let mut profiles = match (&request.agent, &request.pick) {
@@ -700,13 +735,13 @@ impl Agents {
                     None => None,
                 },
             };
-            let client = client.clone();
+            let caller = caller.clone();
             asking.push(async move {
                 let one = One {
                     user,
                     name: order.found.as_ref().filter(|_| is_one_of_many),
                 };
-                let answer = self.ask_one(order.profile, order.agent, prompt, client, &one);
+                let answer = self.ask_one(order.profile, order.agent, prompt, caller, &one);
                 let answer = answer.await;
                 (order.found, answer)
             });
@@ -724,12 +759,12 @@ impl Agents {
         profile: AgentProfile,
         agent: Option<InUse>,
         prompt: Prompt,
-        client: Option<String>,
+        caller: Caller,
         user: &impl User,
     ) -> Result<Answer> {
         let id = profile.id.clone();
         let prompts = &self.prompts;
-        let user = prompts.add(id.clone(), client, prompt.cwd.clone(), &prompt.text, user);
+        let user = prompts.add(id.clone(), caller, prompt.cwd.clone(), &prompt.text, user);
         let asking = async {
             let agent = match agent {
                 Some(agent) => agent,
@@ -1099,6 +1134,8 @@ fn without_nulls(mut value: Value) -> Value {
 struct Client {
     way: Way,
     can: ElicitationCapability,
+    /// Questions so far.
+    asked: AtomicU64,
 }
 
 /// How a question gets to the user, depending on how the tool runs.
@@ -1109,6 +1146,39 @@ enum Way {
     Call(Peer<RoleServer>),
     /// The client can't ask anyone.
     Nobody,
+}
+
+impl Client {
+    fn new(context: &RequestContext<RoleServer>, way: Way) -> Self {
+        let capabilities = context.client_capabilities().unwrap_or_default();
+        let (way, can) = match capabilities.elicitation {
+            Some(can) => (way, can),
+            None => (Way::Nobody, ElicitationCapability::default()),
+        };
+        Self {
+            way,
+            can,
+            asked: AtomicU64::new(0),
+        }
+    }
+
+    fn in_call(context: &RequestContext<RoleServer>) -> Self {
+        Self::new(context, Way::Call(context.peer.clone()))
+    }
+
+    /// If the client supports tasks.
+    fn in_task(
+        context: &RequestContext<RoleServer>,
+    ) -> Option<impl FnOnce(&TaskContext) -> Self + use<>> {
+        let capabilities = context.client_capabilities().unwrap_or_default();
+        let mut client = Self::new(context, Way::Nobody);
+        capabilities
+            .supports_tasks()
+            .then_some(move |task: &TaskContext| {
+                client.way = Way::Task(task.clone());
+                client
+            })
+    }
 }
 
 impl User for Client {
@@ -1126,7 +1196,9 @@ impl User for Client {
             Way::Task(task) => {
                 let request = json!({ "method": "elicitation/create", "params": params });
                 let request: InputRequest = serde_json::from_value(request).ok()?;
-                let key = format!("question-{}", question.id());
+                // The question's own ID is only one for its agent.
+                let number = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
+                let key = format!("question-{number}");
                 task.request_input(key, request).await.ok()
             }
             Way::Call(peer) => {
@@ -1153,7 +1225,7 @@ fn text_result(result: Result<String>) -> CallToolResult {
 }
 
 /// What came of an `ask_agent`.
-struct Asking {
+pub struct Asking {
     /// With who was picked for it, best first.
     answers: Vec<(Option<Match>, Result<Answer>)>,
     choice: Option<Choice>,
@@ -1161,20 +1233,68 @@ struct Asking {
     count: Option<NonZeroUsize>,
 }
 
+impl Asking {
+    /// What there is to say about several answers together.
+    fn about_all(&self, count: NonZeroUsize) -> String {
+        let asked = self.answers.len();
+        let fewer = (asked < count.get()).then(|| {
+            format!("{asked} instead of {count}: there are no more that meet the `pick`.")
+        });
+        let choice = self.choice.as_ref().map(Choice::to_string);
+        let about: Vec<String> = fewer.into_iter().chain(choice).collect();
+        about.join("\n")
+    }
+
+    /// For a script: the answer, or all `answers` if there was a count. An error if there is none.
+    pub fn describe(mut self) -> Result<Value> {
+        let Some(count) = self.count else {
+            let (found, answer) = self.answers.pop().context("nobody was asked")?;
+            let answer = answer?;
+            if answer.is_failure() {
+                let worktree = answer.worktree.as_ref();
+                let worktree = worktree.map_or(String::new(), |worktree| format!("\n{worktree}"));
+                bail!("{}\nsession: {}{worktree}", answer.error(), answer.session);
+            }
+            let mut fields = answer.describe();
+            if let Some(found) = found {
+                let choice = self.choice.as_ref().map(Choice::to_string);
+                let picked = format!("{found}\n{}", choice.unwrap_or_default());
+                fields.insert("picked".into(), json!(picked.trim_end()));
+            }
+            return Ok(Value::Object(fields));
+        };
+        let answers = self.answers.iter().map(|(found, answer)| {
+            let mut fields = match answer {
+                Ok(answer) => answer.describe(),
+                Err(error) => Map::from_iter([("error".into(), json!(format!("{error:#}")))]),
+            };
+            if let Some(found) = found {
+                fields.insert("agent".into(), json!(found.agent));
+                fields.insert("model".into(), json!(found.model));
+            }
+            fields
+        });
+        let answers: Vec<_> = answers.collect();
+        if answers.iter().all(|answer| answer.contains_key("error")) {
+            let errors = answers.iter().map(|answer| {
+                let text = |key: &str| answer.get(key).and_then(Value::as_str).unwrap_or_default();
+                format!("\n{}: {}", text("agent"), text("error"))
+            });
+            bail!("All have failed:{}", errors.collect::<String>());
+        }
+        Ok(json!({ "answers": answers, "about": self.about_all(count) }))
+    }
+}
+
 fn answer_result(asking: Result<Asking>) -> CallToolResult {
     let asking = match asking {
         Ok(asking) => asking,
         Err(error) => return failure(format!("{error:#}")),
     };
-    let choice = asking.choice.map(|choice| choice.to_string());
     if let Some(count) = asking.count {
-        let fewer = (asking.answers.len() < count.get()).then(|| {
-            let asked = asking.answers.len();
-            format!("{asked} instead of {count}: there are no more that meet the `pick`.")
-        });
-        let about: Vec<String> = fewer.into_iter().chain(choice).collect();
-        return several(&asking.answers, about.join("\n"));
+        return several(&asking.answers, asking.about_all(count));
     }
+    let choice = asking.choice.map(|choice| choice.to_string());
     let Some((found, answer)) = asking.answers.into_iter().next() else {
         return failure("nobody was asked".into());
     };
@@ -1190,9 +1310,9 @@ fn answer_result(asking: Result<Asking>) -> CallToolResult {
         let picked = format!("picked: {picked}\n{}", choice.unwrap_or_default());
         picked.trim_end().to_owned()
     });
-    let content = [answer_text(&answer), about(&answer, picked.as_deref())];
+    let content = [answer.shown(), about(&answer, picked.as_deref())];
     let content = content.map(ContentBlock::text).to_vec();
-    if answer.failed && answer.data.is_none() {
+    if answer.is_failure() {
         return CallToolResult::error(content);
     }
     // Some clients show only the fields to their model, others only the text.
@@ -1215,10 +1335,10 @@ fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> Cal
     let (mut has_answer, mut has_data) = (false, false);
     for (index, (found, answer)) in answers.iter().enumerate() {
         let picked = found.as_ref().map(Match::to_string).unwrap_or_default();
-        let is_answer = matches!(answer, Ok(answer) if !answer.failed || answer.data.is_some());
+        let is_answer = matches!(answer, Ok(answer) if !answer.is_failure());
         has_answer |= is_answer;
         let (about, text) = match answer {
-            Ok(answer) => (about(answer, None), answer_text(answer)),
+            Ok(answer) => (about(answer, None), answer.shown()),
             Err(error) => (String::new(), format!("{error:#}")),
         };
         let mut fields = match answer {
@@ -1256,13 +1376,6 @@ fn failure(error: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(error)])
 }
 
-fn answer_text(answer: &Answer) -> String {
-    match &answer.data {
-        Some(data) => data.to_string(),
-        None => answer.text.clone(),
-    }
-}
-
 /// What there is to say besides the answer.
 fn about(answer: &Answer, picked: Option<&str>) -> String {
     let mut about = format!("session: {}", answer.session);
@@ -1280,14 +1393,10 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
 
 /// An answer after a schema, or what else `name` says of it, with the same as [`about`].
 fn fields(answer: &Answer, name: &str, value: &Value) -> Value {
-    let mut fields = json!({ name: value, "session": answer.session });
-    if let Some(reason) = &answer.stop_reason {
-        fields["stopped_early"] = json!(reason);
-    }
-    if let Some(worktree) = &answer.worktree {
-        fields["worktree"] = worktree.describe();
-    }
-    fields
+    let mut fields = answer.more();
+    fields.insert(name.into(), value.clone());
+    fields.insert("session".into(), json!(answer.session));
+    Value::Object(fields)
 }
 
 /// The server of one client. The agents can be there for others too.
@@ -1296,6 +1405,8 @@ pub struct Server {
     agents: Arc<Agents>,
     tasks: TaskManager,
     cwd: Option<PathBuf>,
+    /// The scripts that calls without a task wait for, which they have started.
+    waiting: Arc<std::sync::Mutex<HashMap<RequestId, Arc<Script>>>>,
 }
 
 impl Server {
@@ -1304,10 +1415,15 @@ impl Server {
             agents,
             tasks: TaskManager::new(),
             cwd,
+            waiting: Arc::default(),
         }
     }
 
-    /// The client is gone: cancel its turns.
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<RequestId, Arc<Script>>> {
+        self.waiting.lock().expect("waiting calls")
+    }
+
+    /// The client is gone: cancel its turns. Its scripts go on.
     pub fn leave(&self) {
         self.tasks.shutdown();
     }
@@ -1374,18 +1490,21 @@ impl ServerHandler for Server {
         let running = Tool::new(
             RUNNING_PROMPTS,
             "The prompts that agents work on right now, with the client they came from, and the \
-             agents that have a process. One with `waits_for_answer` waits for its user.",
+             agents that have a process. One with `waits_for_answer` waits for its user. Also the \
+             scripts of `run_script`: those that run, with what they wait for, and those that have \
+             ended in the last day.",
             schema_for_type::<RunningPrompts>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
         let cancel = Tool::new(
             CANCEL_PROMPT,
-            "Cancel one of the `running_prompts`, whoever asked it. What the agent has done so far \
-             stays, and so does the session.",
+            "Cancel one of the `running_prompts`, whoever asked it, or a script. What the agent has \
+             done so far stays, and so does the session.",
             schema_for_type::<CancelPrompt>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
-        let mut tools = vec![list, ask, running, cancel, set_enabled];
+        let script = scripts::tool();
+        let mut tools = vec![list, ask, script, running, cancel, set_enabled];
         tools.push(past::tool());
         tools.extend(hooks::tools());
         Ok(ListToolsResult::with_all_items(tools))
@@ -1431,42 +1550,86 @@ impl ServerHandler for Server {
                 tokio::select! {
                     biased;
                     () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
-                    found = past::query(request, &self.agents.profiles) => Ok(text_result(found).into()),
+                    found = self.agents.past(request) => Ok(text_result(found).into()),
                 }
             }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;
-                let name = context.client_info().map(|client| client.name);
-                let capabilities = context.client_capabilities().unwrap_or_default();
-                let supports_tasks = capabilities.supports_tasks();
-                let client = move |way: Way| match capabilities.elicitation {
-                    Some(can) => Client { way, can },
-                    None => Client {
-                        way: Way::Nobody,
-                        can: ElicitationCapability::default(),
-                    },
+                let caller = Caller {
+                    client: context.client_info().map(|client| client.name),
+                    script: None,
                 };
-                if !supports_tasks {
-                    let client = client(Way::Call(context.peer.clone()));
+                let Some(client) = Client::in_task(&context) else {
+                    let client = Client::in_call(&context);
                     return tokio::select! {
                         biased;
                         () = context.ct.cancelled() => {
                             Err(ErrorData::internal_error("cancelled", None))
                         }
-                        answer = self.agents.ask(ask, name, &client) => Ok(answer_result(answer).into()),
+                        answer = self.agents.ask(ask, caller, &client) => {
+                            Ok(answer_result(answer).into())
+                        }
                     };
-                }
+                };
                 let agents = Arc::clone(&self.agents);
                 let mut options = TaskOptions::new().with_ttl_ms(TASK_TTL_MS);
                 options.poll_interval_ms = Some(TASK_POLL_MS);
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
-                        let client = client(Way::Task(task.clone()));
+                        let client = client(&task);
                         // Cancelling also ends the open question, which is no answer to it.
                         tokio::select! {
                             biased;
                             () = task.cancelled() => Err(TaskExit::Cancelled),
-                            answer = agents.ask(ask, name, &client) => Ok(answer_result(answer)),
+                            answer = agents.ask(ask, caller, &client) => Ok(answer_result(answer)),
+                        }
+                    })
+                });
+                Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+            }
+            RUN_SCRIPT => {
+                let request: RunScript = arguments(request.arguments)?;
+                let name = context.client_info().map(|client| client.name);
+                let opened = scripts::open(&self.agents, request, name, self.cwd.clone());
+                let (script, is_new) = match opened {
+                    Ok(opened) => opened,
+                    Err(error) => return Ok(text_result(Err(error)).into()),
+                };
+                let Some(client) = Client::in_task(&context) else {
+                    if is_new {
+                        self.waiting()
+                            .insert(context.id.clone(), Arc::clone(&script));
+                    }
+                    let client = Client::in_call(&context);
+                    return tokio::select! {
+                        biased;
+                        // Also if the client is gone: only `on_cancelled` ends the script.
+                        () = context.ct.cancelled() => {
+                            Err(ErrorData::internal_error("cancelled", None))
+                        }
+                        () = script.follow(&client) => {
+                            self.waiting().remove(&context.id);
+                            Ok(script.report().into())
+                        }
+                    };
+                };
+                let mut options = TaskOptions::new()
+                    .with_ttl_ms(SCRIPT_TTL_MS)
+                    .with_status_message(script.id());
+                options.poll_interval_ms = Some(TASK_POLL_MS);
+                let task = self.tasks.spawn(options, move |task| {
+                    Box::pin(async move {
+                        let client = client(&task);
+                        tokio::select! {
+                            biased;
+                            () = task.cancelled() => {
+                                // Not if the client is gone.
+                                if is_new && task.is_cancel_requested() {
+                                    script.cancel();
+                                }
+                                Err(TaskExit::Cancelled)
+                            }
+                            () = script.follow(&client) => Ok(script.report()),
                         }
                     })
                 });
@@ -1476,6 +1639,18 @@ impl ServerHandler for Server {
                 format!("unknown tool: {other}"),
                 None,
             )),
+        }
+    }
+
+    async fn on_cancelled(
+        &self,
+        notification: CancelledNotificationParam,
+        _context: NotificationContext<RoleServer>,
+    ) {
+        let script = notification.request_id;
+        let script = script.and_then(|id| self.waiting().remove(&id));
+        if let Some(script) = script {
+            script.cancel();
         }
     }
 

@@ -10,6 +10,7 @@ mod past;
 mod pick;
 mod prompts;
 mod questions;
+mod scripts;
 mod server;
 mod shared;
 mod worktree;

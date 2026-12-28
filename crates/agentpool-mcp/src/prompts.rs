@@ -20,11 +20,18 @@ pub struct Prompts {
     running: Mutex<(u64, BTreeMap<u64, Entry>)>,
 }
 
+/// Who has asked: a client, or a script of it.
+#[derive(Debug, Clone, Default)]
+pub struct Caller {
+    pub client: Option<String>,
+    pub script: Option<String>,
+}
+
 struct Entry {
     agent: String,
     /// `None` until it is open.
     session: Option<String>,
-    client: Option<String>,
+    caller: Caller,
     cwd: PathBuf,
     since: DateTime<Local>,
     started: Instant,
@@ -34,11 +41,11 @@ struct Entry {
 }
 
 impl Prompts {
-    /// List a prompt of `client` for `agent`, whose questions go to `user`.
+    /// List a prompt of `caller` for `agent`, whose questions go to `user`.
     pub fn add<'a, U>(
         &'a self,
         agent: String,
-        client: Option<String>,
+        caller: Caller,
         cwd: PathBuf,
         prompt: &str,
         user: &'a U,
@@ -47,7 +54,7 @@ impl Prompts {
         let entry = Entry {
             agent,
             session: None,
-            client,
+            caller,
             cwd,
             since: Local::now(),
             started: Instant::now(),
@@ -85,8 +92,11 @@ impl Prompts {
             if let Some(session) = &entry.session {
                 about["session"] = json!(session);
             }
-            if let Some(client) = &entry.client {
+            if let Some(client) = &entry.caller.client {
                 about["client"] = json!(client);
+            }
+            if let Some(script) = &entry.caller.script {
+                about["script"] = json!(script);
             }
             if entry.waits {
                 about["waits_for_answer"] = json!(true);
@@ -110,7 +120,7 @@ impl Prompts {
 }
 
 /// One line without the rest.
-fn start_of(prompt: &str) -> String {
+pub fn start_of(prompt: &str) -> String {
     let words: Vec<&str> = prompt.split_whitespace().collect();
     let line = words.join(" ");
     let mut start: String = line.chars().take(START).collect();

@@ -15,7 +15,7 @@ use agentpool_core::services::agent::{
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
 use anyhow::{Context as _, Result, anyhow, bail};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::answers::{self, AnswerTool};
@@ -92,6 +92,8 @@ pub struct Prompt {
 /// What came of a [`Prompt`].
 #[derive(Debug)]
 pub struct Answer {
+    /// The ID of its profile.
+    pub agent: String,
     pub session: String,
     pub text: String,
     /// What was handed in with the prompt's tool.
@@ -100,6 +102,59 @@ pub struct Answer {
     pub stop_reason: Option<String>,
     pub failed: bool,
     pub worktree: Option<Report>,
+}
+
+impl Answer {
+    /// Whether it is an error and nothing else.
+    pub fn is_failure(&self) -> bool {
+        self.failed && self.data.is_none()
+    }
+
+    /// All of it, for a program.
+    pub fn describe(&self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        fields.insert("agent".into(), json!(self.agent));
+        fields.insert("session".into(), json!(self.session));
+        if self.is_failure() {
+            fields.insert("error".into(), json!(self.error()));
+        } else {
+            fields.insert("text".into(), json!(self.shown()));
+        }
+        if let Some(data) = &self.data {
+            fields.insert("value".into(), data.clone());
+        }
+        fields.extend(self.more());
+        fields
+    }
+
+    /// What a failed one says, if anything.
+    pub fn error(&self) -> &str {
+        let reason = self.stop_reason.as_deref().unwrap_or("it has failed");
+        match self.text.as_str() {
+            "" => reason.strip_prefix("error: ").unwrap_or(reason),
+            text => text,
+        }
+    }
+
+    /// The data as text, or what the agent has said.
+    pub fn shown(&self) -> String {
+        match &self.data {
+            Some(data) => data.to_string(),
+            None => self.text.clone(),
+        }
+    }
+
+    /// What there is to say besides the answer and its session.
+    pub fn more(&self) -> Map<String, Value> {
+        let mut fields = Map::new();
+        if let Some(reason) = &self.stop_reason {
+            fields.insert("stopped_early".into(), json!(reason));
+        }
+        if let Some(worktree) = &self.worktree {
+            fields.insert("worktree".into(), worktree.describe());
+        }
+        fields
+    }
 }
 
 /// What an agent offers.
@@ -764,6 +819,7 @@ impl Agent {
             || (text.is_empty() && error.is_some())
             || stop_reason.as_ref().is_some_and(|r| r.starts_with("error"));
         Ok(Answer {
+            agent: self.profile.id.clone(),
             session: session.to_owned(),
             data: None,
             text: match rejected.or(error) {

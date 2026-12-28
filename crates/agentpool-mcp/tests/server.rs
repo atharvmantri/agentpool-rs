@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use agentpool_core::shared_server::SharedServer;
 use serde_json::{Value, json};
 
+#[path = "server/scripts.rs"]
+mod scripts;
+
 const PATIENCE: Duration = Duration::from_secs(30);
 
 struct Client {
