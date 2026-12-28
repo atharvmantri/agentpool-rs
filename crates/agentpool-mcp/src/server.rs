@@ -21,8 +21,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
-use crate::agent::{Agent, Answer, Prompt, User, category_name};
+use crate::agent::{Agent, Answer, Offer, Prompt, User, category_name, find_option};
 use crate::models::{self, Models};
+use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::questions::Question;
 
 const AGENT_INFO: &str = "agent_info";
@@ -37,11 +38,14 @@ const PAGE_SIZE: usize = 50;
 const MAX_DESCRIPTION: usize = 200;
 /// Up to so many models are shown with all their scores.
 const FEW: usize = 10;
+/// So many models are ranked if the caller does not say.
+const BEST: usize = 5;
 
 const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
     a second opinion or a piece of work. `agent_info` tells which there are, with their models, \
-    modes and remaining quota; `ask_agent` gives one a prompt. The agent sees only that prompt and \
-    the folder, nothing of this conversation. Each answer names its session: pass it back to \
+    modes and remaining quota; `ask_agent` gives one a prompt. Both take a `pick` instead of a \
+    name: the best model by a score, with limits such as the quota left. The agent sees only that \
+    prompt and the folder, nothing of this conversation. Each answer names its session: pass it back to \
     follow up in the same context.";
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -59,6 +63,11 @@ struct AgentInfo {
     search: Option<String>,
     /// Long lists come in pages, from 1. An agent with more values says its `next_page`.
     page: Option<usize>,
+    /// Instead of the above: a short list of the best models of all agents, as `ask_agent` would
+    /// pick them.
+    pick: Option<Pick>,
+    /// With `pick`: how many models, 5 without it.
+    limit: Option<usize>,
 }
 
 /// The option values a call asks for.
@@ -121,8 +130,11 @@ impl Selection {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AskAgent {
-    /// The agent's ID or name from `agent_info`.
-    agent: String,
+    /// The agent's ID or name from `agent_info`. Either this or `pick`.
+    agent: Option<String>,
+    /// Have the agent and its model chosen by scores and quota. The answer says which it was: give
+    /// that `agent` to follow up. `options` other than the model still apply.
+    pick: Option<Pick>,
     /// What to do, with everything the agent needs to know.
     prompt: String,
     /// The folder the agent works in, as an absolute path.
@@ -204,7 +216,64 @@ impl Agents {
         while ending.join_next().await.is_some() {}
     }
 
+    /// What `profiles` offer in `cwd`, all asked at once, in the same order.
+    async fn offers(
+        &self,
+        profiles: Vec<AgentProfile>,
+        cwd: &Path,
+        with_quota: bool,
+    ) -> Result<Vec<Asked>> {
+        let mut asking = tokio::task::JoinSet::new();
+        let mut all: Vec<_> = profiles.iter().map(|_| None).collect();
+        for (index, profile) in profiles.into_iter().enumerate() {
+            let agent = self.running(profile.clone(), cwd).await;
+            let cwd = cwd.to_path_buf();
+            asking.spawn(async move {
+                let (agent, offer) = match agent {
+                    Ok(agent) => {
+                        let offer = agent.offer(&cwd, with_quota).await;
+                        (Some(agent), offer)
+                    }
+                    Err(error) => (None, Err(error)),
+                };
+                let asked = Asked {
+                    profile,
+                    agent,
+                    offer,
+                };
+                (index, asked)
+            });
+        }
+        while let Some(done) = asking.join_next().await {
+            let (index, asked) = done?;
+            all[index] = Some(asked);
+        }
+        Ok(all.into_iter().flatten().collect())
+    }
+
+    fn no_agents(&self) -> anyhow::Error {
+        anyhow!(
+            "No agents are set up in {}. Add them in the agentpool-rs app or in that file.",
+            self.profiles.display()
+        )
+    }
+
     async fn list(&self, request: AgentInfo) -> Result<Value> {
+        if let Some(pick) = &request.pick {
+            if request.agent.is_some() || request.search.is_some() || request.page.is_some() {
+                bail!(
+                    "`pick` stands for itself: leave out `agent` (`agents` in the pick does the \
+                     same), `search` and `page`."
+                );
+            }
+            let cwd = std::env::current_dir().context("no working directory")?;
+            let profiles = self.candidates(pick)?;
+            let choice = self.choose(pick, profiles, &cwd).await?;
+            return Ok(choice.describe(request.limit.unwrap_or(BEST)));
+        }
+        if request.limit.is_some() {
+            bail!("`limit` is only for a `pick`.");
+        }
         let only = request.agent.as_deref();
         let search = request.search.unwrap_or_default().to_lowercase();
         let detailed = only.is_some() || !search.trim().is_empty();
@@ -213,10 +282,7 @@ impl Agents {
             None => self.profiles(),
         };
         if profiles.is_empty() {
-            bail!(
-                "No agents are set up in {}. Add them in the agentpool-rs app or in that file.",
-                self.profiles.display()
-            );
+            return Err(self.no_agents());
         }
         let (catalog, scores) = if detailed {
             self.models.load().await
@@ -231,58 +297,15 @@ impl Agents {
             scores,
             notes: Arc::default(),
         };
-        let notes = Arc::clone(&selection.notes);
         let cwd = std::env::current_dir().context("no working directory")?;
-        let mut described = tokio::task::JoinSet::new();
-        let count = profiles.len();
-        for (index, profile) in profiles.into_iter().enumerate() {
-            let agent = self.running(profile.clone(), &cwd).await;
-            let (cwd, selection) = (cwd.clone(), selection.clone());
-            described.spawn(async move {
-                let (offer, description) = match agent {
-                    Ok(agent) => (agent.offer(&cwd).await, agent.description()),
-                    Err(error) => (Err(error), None),
-                };
-                let mut entry = json!({ "id": profile.id, "name": profile.name });
-                if matches!(profile.source, AgentSource::Remote { .. }) {
-                    // It works on its own machine: a folder of this one means nothing there.
-                    entry["remote"] = json!(true);
-                }
-                // Also of an agent that is not logged in.
-                if let Some(Value::Object(mut description)) = description
-                    && selection.detailed
-                    && selection.is_all()
-                {
-                    // It is v2's form in any case, not what the agent speaks.
-                    description.remove("protocolVersion");
-                    entry["initialize"] = Value::Object(description);
-                }
-                match offer {
-                    Ok(offer) => {
-                        entry["accepts"] = accepts(&offer.prompt);
-                        let options = offer.options.iter();
-                        let options: Vec<Value> =
-                            options.filter_map(|o| describe(o, &selection)).collect();
-                        if options.iter().any(|o| o.get("more_values").is_some()) {
-                            entry["next_page"] = json!(selection.page + 2);
-                        }
-                        entry["options"] = json!(options);
-                        if let Some(quota) = offer.quota.filter(|_| selection.is_all()) {
-                            entry["quota"] = quota.iter().map(describe_quota).collect();
-                        }
-                    }
-                    Err(error) => entry["unavailable"] = json!(format!("{error:#}")),
-                }
-                (index, entry)
-            });
-        }
-        let mut agents = vec![Value::Null; count];
-        while let Some(done) = described.join_next().await {
-            let (index, entry) = done?;
-            agents[index] = entry;
-        }
+        // A search or a further page shows no quota.
+        let asked = self.offers(profiles, &cwd, selection.is_all()).await?;
+        let agents: Vec<Value> = asked
+            .iter()
+            .map(|a| describe_agent(a, &selection))
+            .collect();
         let mut list = json!({ "agents": agents });
-        if let Ok(notes) = notes.lock()
+        if let Ok(notes) = selection.notes.lock()
             && !notes.is_empty()
         {
             list["about_models"] = json!(*notes);
@@ -290,13 +313,124 @@ impl Agents {
         Ok(list)
     }
 
-    async fn ask(&self, request: AskAgent, user: &impl User) -> Result<Answer> {
-        let profile = self.find(&request.agent)?;
+    /// The agents a pick is about, in the order of the profile file.
+    fn candidates(&self, pick: &Pick) -> Result<Vec<AgentProfile>> {
+        let ids = |agents: &[String]| -> Result<BTreeSet<String>> {
+            let found = agents.iter().map(|agent| Ok(self.find(agent)?.id));
+            found.collect()
+        };
+        let (only, not) = (ids(&pick.agents)?, ids(&pick.not_agents)?);
+        let mut profiles = self.profiles();
+        if profiles.is_empty() {
+            return Err(self.no_agents());
+        }
+        profiles.retain(|p| (only.is_empty() || only.contains(&p.id)) && !not.contains(&p.id));
+        if profiles.is_empty() {
+            bail!("`agents` and `not_agents` leave no agent.");
+        }
+        Ok(profiles)
+    }
+
+    /// Rank the models of `profiles`. An error if none is left, so there always is a best one.
+    async fn choose(&self, pick: &Pick, profiles: Vec<AgentProfile>, cwd: &Path) -> Result<Choice> {
+        let (catalog, scores) = self.models.load().await;
+        let scores = scores.context(
+            "The scores of the models could not be loaded, so nothing can be picked: name an `agent`.",
+        )?;
+        if catalog.is_none() && !pick.accepts.is_empty() {
+            bail!("What the models accept could not be loaded: leave out `accepts`.");
+        }
+        let criteria = Criteria::new(pick, &scores)?;
+        let asked = self.offers(profiles, cwd, true).await?;
+        let mut candidates = Vec::new();
+        let mut unavailable = Vec::new();
+        for asked in &asked {
+            let offer = match &asked.offer {
+                Ok(offer) => offer,
+                Err(error) => {
+                    let reason = Reason::Unavailable(format!("{error:#}"));
+                    unavailable.push((asked.profile.id.clone(), reason));
+                    continue;
+                }
+            };
+            let models = match find_option(&offer.options, "model").map(|option| &option.kind) {
+                Some(ConfigOptionKindUi::Select {
+                    current_value,
+                    options,
+                }) => {
+                    let offered = options.iter().map(|choice| {
+                        let (value, name) = (&*choice.value, &*choice.name);
+                        let known = catalog
+                            .as_deref()
+                            .and_then(|c| models::find(c, value, name));
+                        Offered {
+                            value,
+                            name,
+                            is_default: value == current_value,
+                            scores: models::rated(&scores, value, name),
+                            accepts: known.map(models::accepts),
+                        }
+                    });
+                    offered.collect()
+                }
+                _ => Vec::new(),
+            };
+            candidates.push(Candidate {
+                agent: &asked.profile.id,
+                is_remote: is_remote(&asked.profile),
+                prompt: &offer.prompt,
+                quota: offer.quota.as_deref().unwrap_or_default(),
+                quota_is_old: offer.quota_is_old,
+                models,
+            });
+        }
+        let (ranking, mut left_out) = pick::rank(&criteria, &candidates);
+        left_out.extend(unavailable);
+        if ranking.is_empty() {
+            let reasons = left_out
+                .iter()
+                .map(|(agent, why)| format!("\n{agent}: {why}"));
+            bail!(
+                "No model meets the `pick`, so nobody was asked.{}",
+                reasons.collect::<String>()
+            );
+        }
+        left_out.retain(|(_, reason)| reason.is_news());
+        let sources: BTreeSet<_> = criteria
+            .measures()
+            .map(|m| models::source(&m.kind))
+            .collect();
+        Ok(Choice {
+            ranking,
+            left_out,
+            sources,
+            asked,
+        })
+    }
+
+    /// The answer, and who was picked for it.
+    async fn ask(&self, request: AskAgent, user: &impl User) -> Result<(Answer, Option<String>)> {
+        let profiles = match (&request.agent, &request.pick) {
+            (Some(agent), None) => vec![self.find(agent)?],
+            (None, Some(pick)) => {
+                if request.session.is_some() {
+                    bail!("A `session` belongs to one agent: give that `agent`, not a `pick`.");
+                }
+                if request.options.contains_key("model") {
+                    bail!("The `pick` chooses the model: leave `model` out of the `options`.");
+                }
+                self.candidates(pick)?
+            }
+            (Some(_), Some(_)) => bail!(
+                "Give either `agent` or `pick`. To pick a model of one agent, put it into the \
+                 `agents` of the `pick`."
+            ),
+            (None, None) => bail!("Say who to ask: an `agent` by name, or a `pick`."),
+        };
         if !request.cwd.is_absolute() {
             bail!("`cwd` has to be an absolute path.");
         }
-        let remote = matches!(profile.source, AgentSource::Remote { .. });
-        if !remote && !request.cwd.is_dir() {
+        if !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
             bail!("`cwd` is no folder: {}", request.cwd.display());
         }
         let mut files = request.files;
@@ -307,16 +441,182 @@ impl Agents {
                 bail!("There is no file `{}` to attach.", file.display());
             }
         }
-        let agent = self.running(profile, &request.cwd).await?;
+        let mut options = request.options;
+        let mut choice = None;
+        let agent = if let Some(pick) = &request.pick {
+            let made = self.choose(pick, profiles, &request.cwd).await?;
+            // The option has an ID of the agent's own, which the caller can name too.
+            if let Some(id) = made.model_option().filter(|id| options.contains_key(*id)) {
+                bail!("The `pick` chooses the model: leave `{id}` out of the `options`.");
+            }
+            options.insert("model".into(), json!(made.best().model));
+            let agent = made.agent().context("the picked agent is gone")?;
+            user.progress(&format!("Picked {}", made.best()));
+            choice = Some(made);
+            agent
+        } else {
+            let profile = profiles.into_iter().next().context("no agent")?;
+            self.running(profile, &request.cwd).await?
+        };
         let prompt = Prompt {
             text: request.prompt,
             files,
             cwd: request.cwd,
             session: request.session,
-            options: request.options,
+            options,
         };
-        agent.ask(prompt, user).await
+        let answer = agent.ask(prompt, user).await;
+        match choice {
+            Some(choice) => {
+                let answer = answer.with_context(|| format!("Picked {}", choice.best()))?;
+                Ok((answer, Some(choice.to_string())))
+            }
+            None => Ok((answer?, None)),
+        }
     }
+}
+
+fn is_remote(profile: &AgentProfile) -> bool {
+    matches!(profile.source, AgentSource::Remote { .. })
+}
+
+/// An agent and what it answered.
+struct Asked {
+    profile: AgentProfile,
+    /// `None` if it could not be started.
+    agent: Option<Arc<Agent>>,
+    offer: Result<Offer>,
+}
+
+/// What came of a [`Pick`].
+struct Choice {
+    /// Best first, never empty.
+    ranking: Vec<Match>,
+    /// The agents the caller may want to know about.
+    left_out: Vec<(String, Reason)>,
+    sources: BTreeSet<&'static str>,
+    asked: Vec<Asked>,
+}
+
+impl Choice {
+    fn best(&self) -> &Match {
+        &self.ranking[0]
+    }
+
+    fn asked(&self) -> Option<&Asked> {
+        let mut asked = self.asked.iter();
+        asked.find(|asked| asked.profile.id == self.best().agent)
+    }
+
+    fn agent(&self) -> Option<Arc<Agent>> {
+        self.asked()?.agent.clone()
+    }
+
+    /// What the picked agent calls its option for the model.
+    fn model_option(&self) -> Option<&str> {
+        let offer = self.asked()?.offer.as_ref().ok()?;
+        Some(&find_option(&offer.options, "model")?.id)
+    }
+
+    /// The best `limit` of them.
+    fn describe(&self, limit: usize) -> Value {
+        let limit = limit.clamp(1, PAGE_SIZE);
+        let models: Vec<Value> = self
+            .ranking
+            .iter()
+            .take(limit)
+            .map(describe_match)
+            .collect();
+        let more = self.ranking.len() - models.len();
+        let mut list = json!({ "models": models });
+        if more > 0 {
+            list["more"] = json!(more);
+        }
+        if !self.left_out.is_empty() {
+            let left_out = self.left_out.iter();
+            let left_out = left_out.map(|(agent, why)| (agent.clone(), json!(why.to_string())));
+            list["left_out"] = Value::Object(left_out.collect());
+        }
+        list["sources"] = json!(self.sources);
+        list
+    }
+}
+
+/// What an answer says about it.
+impl std::fmt::Display for Choice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "picked: {}", self.best())?;
+        let left_out = self.left_out.iter();
+        let left_out: Vec<String> = left_out.map(|(a, why)| format!("{a} ({why})")).collect();
+        if !left_out.is_empty() {
+            write!(f, "\nleft out: {}", left_out.join(", "))?;
+        }
+        self.sources
+            .iter()
+            .try_for_each(|source| write!(f, "\n{source}"))
+    }
+}
+
+fn describe_match(found: &Match) -> Value {
+    let mut entry = json!({ "agent": found.agent });
+    if found.is_remote {
+        entry["remote"] = json!(true);
+    }
+    entry["model"] = json!(found.model);
+    if says_more(&found.name, &found.model) {
+        entry["name"] = json!(found.name);
+    }
+    entry["vendor"] = json!(found.vendor);
+    let values = found.values.iter();
+    let mut values: Map<_, _> = values
+        .map(|(name, value)| (name.clone(), models::number(pick::rounded(*value))))
+        .collect();
+    if let Some(quota) = found.quota {
+        values.insert("quota".into(), models::number(quota.floor()));
+    }
+    entry["values"] = Value::Object(values);
+    if found.quota_is_old {
+        entry["quota_is_old"] = json!(true);
+    }
+    entry
+}
+
+fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
+    let profile = &asked.profile;
+    let mut entry = json!({ "id": profile.id, "name": profile.name });
+    if is_remote(profile) {
+        // It works on its own machine: a folder of this one means nothing there.
+        entry["remote"] = json!(true);
+    }
+    // Also of an agent that is not logged in.
+    let description = asked.agent.as_ref().and_then(|agent| agent.description());
+    if let Some(Value::Object(mut description)) = description
+        && selection.detailed
+        && selection.is_all()
+    {
+        // It is v2's form in any case, not what the agent speaks.
+        description.remove("protocolVersion");
+        entry["initialize"] = Value::Object(description);
+    }
+    match &asked.offer {
+        Ok(offer) => {
+            entry["accepts"] = accepts(&offer.prompt);
+            let options = offer.options.iter();
+            let options: Vec<Value> = options.filter_map(|o| describe(o, selection)).collect();
+            if options.iter().any(|o| o.get("more_values").is_some()) {
+                entry["next_page"] = json!(selection.page + 2);
+            }
+            entry["options"] = json!(options);
+            if let Some(quota) = offer.quota.as_ref().filter(|_| selection.is_all()) {
+                entry["quota"] = quota.iter().map(describe_quota).collect();
+                if offer.quota_is_old {
+                    entry["quota_is_old"] = json!(true);
+                }
+            }
+        }
+        Err(error) => entry["unavailable"] = json!(format!("{error:#}")),
+    }
+    entry
 }
 
 /// The kinds of content the agent takes in a prompt. It says so for itself, not for each model.
@@ -504,11 +804,14 @@ impl User for Client {
     }
 }
 
-fn answer_result(answer: Result<Answer>) -> CallToolResult {
+fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
     let text = ContentBlock::text;
     match answer {
-        Ok(answer) => {
+        Ok((answer, picked)) => {
             let mut about = format!("session: {}", answer.session);
+            if let Some(picked) = picked {
+                about.push_str(&format!("\n{picked}"));
+            }
             if let Some(reason) = &answer.stop_reason {
                 about.push_str(&format!("\nstopped early: {reason}"));
             }
@@ -574,14 +877,16 @@ impl ServerHandler for Server {
             AGENT_INFO,
             "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
              its session options (models, modes, ...) with the default and possible values, and the \
-             account's quota where the agent tells it. Starts agents that are not running yet, so \
-             the first call can take a while.",
+             account's quota where the agent tells it. With `pick`: only the best models by a \
+             score, in a few lines. Starts agents that are not running yet, so the first call can \
+             take a while.",
             schema_for_type::<AgentInfo>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
         let ask = Tool::new(
             ASK_AGENT,
-            "Give an agent a prompt and get its answer and session ID. Runs in the background \
+            "Give an agent a prompt and get its answer and session ID. Name the `agent`, or have \
+             it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
              if the client supports tasks. The agent can change files in `cwd` as far as its \
              mode allows; what it needs permission for goes to the user.",
             schema_for_type::<AskAgent>(),

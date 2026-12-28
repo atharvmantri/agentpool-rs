@@ -3,6 +3,9 @@
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled,
 //! `fail` ends with an error, `short` is over before it was told that it runs, `form` asks
 //! something that belongs to no session, `files` tells what is attached, anything else is echoed with the session's options.
+//!
+//! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
+//! `quota` and does not tell any more after 40 %, or learns that only `in-session`.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -47,6 +50,10 @@ fn idle(session: &str, reason: &str) {
     );
 }
 
+fn is(kind: &str) -> bool {
+    std::env::args().nth(1).as_deref() == Some(kind)
+}
+
 fn options(model: &str, mode: &str) -> Value {
     let select = |id: &str, current: &str, values: &[&str]| {
         let options = values.iter();
@@ -59,7 +66,7 @@ fn options(model: &str, mode: &str) -> Value {
         })
     };
     let mut models = vec!["small", "large"];
-    if std::env::args().nth(1).as_deref() == Some("many") {
+    if is("many") {
         models.extend(["3", "4", "5", "6", "7", "8", "9", "10", "11"]);
     }
     // More than anyone wants to read at once.
@@ -86,6 +93,7 @@ fn main() {
         mode: "edit".into(),
         prompts: 0,
     };
+    let mut used = 0.0;
     let mut folder = std::path::PathBuf::new();
     let mut hanging: Option<String> = None;
     let mut asking: Option<(String, usize)> = None;
@@ -119,10 +127,24 @@ fn main() {
                 "capabilities": { "session": { "options": {}, "prompt": { "image": {} } }, "quota": {} },
                 "_meta": { "fake": { "steering": true } },
             })),
-            "quota/status" => respond(json!({ "pools": [{
-                "poolId": "plan",
-                "meters": [{ "meterId": "week", "usedPercent": 42.0 }],
-            }] })),
+            "quota/status" if !is("quota") || used < 40.0 => {
+                if is("quota") || !sessions.is_empty() {
+                    used += 10.0;
+                }
+                if is("in-session") && used == 0.0 {
+                    respond(json!({ "pools": [] }));
+                    continue;
+                }
+                let changes = is("quota") || is("in-session");
+                let used = if changes { used } else { 42.0 };
+                respond(json!({ "pools": [{
+                    "poolId": "plan", "meters": [{ "meterId": "week", "usedPercent": used }],
+                }] }));
+            }
+            "session/close" => {
+                sessions.remove(&session);
+                respond(json!({}));
+            }
             "session/options" => respond(json!({ "configOptions": options("small", "edit") })),
             "session/new" => {
                 folder = params["cwd"].as_str().unwrap().into();

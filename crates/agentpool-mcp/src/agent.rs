@@ -23,8 +23,8 @@ use crate::questions::{Question, Reply};
 /// Starting an agent can mean downloading it first.
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// The quota comes without being asked for, right after the handshake.
-const QUOTA_TIMEOUT: Duration = Duration::from_secs(3);
+/// Without an answer in this time, the quota told before counts. Claude Code gives up after 5 s.
+const QUOTA_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long an `idle` that came before the agent took the prompt has to stand to be its end.
 const SETTLE_TIME: Duration = Duration::from_secs(2);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,6 +64,8 @@ pub struct Offer {
     pub prompt: PromptCapabilitiesInfo,
     pub options: Vec<ConfigOptionUi>,
     pub quota: Option<Vec<QuotaPoolUi>>,
+    /// It is what the agent told before: it was not asked again, or did not answer.
+    pub quota_is_old: bool,
 }
 
 pub struct Agent {
@@ -71,6 +73,8 @@ pub struct Agent {
     state: Arc<Mutex<State>>,
     changed: Arc<watch::Sender<()>>,
     worker: Mutex<Option<smol::Task<()>>>,
+    /// Whether the agent has to have a session to tell its quota, once that is known.
+    quota_needs_session: tokio::sync::Mutex<Option<bool>>,
 }
 
 struct State {
@@ -81,6 +85,8 @@ struct State {
     /// Sessions of earlier processes that were asked for.
     resumed: HashMap<String, Resume>,
     options: Loading,
+    /// Sessions that were only opened to learn the quota, until the agent has closed them.
+    closing: HashSet<String>,
     /// The turn running in a session.
     turns: HashMap<String, Turn>,
     /// Sessions whose turn was cancelled before the agent had its prompt.
@@ -154,6 +160,7 @@ impl Agent {
             requests: 0,
             resumed: HashMap::new(),
             options: Loading::Waiting,
+            closing: HashSet::new(),
             turns: HashMap::new(),
             doomed: HashSet::new(),
             errors: HashMap::new(),
@@ -177,6 +184,7 @@ impl Agent {
             state,
             changed,
             worker: Mutex::new(Some(worker)),
+            quota_needs_session: tokio::sync::Mutex::default(),
         })
     }
 
@@ -259,8 +267,9 @@ impl Agent {
         self.lock().conn.description.clone()
     }
 
-    /// The options of a session in `cwd` (models, modes, ...) and the account's quota.
-    pub async fn offer(&self, cwd: &Path) -> Result<Offer> {
+    /// The options of a session in `cwd` (models, modes, ...) and the account's quota, asked for
+    /// afresh `with_quota`.
+    pub async fn offer(self: &Arc<Self>, cwd: &Path, with_quota: bool) -> Result<Offer> {
         self.connected().await?;
         let (queries, has_quota) = {
             let mut state = self.lock();
@@ -288,20 +297,63 @@ impl Agent {
             // Without `session/options` the core has opened a first session, which tells them.
             self.lock().conn.active_thread().config_options().to_vec()
         };
-        let quota = if has_quota {
-            let known = self.within(QUOTA_TIMEOUT, "tell its quota", |state| {
-                state.conn.quota.clone()
-            });
-            known.await.ok()
+        let told = if has_quota && with_quota {
+            // In a task of its own: a session opened for it is closed also if nobody waits any more.
+            let (agent, cwd) = (Arc::clone(self), cwd.to_path_buf());
+            let asked = tokio::spawn(async move { agent.fresh_quota(&cwd).await });
+            asked.await.ok().flatten()
         } else {
             None
         };
-        let prompt = self.lock().conn.capabilities.prompt.clone();
+        let state = self.lock();
+        let quota_is_old = told.is_none() && state.conn.quota.is_some();
         Ok(Offer {
-            prompt,
+            prompt: state.conn.capabilities.prompt.clone(),
             options,
-            quota,
+            quota: told.or_else(|| state.conn.quota.clone()),
+            quota_is_old,
         })
+    }
+
+    /// The quota as it is now: what the agent uses elsewhere it may not tell by itself.
+    ///
+    /// Claude Code learns its quota through a session, and without one repeats what it knew. The
+    /// session needs no prompt for it.
+    async fn fresh_quota(&self, cwd: &Path) -> Option<Vec<QuotaPoolUi>> {
+        // One after the other: they would open and close sessions for each other.
+        let mut needs_session = self.quota_needs_session.lock().await;
+        let has_session = {
+            let state = self.lock();
+            let mut sessions = state.conn.sessions.keys();
+            sessions.any(|session| !state.closing.contains(session))
+        };
+        if has_session || *needs_session != Some(true) {
+            let told = self.ask_quota().await?;
+            if has_session || *needs_session == Some(false) || !told.is_empty() {
+                return Some(told);
+            }
+        }
+        let session = self.create(cwd).await.ok()?;
+        let told = self.ask_quota().await;
+        {
+            let mut state = self.lock();
+            state.closing.insert(session.clone());
+            state.conn.send(AgentRequest::CloseSession {
+                session_id: session,
+            });
+        }
+        let told = told?;
+        if needs_session.is_none() || !told.is_empty() {
+            *needs_session = Some(!told.is_empty());
+        }
+        Some(told)
+    }
+
+    async fn ask_quota(&self) -> Option<Vec<QuotaPoolUi>> {
+        let (reply, answer) = async_channel::bounded(1);
+        self.lock().conn.send(AgentRequest::QueryQuota { reply });
+        let told = tokio::time::timeout(QUOTA_TIMEOUT, answer.recv()).await;
+        told.ok()?.ok()?.ok()
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
@@ -665,6 +717,7 @@ impl State {
             }
             // One that could not be opened is closed too, before the error tells why.
             AgentEvent::SessionClosed { session_id } => {
+                self.closing.remove(session_id);
                 if matches!(self.resumed.get(session_id), Some(Resume::Open)) {
                     self.resumed.remove(session_id);
                 }
@@ -810,7 +863,7 @@ pub fn category_name(category: ConfigCategoryUi) -> Option<&'static str> {
     }
 }
 
-fn find_option<'a>(options: &'a [ConfigOptionUi], key: &str) -> Option<&'a ConfigOptionUi> {
+pub fn find_option<'a>(options: &'a [ConfigOptionUi], key: &str) -> Option<&'a ConfigOptionUi> {
     options.iter().find(|option| option.id == key).or_else(|| {
         options
             .iter()

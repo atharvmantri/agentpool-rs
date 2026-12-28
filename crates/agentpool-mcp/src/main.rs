@@ -4,6 +4,7 @@
 
 mod agent;
 mod models;
+mod pick;
 mod questions;
 mod server;
 

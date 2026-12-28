@@ -224,6 +224,95 @@ fn picker_connection_waits_for_model_before_first_session() {
     });
 }
 
+#[test]
+fn the_quota_can_be_asked_for_again() {
+    use agent_client_protocol::v2::schema::{
+        AgentCapabilities, InitializeResponse, QuotaCapabilities, QuotaMeter, QuotaPool,
+        QuotaStatusRequest, QuotaStatusResponse, SessionCapabilities, SessionOptionsCapabilities,
+    };
+
+    smol::block_on(async {
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let agent_task = smol::spawn(async move {
+            let mut asked = 0;
+            let _ = Agent
+                .v2()
+                .on_receive_request(
+                    async move |_req: InitializeRequest,
+                                responder: Responder<InitializeResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        let info = Implementation::new("Quota", "1");
+                        // With this, the client opens no session at the start.
+                        let sessions =
+                            SessionCapabilities::new().options(SessionOptionsCapabilities::new());
+                        let capabilities = AgentCapabilities::new()
+                            .quota(QuotaCapabilities::new())
+                            .session(sessions);
+                        responder.respond(
+                            InitializeResponse::new(ProtocolVersion::V2, info)
+                                .capabilities(capabilities),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: QuotaStatusRequest,
+                                responder: Responder<QuotaStatusResponse>,
+                                _cx: ConnectionTo<Client>| {
+                        asked += 1;
+                        if asked > 2 {
+                            return responder
+                                .respond_with_error(agent_client_protocol::Error::internal_error());
+                        }
+                        let meter = QuotaMeter::new("week").used_percent(f64::from(asked));
+                        let pool = QuotaPool::new("plan", vec![meter]);
+                        responder.respond(QuotaStatusResponse::new(vec![pool]))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport)
+                .await;
+        });
+        let (req_tx, req_rx) = async_channel::unbounded::<AgentRequest>();
+        let (ev_tx, ev_rx) = async_channel::unbounded::<AgentEvent>();
+        let setup = SessionSetupOptions {
+            defer_initial_session: true,
+            ..Default::default()
+        };
+        let client_task = smol::spawn(async move {
+            run_connection_with_transport(
+                client_transport,
+                "quota-agent",
+                Vec::new(),
+                std::env::temp_dir(),
+                setup,
+                &req_rx,
+                &ev_tx,
+            )
+            .await
+        });
+        let used = |pools: &[QuotaPoolUi]| pools[0].meters[0].used_percent;
+        let told = async || loop {
+            if let AgentEvent::QuotaUpdated(pools) = ev_rx.recv().await.unwrap() {
+                break used(&pools);
+            }
+        };
+        let ask = async || {
+            let (reply, answer) = async_channel::bounded(1);
+            let request = AgentRequest::QueryQuota { reply };
+            req_tx.send(request).await.unwrap();
+            answer.recv().await.unwrap()
+        };
+        // The first is asked for by the worker itself.
+        assert_eq!(told().await, Some(1.0));
+        assert_eq!(used(&ask().await.unwrap()), Some(2.0));
+        assert_eq!(told().await, Some(2.0));
+        assert!(ask().await.is_err());
+        client_task.cancel().await;
+        agent_task.cancel().await;
+    });
+}
+
 fn unwrap_session_event(ev: &AgentEvent) -> &AgentEvent {
     match ev {
         AgentEvent::SessionEvent { event, .. } => event.as_ref(),

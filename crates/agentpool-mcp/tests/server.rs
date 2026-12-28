@@ -42,6 +42,8 @@ impl Client {
             profile("v1-echo", example("fake_v1_agent"), &["echo"]),
             profile("broken", folder.path().join("missing"), &[]),
             profile("many", example("fake_agent"), &["many"]),
+            profile("quota", example("fake_agent"), &["quota"]),
+            profile("in-session", example("fake_agent"), &["in-session"]),
         ] });
         std::fs::write(&profiles, agents.to_string()).unwrap();
         // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -184,7 +186,7 @@ fn lists_models_modes_and_quota_and_says_what_is_broken() {
     let mut client = Client::with_tasks();
     let (text, _) = texts(&client.call("agent_info", json!({})));
     let list: Value = serde_json::from_str(&text).unwrap();
-    let [fake, v1, v1_echo, broken, _] = list["agents"].as_array().unwrap().as_slice() else {
+    let [fake, v1, v1_echo, broken, ..] = list["agents"].as_array().unwrap().as_slice() else {
         panic!("{list}");
     };
     assert_eq!(fake["id"], "fake");
@@ -293,6 +295,142 @@ fn models_are_described_with_what_the_catalog_knows() {
     large.as_object_mut().unwrap().remove("design_arena_elo");
     let (values, more) = models(json!({ "agent": "many" }));
     assert_eq!((&values[1], more), (&large, true));
+}
+
+/// `agent_info` with a pick among `agents`.
+fn best(client: &mut Client, agents: &[&str], limit: usize) -> Value {
+    let pick = json!({ "best": "coding_agent", "agents": agents });
+    let result = client.call("agent_info", json!({ "pick": pick, "limit": limit }));
+    serde_json::from_str(&texts(&result).0).unwrap()
+}
+
+#[test]
+fn the_best_models_are_listed_shortly() {
+    let mut client = Client::with_tasks();
+    let agents = ["v1", "fake", "many", "broken"];
+    let mut list = best(&mut client, &agents, 2);
+    let broken = list["left_out"]["broken"].take();
+    assert!(
+        broken.as_str().unwrap().contains("not available"),
+        "{broken}"
+    );
+    let model = |agent: &str| {
+        json!({
+            "agent": agent, "model": "large", "vendor": "maker",
+            "values": { "coding_agent": 60, "quota": 58 },
+        })
+    };
+    let source = "Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; \
+        small differences mean little.";
+    // `v1` tells no quota.
+    let expected = json!({
+        "models": [model("fake"), model("many")], "more": 1, "left_out": { "broken": null },
+        "sources": [source],
+    });
+    assert_eq!(list, expected);
+}
+
+#[test]
+fn the_quota_is_asked_for_each_time() {
+    let mut client = Client::with_tasks();
+    let mut quota = || {
+        let found = best(&mut client, &["quota"], 1)["models"][0].take();
+        let is_old = found["quota_is_old"] == true;
+        (found["values"]["quota"].as_i64().unwrap(), is_old)
+    };
+    // The core has asked once after the start.
+    assert_eq!(quota(), (80, false));
+    assert_eq!(quota(), (70, false));
+    assert_eq!(quota(), (60, false));
+    assert_eq!(quota(), (60, true));
+}
+
+#[test]
+fn an_agent_that_tells_its_quota_only_in_a_session_gets_one() {
+    let mut client = Client::with_tasks();
+    for left in [90, 80] {
+        let list = best(&mut client, &["in-session"], 1);
+        assert_eq!(list["models"][0]["values"]["quota"], left, "{list}");
+    }
+}
+
+#[test]
+fn the_best_model_is_asked() {
+    let mut client = Client::with_tasks();
+    let pick =
+        json!({ "best": "coding_agent", "min": { "quota": 50 }, "not_agents": ["in-session"] });
+    let more = json!({ "agent": null, "pick": pick, "options": { "mode": "read-only" } });
+    let (answer, about) = client.finish("hello", more);
+    assert_eq!(answer, "hello (prompt 1, large, read-only)");
+    let about: Vec<&str> = about.lines().collect();
+    let [session, picked, left_out, source] = about.as_slice() else {
+        panic!("{about:?}");
+    };
+    // The model is the same everywhere, but `quota` has more left.
+    let expected = "picked: quota with the model large (coding_agent 60, quota 80 % left)";
+    assert_eq!((*session, *picked), ("session: session-1", expected));
+    assert!(left_out.contains("v1 (tells no quota)"), "{left_out}");
+    assert!(source.contains("Artificial Analysis"), "{source}");
+    let more = json!({ "agent": "quota", "session": "session-1" });
+    assert_eq!(
+        client.finish("again", more).0,
+        "again (prompt 2, large, read-only)"
+    );
+}
+
+#[test]
+fn a_pick_that_can_not_be_met_asks_nobody() {
+    let mut client = Client::with_tasks();
+    let best = json!({ "best": "coding_agent", "agents": ["fake", "v1"] });
+    let with = |key: &str, value: Value| {
+        let mut pick = best.clone();
+        pick[key] = value;
+        json!({ "agent": null, "pick": pick })
+    };
+    let mut two = with("agents", json!(["fake"]));
+    two["agent"] = json!("fake");
+    let mut in_session = with("agents", json!(["fake"]));
+    in_session["session"] = json!("session-1");
+    let mut with_model = with("agents", json!(["fake"]));
+    with_model["options"] = json!({ "model": "small" });
+    let mut wrong_mode = with("agents", json!(["fake"]));
+    wrong_mode["options"] = json!({ "mode": "none" });
+    for (more, hint) in [
+        (
+            with("min", json!({ "quota": 60 })),
+            "\nfake: 58 % of its quota left\nv1: tells no quota",
+        ),
+        (
+            with("not_vendor", json!(["Maker"])),
+            "fake: only has models of makers",
+        ),
+        (with("not_vendor", json!(["marker"])), "Known: maker"),
+        (
+            with("best", json!("code")),
+            "indexes: coding_agent, legal; categories",
+        ),
+        (with("not_agents", json!(["nobody"])), "no agent `nobody`"),
+        (with("not_agents", json!(["fake", "v1"])), "leave no agent"),
+        (json!({ "agent": null }), "Say who"),
+        (two, "either `agent` or `pick`"),
+        (in_session, "belongs to one agent"),
+        (with_model, "leave `model` out"),
+    ] {
+        let task = client.start("hello", more);
+        let state = client.wait(&task);
+        assert_eq!(state["result"]["isError"], true, "{state}");
+        let error = texts(&state["result"]).0;
+        assert!(error.contains(hint), "{error}");
+    }
+    // None of them has got to a session.
+    assert_eq!(client.finish("hello", json!({})).1, "session: session-1");
+
+    let task = client.start("hello", wrong_mode);
+    let error = texts(&client.wait(&task)["result"]).0;
+    assert!(
+        error.starts_with("Picked fake") && error.contains("read-only"),
+        "{error}"
+    );
 }
 
 #[test]

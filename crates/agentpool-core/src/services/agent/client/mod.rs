@@ -58,8 +58,8 @@ use super::mcp_bridge::McpAcpBridge;
 use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
     ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision,
-    PermissionOptionUi, PromptCapabilitiesInfo, SessionCapabilitiesInfo, SessionSetupOptions,
-    SessionSummary, SlashCommandUi, generate_idempotency_key,
+    PermissionOptionUi, PromptCapabilitiesInfo, QuotaPoolUi, SessionCapabilitiesInfo,
+    SessionSetupOptions, SessionSummary, SlashCommandUi, generate_idempotency_key,
 };
 use super::profiles::AgentLaunchTarget;
 #[cfg(feature = "registry")]
@@ -235,6 +235,22 @@ impl ConnectionCtx {
 
     fn lock_routing(&self) -> std::sync::MutexGuard<'_, SessionRouting> {
         self.routing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ask for the quota, and tell it to the UI unless the agent has sent a newer one meanwhile.
+    async fn query_quota(
+        &self,
+        notifications: &AtomicU64,
+    ) -> Result<Vec<QuotaPoolUi>, agent_client_protocol::Error> {
+        let revision = notifications.load(Ordering::Relaxed);
+        let request = self.connection.send_request(QuotaStatusRequest::new());
+        let snapshot = request.block_task().await?;
+        let pools = convert_quota_pools(snapshot.pools);
+        if notifications.load(Ordering::Relaxed) == revision {
+            let event = AgentEvent::QuotaUpdated(pools.clone());
+            let _ = self.event_tx.try_send(event);
+        }
+        Ok(pools)
     }
 
     fn emit_auth_required(&self, message: Option<String>) {
@@ -805,6 +821,7 @@ async fn wait_for_connect(
             | AgentRequest::RetrySession
             | AgentRequest::Logout
             | AgentRequest::QueryAuthStatus
+            | AgentRequest::QueryQuota { .. }
             | AgentRequest::QuerySessionStatus { .. }
             | AgentRequest::QuerySessionOptions { .. }
             | AgentRequest::ListProviders
@@ -1592,18 +1609,8 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                 let quota_ctx = ctx.clone();
                 let quota_notifications = Arc::clone(&quota_notifications);
                 let _ = connection.spawn(async move {
-                    let revision = quota_notifications.load(Ordering::Relaxed);
-                    if let Ok(snapshot) = quota_ctx
-                        .connection
-                        .send_request(QuotaStatusRequest::new())
-                        .block_task()
-                        .await
-                        && quota_notifications.load(Ordering::Relaxed) == revision
-                    {
-                        let _ = quota_ctx.event_tx.try_send(AgentEvent::QuotaUpdated(
-                            convert_quota_pools(snapshot.pools),
-                        ));
-                    }
+                    // Not asked for by anyone: without an answer there is just no quota.
+                    let _ = quota_ctx.query_quota(&quota_notifications).await;
                     Ok(())
                 });
             }
@@ -2671,6 +2678,18 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                         ));
                                     }
                                 }
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::QueryQuota { reply } => {
+                            if !ctx.capabilities.can_quota {
+                                continue;
+                            }
+                            let task_ctx = ctx.clone();
+                            let quota_notifications = Arc::clone(&quota_notifications);
+                            let _ = connection.spawn(async move {
+                                let quota = task_ctx.query_quota(&quota_notifications).await;
+                                let _ = reply.try_send(quota.map_err(|err| err.to_string()));
                                 Ok(())
                             });
                         }

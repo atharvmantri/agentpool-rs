@@ -29,8 +29,49 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   content: "gemini video".
 - **Long lists** come in pages of 50 values (`page`), and `search` finds values by words of their
   ID, name or description, in one agent or in all: opencode alone has more than a thousand models.
+- **By stats instead of by name.** Both tools take a `pick`: `ask_agent` asks the best model that
+  meets it, `agent_info` lists the best ones (5, or `limit`). See [below](#pick).
 - **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
   the prompt isn't sent.
+
+## Pick
+
+"The best coding model that is not from Anthropic, with at least 20 % of its quota left":
+
+```json
+{"pick": {"best": "coding_agent", "min": {"quota": 20}, "not_vendor": ["anthropic"]}, "prompt": "...", "cwd": "/..."}
+```
+
+| Field | |
+|---|---|
+| `best` | the highest value wins: an index of Artificial Analysis (`coding_agent`, `intelligence`, `cyber`, ...), a category of Design Arena (`website`, `3d`, `dataviz`, ...) or `speed` |
+| `min` | lower limits by the same names, and `quota` (percent left) |
+| `not_vendor` | makers whose models are out, as in OpenRouter's IDs |
+| `accepts` | content the model has to take: `text`, `image`, `audio`, `video`, `pdf` |
+| `agents`, `not_agents` | only these agents, or all but these. Without them all count, also remote ones |
+
+The answer says who was picked and why, and which agents could not be compared:
+
+```text
+session: 01a2b3
+picked: codex with the model gpt-6.3-astra (coding_agent 55, quota 64 % left)
+left out: gemini (tells no quota)
+Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; small differences mean little.
+```
+
+- A name that does not exist is an error that lists those that do. If no model is left, nobody is
+  asked, and the error says why for each agent.
+- A model without the value asked for can't win or pass a limit.
+- Of equal models, that of a local agent goes before a remote one, then the one with more quota
+  left, then the order of `agents.json`. If an agent has a model under several values, its default
+  is taken, or else the first.
+- A category that both arenas of Design Arena have needs its arena: `models/3d` or `agents/3d`.
+- The quota is asked for each time. The lowest of the plan's windows counts. A pool named after a
+  model ("Opus weekly") counts only for that model, and credits or extra usage only if there is no
+  plan.
+- `options` still apply, except for the model. If the picked agent fails, no other is tried.
+- A remote agent can't see `cwd` or files of this machine. Leave it out with `not_agents` if that
+  matters.
 
 ## Install
 
@@ -82,6 +123,9 @@ still running then ends too.
 - An agent's `accepts` is what it says of itself. A model's is what the model can do: the agent may
   still not pass it on, and ACP has no content type for video. A video is
   attached as a link to the file.
+- Not every agent tells its quota. Claude Code does with a subscription, not with an API key, and
+  only while it has a session: one is opened for it and closed again. If an agent does not answer
+  in 6 seconds, what it told before is shown, with `quota_is_old`.
 - Agents say little about their models. The rest comes from [models.dev](https://models.dev), asked
   for at most once a day (without a network it is missing), and is not known for every model. Its
   prices are those of the API, not of a subscription.

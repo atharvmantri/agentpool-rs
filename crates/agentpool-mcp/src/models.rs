@@ -12,6 +12,8 @@ use models_dev::{Catalog, Model, Status};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
+use crate::pick::Kind;
+
 /// Nobody waits longer for what is only an extra.
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -24,6 +26,11 @@ const ELO: &str = "`design_arena_elo` is from Design Arena (https://www.designar
     OpenRouter, where people choose the better of two results: only comparable within a category.";
 const SPEED: &str = "`faster_than_percent` of the models on OpenRouter, by tokens per second there: a \
     subscription can be faster or slower.";
+/// The sources in short, for where the values stand by themselves.
+const BY_INDEX: &str = "Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; \
+    small differences mean little.";
+const BY_ELO: &str = "Elo: Design Arena (https://www.designarena.ai) via OpenRouter.";
+const BY_SPEED: &str = "Speed: percent of the models on OpenRouter that are slower there.";
 const MORE: &str =
     "Some models have more scores: use a `search` that finds fewer models to see them.";
 
@@ -94,6 +101,22 @@ pub fn find<'a>(catalog: &'a Catalog, value: &str, name: &str) -> Option<&'a Mod
     by_id.or_else(|| catalog.find_by_name(name))
 }
 
+/// The same model as OpenRouter lists it.
+pub fn rated<'a>(scores: &'a Scores, value: &str, name: &str) -> Option<&'a model_scores::Model> {
+    // One that is listed without scores has none, whatever its name is like.
+    let by_id = scores.find(value);
+    by_id.or_else(|| scores.find_by_name(name))
+}
+
+/// Where the values of a measure come from.
+pub fn source(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Index => BY_INDEX,
+        Kind::Elo { .. } => BY_ELO,
+        Kind::Speed => BY_SPEED,
+    }
+}
+
 /// What the model an agent offers as `value` and calls `name` can do, and how fast it is: `all`
 /// that is known, or what matters most. `notes` gets what has to be said about it.
 pub fn abilities(
@@ -102,9 +125,7 @@ pub fn abilities(
     all: bool,
     notes: &mut BTreeSet<&'static str>,
 ) -> Option<Map<String, Value>> {
-    // One that is listed without scores has none, whatever its name is like.
-    let by_id = scores.find(value);
-    let model = by_id.or_else(|| scores.find_by_name(name))?;
+    let model = rated(scores, value, name)?;
     let mut about = Map::new();
     let main = |index: &str| matches!(index, "coding_agent" | "intelligence");
     let indexes = model.indexes.iter();
@@ -138,7 +159,7 @@ pub fn abilities(
 }
 
 /// `60` and not `60.0`.
-fn number(number: f64) -> Value {
+pub fn number(number: f64) -> Value {
     if number.fract() == 0.0 {
         json!(number as i64)
     } else {

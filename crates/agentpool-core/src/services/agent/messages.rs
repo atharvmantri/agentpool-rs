@@ -141,6 +141,12 @@ pub enum AgentRequest {
     Logout,
     /// Query current authentication & account status (`auth/status`, `unstable_auth_status`).
     QueryAuthStatus,
+    /// Ask again for the quota (`quota/status`), which is asked for once after connecting. Comes
+    /// as `QuotaUpdated`, and to `reply` as the answer to this very request. The channel closes
+    /// without one if the agent can't tell its quota or ends before.
+    QueryQuota {
+        reply: async_channel::Sender<Result<Vec<QuotaPoolUi>, String>>,
+    },
     /// Query whether a session is currently open in memory or saved (`session/status`).
     QuerySessionStatus { session_id: String },
     /// Query pre-open config options and advisory commands (`session/options`).
