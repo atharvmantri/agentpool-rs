@@ -96,10 +96,77 @@ fn server(folder: &Folder) -> Command {
     ] {
         server.env(name, folder.path());
     }
+    git_settings(&mut server);
     server
         .arg("--agents")
         .arg(folder.path().join("agents.json"));
     server
+}
+
+/// Git without the user's configuration, for the tests and the agents.
+fn git_settings(command: &mut Command) {
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
+        command.env_remove(name);
+    }
+    for (name, value) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "Test"),
+        ("GIT_AUTHOR_EMAIL", "test@example.com"),
+        ("GIT_COMMITTER_NAME", "Test"),
+        ("GIT_COMMITTER_EMAIL", "test@example.com"),
+    ] {
+        command.env(name, value);
+    }
+}
+
+fn git(folder: &Path, arguments: &[&str]) -> String {
+    let mut git = Command::new("git");
+    git_settings(&mut git);
+    let done = git.args(arguments).current_dir(folder).output().unwrap();
+    assert!(done.status.success(), "{arguments:?}: {done:?}");
+    String::from_utf8(done.stdout).unwrap().trim().to_owned()
+}
+
+/// A repository with a commit, and in it the folder `sub`.
+fn repository(folder: &Folder) -> PathBuf {
+    let repo = folder.path().join("project");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    for file in ["a.txt", "sub/a.txt"] {
+        std::fs::write(repo.join(file), "first\n").unwrap();
+    }
+    // What the agent writes when it is cancelled.
+    std::fs::write(repo.join(".gitignore"), "cancelled\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "First"]);
+    repo
+}
+
+/// The repository's worktrees besides its own folder.
+fn worktrees(repo: &Path) -> Vec<PathBuf> {
+    let list = git(repo, &["worktree", "list", "--porcelain"]);
+    let folders = list
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "));
+    folders.skip(1).map(PathBuf::from).collect()
+}
+
+fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < PATIENCE, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The folder that an answer names.
+fn worktree_of(about: &str) -> PathBuf {
+    let line = about
+        .lines()
+        .find_map(|line| line.strip_prefix("worktree: "));
+    let (folder, _) = line.expect(about).rsplit_once(" (").expect(about);
+    PathBuf::from(folder)
 }
 
 impl Client {
@@ -1253,4 +1320,209 @@ fn the_app_sees_what_runs_and_can_cancel_and_stop_it() {
     app.stop().unwrap();
     shared.end();
     assert!(!app.is_there());
+}
+
+#[test]
+fn an_agent_works_in_a_worktree_and_its_changes_are_told() {
+    let mut client = Client::with_idle("0.2");
+    let repo = repository(&client.folder);
+    std::fs::write(repo.join("a.txt"), "mine\n").unwrap();
+    std::fs::write(repo.join("mine.txt"), "mine\n").unwrap();
+    git(
+        &repo,
+        &[
+            "stash",
+            "push",
+            "--quiet",
+            "mine.txt",
+            "--include-untracked",
+        ],
+    );
+    let state = |repo: &Path| {
+        let index = std::fs::read(repo.join(".git/index")).unwrap();
+        let shown = ["status", "stash list", "branch --all"]
+            .map(|show| git(repo, &show.split(' ').collect::<Vec<_>>()));
+        (index, shown)
+    };
+    let before = state(&repo);
+
+    let more = json!({ "cwd": repo, "worktree": true });
+    let (answer, about) = client.finish("edit", more);
+    assert_eq!(answer, "done");
+    let folder = worktree_of(&about);
+    assert_eq!(worktrees(&repo).len(), 1);
+    assert!(!folder.starts_with(&repo) && folder.join("new.txt").exists());
+    assert!(!about.contains("commits"), "{about}");
+    for expected in [
+        "\n first\n+changed\n",
+        "+++ b/new.txt\n@@ -0,0 +1 @@\n+new\n",
+        "project were not in it.",
+    ] {
+        assert!(about.contains(expected), "{about}");
+    }
+
+    // In the same one, also in a new process and from another folder.
+    client.wait_for_end_of_agents();
+    let cwd = client.folder.path().to_owned();
+    let more = json!({ "session": "session-1", "cwd": cwd, "worktree": true });
+    let (_, about) = client.finish("commit", more.clone());
+    assert_eq!(worktree_of(&about), folder);
+    assert!(about.contains(" Change a\ndiff"), "{about}");
+    assert!(about.contains("+changed\n+changed\n"), "{about}");
+    let (answer, _) = client.finish("where", more.clone());
+    assert!(same_folder(Path::new(&answer), &folder), "{answer}");
+
+    let long = "a long line\n".repeat(2000);
+    std::fs::write(folder.join("long.txt"), long).unwrap();
+    let (_, about) = client.finish("hello", more);
+    assert!(about.contains("long.txt | 2000 +++"), "{about}");
+    assert!(!about.contains("a long line"), "{about}");
+
+    assert_eq!(state(&repo), before);
+    // Changed worktrees stay.
+    drop(client.stdin.take());
+    assert!(client.server.wait().unwrap().success());
+    assert!(folder.join("new.txt").exists());
+}
+
+fn same_folder(one: &Path, other: &Path) -> bool {
+    std::fs::canonicalize(one).unwrap() == std::fs::canonicalize(other).unwrap()
+}
+
+#[test]
+fn an_unchanged_worktree_is_removed_until_the_session_goes_on() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let more = json!({
+        "cwd": repo.join("sub"), "worktree": true, "options": { "mode": "read-only" },
+    });
+    let (folder, about) = client.finish("where", more);
+    assert!(folder.ends_with("sub"), "{folder}");
+    assert!(about.contains("\nworktree: removed"), "{about}");
+    assert!(!Path::new(&folder).exists());
+    assert_eq!(worktrees(&repo), [] as [PathBuf; 0]);
+
+    // With what the caller has committed meanwhile, and the options of before.
+    std::fs::write(repo.join("later.txt"), "").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "Later"]);
+    let more = json!({ "cwd": folder, "session": "session-1" });
+    let (answer, _) = client.finish("hello", more.clone());
+    assert_eq!(answer, "hello (prompt 2, small, read-only)");
+    let (_, about) = client.finish("edit", more.clone());
+    let worktree = worktree_of(&about);
+    assert!(worktree.join("later.txt").exists());
+    assert!(about.contains("+++ b/sub/new.txt"), "{about}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("sub/a.txt")).unwrap(),
+        "first\n"
+    );
+
+    // The caller took the changes over and has removed it.
+    let path = worktree.to_str().unwrap();
+    git(&repo, &["worktree", "remove", "--force", path]);
+    let (answer, about) = client.finish("where", more.clone());
+    assert_eq!(answer, folder);
+    assert!(about.contains("\nworktree: removed"), "{about}");
+    client.finish("edit", more.clone());
+    std::fs::remove_dir_all(&worktree).unwrap();
+    assert_eq!(client.finish("where", more).0, folder);
+}
+
+#[test]
+fn a_worktree_needs_a_repository_and_a_new_session() {
+    let mut client = Client::with_tasks();
+    let empty = client.folder.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    git(&empty, &["init", "--quiet"]);
+    let outside = client.failure("hello", json!({ "worktree": true }));
+    assert!(outside.contains("not a git repository"), "{outside}");
+    let error = client.failure("hello", json!({ "worktree": true, "cwd": empty }));
+    assert!(error.contains("no commit yet"), "{error}");
+    assert_eq!(client.overview()["agents"], json!([]));
+
+    client.finish("hello", json!({}));
+    let more = json!({ "worktree": true, "session": "session-1" });
+    let error = client.failure("hello", more);
+    assert!(error.contains("no worktree of its own"), "{error}");
+}
+
+#[test]
+fn a_cancelled_prompt_leaves_a_worktree_only_with_changes() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let mut cancel = |prompt: &str, session: &str| {
+        let task = client.start(prompt, json!({ "cwd": repo, "worktree": true }));
+        client.overview_when(|overview| overview["prompts"][0]["session"] == session);
+        let folder = worktrees(&repo).pop().unwrap();
+        if prompt.starts_with("edit") {
+            wait_until("a change", || folder.join("new.txt").exists());
+        }
+        let cancel = json!({ "agent": "fake", "session": session });
+        client.call("cancel_prompt", cancel);
+        let state = client.wait(&task);
+        let (error, _) = texts(&state["result"]);
+        assert!(error.contains("\nworktree: "), "{error}");
+        folder
+    };
+    let unchanged = cancel("hang", "session-1");
+    wait_until("it is removed", || !unchanged.exists());
+    let changed = cancel("edit and hang", "session-2");
+
+    let more = json!({ "cwd": repo, "session": "session-2" });
+    let start = Instant::now();
+    let about = loop {
+        let (answer, about) = client.finish("hello", more.clone());
+        if !answer.contains("busy") {
+            break about;
+        }
+        assert!(start.elapsed() < PATIENCE, "{answer}");
+    };
+    assert!(same_folder(&worktree_of(&about), &changed));
+    let more = json!({ "cwd": repo, "session": "session-1" });
+    assert_eq!(
+        client.finish("hello", more).0,
+        "hello (prompt 2, small, edit)"
+    );
+
+    // When the client goes too.
+    client.start("hang", json!({ "cwd": repo, "worktree": true }));
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-3");
+    assert_eq!(worktrees(&repo).len(), 2);
+    drop(client.stdin.take());
+    assert!(client.server.wait().unwrap().success());
+    assert_eq!(worktrees(&repo).len(), 1);
+}
+
+#[test]
+fn an_agent_that_ends_in_a_worktree_can_go_on_there() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let more = json!({ "cwd": repo, "worktree": true });
+    client.finish("edit", more);
+    let more = json!({ "cwd": repo, "session": "session-1" });
+    let error = client.failure("crash", more.clone());
+    assert!(
+        error.contains("\nworktree: ") && error.contains("+new"),
+        "{error}"
+    );
+    let (answer, _) = client.finish("hello", more);
+    assert_eq!(answer, "hello (prompt 3, small, edit)");
+}
+
+#[test]
+fn an_agent_that_can_not_open_sessions_again_keeps_its_worktree() {
+    let mut client = Client::with_tasks();
+    let repo = repository(&client.folder);
+    let more = json!({ "agent": "forgets", "cwd": repo, "worktree": true });
+    let (_, about) = client.finish("hello", more);
+    assert!(about.contains("(nothing was changed"), "{about}");
+    let folder = worktree_of(&about);
+    assert!(folder.exists());
+    let more = json!({ "agent": "forgets", "cwd": repo, "session": "session-1" });
+    let (answer, _) = client.finish("hello", more);
+    assert!(answer.starts_with("hello (prompt 2"), "{answer}");
+    drop(client.stdin.take());
+    assert!(client.server.wait().unwrap().success());
+    assert!(!folder.exists());
 }

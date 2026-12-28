@@ -4,10 +4,11 @@
 //! `fail` ends with an error, `short` is over before it was told that it runs, `form` asks
 //! something that belongs to no session, `files` tells what is attached, `meta` the `_meta` its
 //! session was opened with, `pid` its process, `crash` ends it, `careful` has it change its own mode,
-//! anything else is echoed with the session's options.
+//! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
+//! that, `edit and hang` does not end after it, anything else is echoed with the session's options.
 //!
-//! How many prompts a session had is kept in a file in its folder, so that another process can go on
-//! with it. It keeps neither the options nor the `_meta`.
+//! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
+//! another process can go on with it. It keeps neither the options nor the `_meta`.
 //!
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`.
@@ -65,7 +66,24 @@ fn is(kind: &str) -> bool {
 /// Where a session's prompts are counted.
 fn store(folder: &Path, session: &str) -> PathBuf {
     let kind = std::env::args().nth(1).unwrap_or_default();
-    folder.join(format!("{kind}{session}"))
+    let folder = std::fs::canonicalize(folder).unwrap();
+    let folder = folder.display().to_string();
+    let folder = folder.replace(|c: char| !c.is_alphanumeric(), "-");
+    PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!("{folder}-{kind}{session}"))
+}
+
+fn edit(folder: &Path) {
+    let old = std::fs::read_to_string(folder.join("a.txt")).unwrap_or_default();
+    std::fs::write(folder.join("a.txt"), old + "changed\n").unwrap();
+    std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+}
+
+fn commit(folder: &Path) {
+    for arguments in [&["add", "."][..], &["commit", "-m", "Change a"]] {
+        let mut git = std::process::Command::new("git");
+        let git = git.args(arguments).current_dir(folder).output().unwrap();
+        assert!(git.status.success(), "{git:?}");
+    }
 }
 
 fn options(model: &str, mode: &str) -> Value {
@@ -105,6 +123,7 @@ fn options(model: &str, mode: &str) -> Value {
 
 fn main() {
     let mut sessions: HashMap<String, Session> = HashMap::new();
+    let mut made = 0;
     let new_session = |params: &Value| Session {
         model: "small".into(),
         mode: "edit".into(),
@@ -167,7 +186,8 @@ fn main() {
             "session/options" => respond(json!({ "configOptions": options("small", "edit") })),
             "session/new" => {
                 folder = params["cwd"].as_str().unwrap().into();
-                let session = format!("session-{}", sessions.len() + 1);
+                made += 1;
+                let session = format!("session-{made}");
                 sessions.insert(session.clone(), new_session(params));
                 respond(json!({
                     "sessionId": session, "configOptions": options("small", "edit"),
@@ -290,6 +310,22 @@ fn main() {
                     "pid" => {
                         say(&session, prompt, &std::process::id().to_string());
                         idle(&session, "end_turn");
+                    }
+                    "where" => {
+                        say(&session, prompt, &open.folder.display().to_string());
+                        idle(&session, "end_turn");
+                    }
+                    "edit" | "commit" => {
+                        edit(&open.folder);
+                        if text == "commit" {
+                            commit(&open.folder);
+                        }
+                        say(&session, prompt, "done");
+                        idle(&session, "end_turn");
+                    }
+                    "edit and hang" => {
+                        edit(&open.folder);
+                        hanging = Some(session);
                     }
                     "crash" => return,
                     "careful" => {

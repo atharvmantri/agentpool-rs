@@ -18,6 +18,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   returns at once, and the client gets the answer when it is there. Other clients wait for it.
 - **Files.** `files` attaches images, audio and short texts as the agent accepts them (up to 10 MB,
   20 MB and 256 KB), and everything else as a link, which a remote agent can't open.
+- **A worktree of its own.** With `worktree`, the agent works in a new git worktree, and the answer
+  tells what it has changed. See [below](#worktrees).
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
@@ -78,6 +80,36 @@ Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; sma
 - `options` still apply, except for the model. If the picked agent fails, no other is tried.
 - A remote agent can't see `cwd` or files of this machine. Leave it out with `not_agents` if that
   matters.
+
+## Worktrees
+
+With `"worktree": true` several agents can change the same repository at once, each in a folder of its own:
+
+```text
+session: 01a2b3
+worktree: /home/me/.local/state/agentpool-rs/worktrees/project-261228-140311042 (made at 87468e2f1c)
+commits, newest first:
+3fd01b7 Fix the parser
+diff with uncommitted changes:
+diff --git a/src/parser.rs b/src/parser.rs
+...
+The uncommitted changes in /home/me/project were not in it.
+```
+
+- It starts at the `HEAD` of the repository of `cwd`, detached: there is no branch to clean up. If `cwd` is a
+  subfolder, the agent works in the same one there.
+- The diff has everything since then: commits, uncommitted changes and new files, but no files that git
+  ignores. If it is longer than 10,000 bytes, only its statistics are shown.
+- A worktree with changes stays until you remove it (`git worktree remove`). Take the commits over with
+  `git cherry-pick` or `git merge` and their ID.
+- One without changes is removed after the answer, with ignored files such as build folders. A follow-up in
+  the `session` makes it anew in the same folder, at what is `HEAD` then. If the agent can't open its sessions
+  again, it stays until the server ends.
+- A follow-up goes on in the worktree by itself, whatever `cwd` it has. After a restart of the server the
+  worktree is a folder like any other: give it as the `cwd`.
+- Submodules are not checked out, and hooks such as `post-checkout` run as with any worktree. An agent
+  whose sandbox can only write in its folder may not be able to commit, as the commits are in the
+  repository; its changes are in the diff all the same.
 
 ## Install
 

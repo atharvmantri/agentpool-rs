@@ -1,19 +1,12 @@
 # Plan: more for `ask_agent`, and past sessions
 
-Status: planned (2026-12-28), nothing built yet. One after the other, each on its own: first the shared
+Status (2026-12-28): 1. is done. One after the other, each on its own: first the shared
 server, then 1. to 3., then the [hooks](hooks-plan.md), then 4., which uses their jq. The users are agents: one general mechanism with a powerful query
 is better than many options.
 
 ## 1. A worktree per prompt
 
-`ask_agent` gets a switch to work in a new git worktree of the repository of `cwd`, so that several agents
-can change the same repository at once.
-
-- It starts at the caller's `HEAD`; uncommitted changes are not in it, and the answer says so if there are any.
-- The answer has, besides the text, the folder, the commits and the diff (a long one as its statistics only).
-- A follow-up in the same `session` goes on in the same worktree.
-- Without changes it is removed at the end, otherwise it stays: merging or removing it is the caller's.
-- The caller's stashes and branches are never touched.
+Done: `worktree` in `ask_agent`, see [its README](../crates/agentpool-mcp/README.md#worktrees).
 
 ## 2. Answers after a schema
 

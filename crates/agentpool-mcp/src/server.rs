@@ -29,6 +29,7 @@ use crate::models::{self, Models};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::prompts::Prompts;
 use crate::questions::Question;
+use crate::worktree::{Origin, Worktree};
 
 const AGENT_INFO: &str = "agent_info";
 const ASK_AGENT: &str = "ask_agent";
@@ -166,6 +167,11 @@ struct AskAgent {
     prompt: String,
     /// The folder the agent works in, as an absolute path.
     cwd: PathBuf,
+    /// Have the agent work in a new git worktree of the repository of `cwd`, at its `HEAD`. The
+    /// answer has its folder, the commits and the diff. It stays for you to merge or remove, but
+    /// is removed if nothing was changed. Follow-ups in the `session` go on in it.
+    #[serde(default)]
+    worktree: bool,
     /// Files to attach, as absolute paths or relative to `cwd`. Images, audio and short texts go
     /// into the prompt itself if the agent accepts them (`agent_info`), others as a link to the
     /// file, which the agent can open.
@@ -292,10 +298,22 @@ impl Agents {
         Ok(in_use)
     }
 
-    /// Cancel all turns and end all agents.
+    /// Cancel all turns and end all agents. Their unchanged worktrees go too.
     pub async fn shut_down(&self) {
         let agents = std::mem::take(&mut *self.running.lock().await);
         shut_down(agents.into_values()).await;
+        let worktrees: Vec<_> = {
+            let sessions = self.sessions.lock().expect("sessions");
+            sessions.values().flat_map(Sessions::worktrees).collect()
+        };
+        let remove = move || worktrees.iter().for_each(Worktree::remove_unchanged);
+        let _ = tokio::task::spawn_blocking(remove).await;
+    }
+
+    /// The one that `session` of `agent` works in.
+    fn worktree(&self, agent: &str, session: &str) -> Option<Worktree> {
+        let sessions = self.sessions.lock().expect("sessions");
+        sessions.get(agent)?.worktree(session)
     }
 
     /// What is going on, of all clients.
@@ -535,7 +553,7 @@ impl Agents {
         client: Option<String>,
         user: &impl User,
     ) -> Result<(Answer, Option<String>)> {
-        let profiles = match (&request.agent, &request.pick) {
+        let mut profiles = match (&request.agent, &request.pick) {
             (Some(agent), None) => vec![self.find(agent)?],
             (None, Some(pick)) => {
                 if request.session.is_some() {
@@ -555,8 +573,28 @@ impl Agents {
         if !request.cwd.is_absolute() {
             bail!("`cwd` has to be an absolute path.");
         }
-        if !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
+        let own = request.session.as_ref();
+        let own = own.and_then(|session| self.worktree(&profiles.first()?.id, session));
+        // A worktree can be gone for the moment.
+        if own.is_none() && !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
             bail!("`cwd` is no folder: {}", request.cwd.display());
+        }
+        let mut worktree = None;
+        if request.worktree {
+            profiles.retain(|profile| !is_remote(profile));
+            if profiles.is_empty() {
+                bail!("A remote agent can't work in a `worktree` of this machine.");
+            }
+            if request.session.is_none() {
+                let cwd = request.cwd.clone();
+                let origin = tokio::task::spawn_blocking(move || Origin::of(&cwd)).await??;
+                worktree = Some(origin);
+            } else if own.is_none() {
+                bail!(
+                    "A session stays in its folder, and this one has no worktree of its own: \
+                     leave `worktree` out, or start a new session."
+                );
+            }
         }
         let mut files = request.files;
         for file in &mut files {
@@ -582,13 +620,15 @@ impl Agents {
         } else {
             (profiles.into_iter().next().context("no agent")?, None)
         };
+        let id = profile.id.clone();
         let cwd = request.cwd.clone();
         let prompts = &self.prompts;
-        let user = prompts.add(profile.id.clone(), client, cwd, &request.prompt, user);
+        let user = prompts.add(id.clone(), client, cwd, &request.prompt, user);
         let prompt = Prompt {
             text: request.prompt,
             files,
             cwd: request.cwd,
+            worktree,
             session: request.session,
             options,
             meta: request.meta,
@@ -604,9 +644,14 @@ impl Agents {
             biased;
             () = user.cancelled() => {
                 let session = user.session().unwrap_or_default();
+                let worktree = self.worktree(&id, &session);
+                let worktree = worktree.map_or(String::new(), |worktree| {
+                    let folder = worktree.folder().display();
+                    format!("\nworktree: {folder} (removed if nothing was changed)")
+                });
                 Err(anyhow!(
                     "The prompt was cancelled with `{CANCEL_PROMPT}`. Its session `{session}` can \
-                     still be asked."
+                     still be asked.{worktree}"
                 ))
             }
             answer = asking => answer,
@@ -997,6 +1042,9 @@ fn answer_result(answer: Result<(Answer, Option<String>)>) -> CallToolResult {
             }
             if let Some(reason) = &answer.stop_reason {
                 about.push_str(&format!("\nstopped early: {reason}"));
+            }
+            if let Some(worktree) = &answer.worktree {
+                about.push_str(&format!("\n{worktree}"));
             }
             let content = vec![text(answer.text), text(about)];
             if answer.failed {

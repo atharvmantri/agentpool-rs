@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use tokio::sync::watch;
 
 use crate::questions::{Question, Reply};
+use crate::worktree::{Fresh, Origin, Report, Worktree};
 
 /// Starting an agent can mean downloading it first.
 const START_TIMEOUT: Duration = Duration::from_secs(180);
@@ -46,6 +47,8 @@ struct Opened {
     meta: Option<Map<String, Value>>,
     /// The options that were set, by ID, with the values they had after the last turn.
     options: Vec<(String, Value)>,
+    /// The one it works in, if it was made for it. It is not there while nothing is changed.
+    worktree: Option<Worktree>,
 }
 
 /// The sessions an agent was asked in. They outlive its process.
@@ -56,6 +59,16 @@ impl Sessions {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Opened>> {
         self.0.lock().expect("sessions")
     }
+
+    pub fn worktree(&self, session: &str) -> Option<Worktree> {
+        self.lock().get(session)?.worktree.clone()
+    }
+
+    pub fn worktrees(&self) -> Vec<Worktree> {
+        let sessions = self.lock();
+        let worktrees = sessions.values().filter_map(|s| s.worktree.clone());
+        worktrees.collect()
+    }
 }
 
 /// One prompt for an agent.
@@ -63,6 +76,8 @@ pub struct Prompt {
     pub text: String,
     pub files: Vec<PathBuf>,
     pub cwd: PathBuf,
+    /// Work in a new worktree of this instead of in `cwd`.
+    pub worktree: Option<Origin>,
     /// Go on with this session instead of a new one.
     pub session: Option<String>,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
@@ -79,6 +94,7 @@ pub struct Answer {
     /// Why the turn ended, unless it simply was done.
     pub stop_reason: Option<String>,
     pub failed: bool,
+    pub worktree: Option<Report>,
 }
 
 /// What an agent offers.
@@ -438,50 +454,152 @@ impl Agent {
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
-    pub async fn ask(&self, prompt: Prompt, user: &impl User) -> Result<Answer> {
+    pub async fn ask(self: &Arc<Self>, prompt: Prompt, user: &impl User) -> Result<Answer> {
         self.connected().await?;
-        let session = match prompt.session {
-            Some(session) => {
-                self.resume(&session, &prompt.cwd, prompt.meta).await?;
-                session
-            }
-            None => {
-                let session = self.create(&prompt.cwd, prompt.meta.clone()).await?;
-                let opened = Opened {
-                    cwd: prompt.cwd,
-                    meta: prompt.meta,
-                    options: Vec::new(),
-                };
-                self.lock().known.lock().insert(session.clone(), opened);
-                for (key, value) in &self.profile.default_config_options {
-                    // The app saved them for this agent: one that is gone is no reason to stop.
-                    if !prompt.options.contains_key(key) {
-                        let _ = self.set_option(&session, key, value).await;
-                    }
-                }
-                session
-            }
+        let is_new = prompt.session.is_none();
+        let (session, running) = match &prompt.session {
+            Some(session) => (session.clone(), RunningTurn::claim(self, session)?),
+            None => self.open(&prompt).await?,
         };
+        let leaving = Leaving {
+            agent: InUse::new(self),
+            session: session.clone(),
+            is_done: false,
+        };
+        let answer = async {
+            if is_new {
+                self.set_defaults(&session, &prompt).await;
+            } else {
+                self.enter_worktree(&session).await?;
+                self.resume(&session, &prompt.cwd, prompt.meta.clone())
+                    .await?;
+            }
+            user.session(&session);
+            self.run(&session, prompt, user).await
+        };
+        let answer = answer.await;
+        let worktree = self.leave_worktree(&session).await;
+        leaving.done();
+        drop(running);
+        match (answer, worktree) {
+            (Ok(answer), worktree) => Ok(Answer { worktree, ..answer }),
+            (Err(error), Some(worktree)) => Err(anyhow!("{error:#}\n{worktree}")),
+            (Err(error), None) => Err(error),
+        }
+    }
 
-        user.session(&session);
-
+    /// A new session for `prompt`, and its turn.
+    async fn open(&self, prompt: &Prompt) -> Result<(String, RunningTurn<'_>)> {
+        let mut cwd = prompt.cwd.clone();
+        let mut worktree = None;
+        if let Some(origin) = prompt.worktree.clone() {
+            let fresh = tokio::task::spawn_blocking(|| origin.worktree()).await??;
+            cwd = fresh.cwd();
+            worktree = Some(fresh);
+        }
+        let session = self.create(&cwd, prompt.meta.clone()).await?;
         let running = RunningTurn::claim(self, &session)?;
-        self.set_again(&session, &prompt.options).await?;
+        let opened = Opened {
+            cwd,
+            meta: prompt.meta.clone(),
+            options: Vec::new(),
+            worktree: worktree.map(Fresh::keep),
+        };
+        self.lock().known.lock().insert(session.clone(), opened);
+        Ok((session, running))
+    }
+
+    /// Make the worktree of `session` anew if it is not there any more.
+    async fn enter_worktree(&self, session: &str) -> Result<()> {
+        let worktree = self.lock().known.worktree(session);
+        let Some(worktree) = worktree.filter(|worktree| !worktree.exists()) else {
+            return Ok(());
+        };
+        // Somebody else has removed it: the agent may still be in the old folder.
+        if !self.close(session).await {
+            bail!(
+                "The worktree of `{session}` is gone, and {} can't open the session again.",
+                self.profile.name
+            );
+        }
+        let worktree = tokio::task::spawn_blocking(|| worktree.again()).await??;
+        if let Some(opened) = self.lock().known.lock().get_mut(session) {
+            opened.worktree = Some(worktree);
+        }
+        Ok(())
+    }
+
+    /// What was done in the worktree of `session`, if it has one. If that is nothing, it is removed
+    /// until the session goes on: the session is closed first, as the agent's processes are in it.
+    async fn leave_worktree(&self, session: &str) -> Option<Report> {
+        let worktree = self.lock().known.worktree(session)?;
+        if !worktree.exists() {
+            return None;
+        }
+        let read = worktree.clone();
+        let mut report = tokio::task::spawn_blocking(move || read.report())
+            .await
+            .ok()?;
+        if report.is_unchanged() && self.close(session).await {
+            let removed = tokio::task::spawn_blocking(move || worktree.remove()).await;
+            if matches!(removed, Ok(Ok(()))) {
+                report.removed();
+            }
+        }
+        Some(report)
+    }
+
+    /// Close `session` so that it can be opened again. `false` if the agent can't do that.
+    async fn close(&self, session: &str) -> bool {
+        {
+            let state = self.lock();
+            if state.over.is_some() || state.thread(session).is_none() {
+                return true;
+            }
+            if !state.conn.capabilities.can_resume_session {
+                return false;
+            }
+            state.keep_values(session);
+            state.conn.send(AgentRequest::CloseSession {
+                session_id: session.to_owned(),
+            });
+        }
+        let closed = self.within(REQUEST_TIMEOUT, "close the session", |state| {
+            state.thread(session).is_none().then_some(())
+        });
+        closed.await.is_ok() || self.is_over()
+    }
+
+    async fn set_defaults(&self, session: &str, prompt: &Prompt) {
+        for (key, value) in &self.profile.default_config_options {
+            // The app saved them for this agent: one that is gone is no reason to stop.
+            if !prompt.options.contains_key(key) {
+                let _ = self.set_option(session, key, value).await;
+            }
+        }
+    }
+
+    /// One turn in `session`, which is open and claimed.
+    async fn run(&self, session: &str, prompt: Prompt, user: &impl User) -> Result<Answer> {
+        self.set_again(session, &prompt.options).await?;
         // The model first: which modes and levels there are can depend on it.
         let mut options: Vec<_> = prompt.options.iter().collect();
         options.sort_by_key(|(key, _)| key.as_str() != "model");
         for (key, value) in options {
-            self.set_option(&session, key, value).await?;
+            self.set_option(session, key, value).await?;
         }
         let before = {
             let mut state = self.lock();
-            let before = state.thread(&session).map_or(0, |t| t.entries().len());
-            if let Some(turn) = state.turns.get_mut(&session) {
+            let before = state.thread(session).map_or(0, |t| t.entries().len());
+            if let Some(turn) = state.turns.get_mut(session) {
                 turn.sent = true;
             }
-            state
-                .conn
-                .prompt(Some(session.clone()), prompt.text, prompt.files, Vec::new());
+            state.conn.prompt(
+                Some(session.to_owned()),
+                prompt.text,
+                prompt.files,
+                Vec::new(),
+            );
             before
         };
 
@@ -489,20 +607,20 @@ impl Agent {
         let end = loop {
             let step = self
                 .until(|state| {
-                    let turn = state.turns.get_mut(&session)?;
+                    let turn = state.turns.get_mut(session)?;
                     if let Some(end) = turn.end.clone() {
                         return Some(Step::End(end));
                     }
                     if let Some(question) = turn.questions.front() {
                         let mut question = question.clone();
-                        if let Some(call) = state.call_of(&session, &question) {
+                        if let Some(call) = state.call_of(session, &question) {
                             question.explain(call);
                         }
                         return Some(Step::Question(question));
                     }
                     let settling = turn.begun && turn.early_end.is_some();
                     state
-                        .last_tool_call(&session, before)
+                        .last_tool_call(session, before)
                         .filter(|title| *title != doing)
                         .map(|title| Step::Doing(title.to_owned()))
                         .or(settling.then_some(Step::Settle))
@@ -512,12 +630,12 @@ impl Agent {
                 Step::End(end) => break end,
                 Step::Settle => {
                     let goes_on = self.until(|state| {
-                        let turn = state.turns.get(&session)?;
+                        let turn = state.turns.get(session)?;
                         (turn.early_end.is_none() || turn.end.is_some()).then_some(())
                     });
                     if let Ok(gone) = tokio::time::timeout(SETTLE_TIME, goes_on).await {
                         gone?;
-                    } else if let Some(turn) = self.lock().turns.get_mut(&session)
+                    } else if let Some(turn) = self.lock().turns.get_mut(session)
                         && let Some(reason) = turn.early_end.take()
                     {
                         turn.end = Some(Ok(reason));
@@ -527,15 +645,14 @@ impl Agent {
                     user.progress(&title);
                     doing = title;
                 }
-                Step::Question(question) => self.answer(&session, &question, user).await?,
+                Step::Question(question) => self.answer(session, &question, user).await?,
             }
         };
         let (text, _, error) = {
             let state = self.lock();
-            let entries = state.thread(&session).map_or(&[][..], |t| t.entries());
+            let entries = state.thread(session).map_or(&[][..], |t| t.entries());
             extract_turn_outcome(entries, before, None)
         };
-        drop(running);
 
         let (stop_reason, rejected) = match end {
             Ok(reason) => (reason.filter(|reason| reason != "end_turn"), None),
@@ -545,7 +662,7 @@ impl Agent {
             || (text.is_empty() && error.is_some())
             || stop_reason.as_ref().is_some_and(|r| r.starts_with("error"));
         Ok(Answer {
-            session,
+            session: session.to_owned(),
             text: match rejected.or(error) {
                 Some(error) if text.is_empty() => error,
                 Some(error) if failed => format!("{text}\n\n{error}"),
@@ -553,6 +670,7 @@ impl Agent {
             },
             stop_reason,
             failed,
+            worktree: None,
         })
     }
 
@@ -611,6 +729,7 @@ impl Agent {
                         cwd: cwd.to_path_buf(),
                         meta,
                         options: Vec::new(),
+                        worktree: None,
                     });
                     let (cwd, meta) = (opened.cwd.clone(), opened.meta.clone());
                     let waiting = Resume::Waiting(opened);
@@ -752,21 +871,63 @@ enum Step {
     Doing(String),
 }
 
+/// Leaves the worktree of a session also if its turn is cancelled.
+struct Leaving {
+    agent: InUse,
+    session: String,
+    is_done: bool,
+}
+
+impl Leaving {
+    fn done(mut self) {
+        self.is_done = true;
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.is_done || self.agent.lock().known.worktree(&self.session).is_none() {
+            return;
+        }
+        let (agent, session) = (self.agent.clone(), self.session.clone());
+        runtime.spawn(async move {
+            // The agent needs a moment to stop.
+            let running = agent.within(REQUEST_TIMEOUT, "stop", |state| {
+                let claimed = RunningTurn::claim_in(state, &agent, &session);
+                claimed.ok()
+            });
+            let running = running.await;
+            if running.is_ok() || agent.is_over() {
+                agent.leave_worktree(&session).await;
+            }
+        });
+    }
+}
+
 /// The one turn a session can run. Dropped before its end, it cancels the turn.
 struct RunningTurn<'a> {
     agent: &'a Agent,
-    session: &'a str,
+    session: String,
 }
 
 impl<'a> RunningTurn<'a> {
-    fn claim(agent: &'a Agent, session: &'a str) -> Result<Self> {
-        let mut state = agent.lock();
+    fn claim(agent: &'a Agent, session: &str) -> Result<Self> {
+        Self::claim_in(&mut agent.lock(), agent, session)
+    }
+
+    fn claim_in(state: &mut State, agent: &'a Agent, session: &str) -> Result<Self> {
         let busy = state.thread(session).is_some_and(|t| t.is_running());
         if busy || state.turns.contains_key(session) || state.doomed.contains(session) {
             bail!("Session `{session}` is still busy with another prompt.");
         }
         state.turns.insert(session.to_owned(), Turn::default());
-        Ok(Self { agent, session })
+        Ok(Self {
+            agent,
+            session: session.to_owned(),
+        })
     }
 }
 
@@ -775,20 +936,20 @@ impl Drop for RunningTurn<'_> {
         let Ok(mut state) = self.agent.state.lock() else {
             return;
         };
-        let Some(turn) = state.turns.remove(self.session) else {
+        let Some(turn) = state.turns.remove(&self.session) else {
             return;
         };
         for question in &turn.questions {
             state.respond(question.id(), question.cancelled());
         }
-        state.keep_values(self.session);
+        state.keep_values(&self.session);
         if turn.sent && turn.end.is_none() {
             if !turn.begun {
                 // This `cancel` can overtake the prompt: another one follows when it has arrived.
-                state.doomed.insert(self.session.to_owned());
+                state.doomed.insert(self.session.clone());
             }
             state.conn.send(AgentRequest::Cancel {
-                session_id: Some(self.session.to_owned()),
+                session_id: Some(self.session.clone()),
             });
         }
     }

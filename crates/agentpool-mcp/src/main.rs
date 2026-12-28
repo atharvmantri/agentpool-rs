@@ -9,6 +9,7 @@ mod prompts;
 mod questions;
 mod server;
 mod shared;
+mod worktree;
 
 use std::path::PathBuf;
 use std::sync::Arc;
