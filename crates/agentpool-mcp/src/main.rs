@@ -4,6 +4,7 @@
 
 mod agent;
 mod answers;
+mod events;
 mod hooks;
 mod models;
 mod past;

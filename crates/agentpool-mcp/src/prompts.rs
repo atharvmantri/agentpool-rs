@@ -9,7 +9,7 @@ use chrono::{DateTime, Local, SecondsFormat};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::agent::User;
+use crate::agent::{Asker, User};
 use crate::questions::Question;
 
 /// So much of a prompt is shown.
@@ -173,10 +173,10 @@ impl<U> Drop for Waiting<'_, '_, U> {
 }
 
 impl<U: User> User for Listed<'_, U> {
-    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+    async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
         self.change(|entry| entry.waits = true);
         let _waiting = Waiting(self);
-        self.user.ask(agent, question).await
+        self.user.ask(asker, question).await
     }
 
     fn progress(&self, message: &str) {

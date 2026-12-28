@@ -9,8 +9,9 @@ use agentpool_core::delegation::extract_turn_outcome;
 use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
-    ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, HookSetup, McpServerConfig,
-    PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity, SessionSetupOptions, run_acp_worker,
+    ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch, HookSetup, McpServerConfig,
+    PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity, SessionSetupOptions, ToolCallBlock,
+    run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -18,7 +19,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::answers::{self, AnswerTool};
+use crate::answers::{self, AnswerTool, is_the_tool};
+use crate::events::{self, Events};
+use crate::prompts::Caller;
 use crate::questions::{Question, Reply};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
 
@@ -34,11 +37,22 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Who answers an agent's questions: gets the question and returns the client's `ElicitResult`,
 /// or `None` when nobody can be asked.
 pub trait User: Sync {
-    fn ask(&self, agent: &str, question: &Question) -> impl Future<Output = Option<Value>> + Send;
+    fn ask(&self, asker: &Asker, question: &Question)
+    -> impl Future<Output = Option<Value>> + Send;
     /// What the agent does right now.
     fn progress(&self, message: &str);
     /// The session the prompt runs in, once it is open.
     fn session(&self, _session: &str) {}
+}
+
+/// The agent that asks something.
+#[derive(Debug, Clone)]
+pub struct Asker {
+    /// As people know it.
+    pub name: String,
+    /// The ID of its profile.
+    pub agent: String,
+    pub session: String,
 }
 
 /// What a session was opened with, to open it the same way in another process of the agent.
@@ -87,6 +101,7 @@ pub struct Prompt {
     pub meta: Option<Map<String, Value>>,
     /// Have the answer handed in with this.
     pub tool: Option<Arc<AnswerTool>>,
+    pub caller: Caller,
 }
 
 /// What came of a [`Prompt`].
@@ -223,6 +238,11 @@ impl Drop for InUse {
 
 struct State {
     conn: HeadlessConnection,
+    /// The ID of its profile.
+    agent: String,
+    events: Arc<Events>,
+    /// Whether an event has said that it runs, and not yet that it has ended.
+    is_there: bool,
     last_used: Instant,
     known: Sessions,
     /// Sessions that were opened again and may not have their options yet.
@@ -270,6 +290,41 @@ struct Turn {
     early_end: Option<Option<String>>,
     end: Option<Result<Option<String>, String>>,
     questions: VecDeque<Question>,
+    /// What each event of it says: agent, session, folder and who has asked.
+    about: Map<String, Value>,
+}
+
+/// Tells the end of a prompt, also if nobody waits for it any more.
+struct Ending {
+    events: Arc<Events>,
+    about: Map<String, Value>,
+}
+
+impl Ending {
+    fn tell(mut self, answer: &Result<Answer>) {
+        let mut about = std::mem::take(&mut self.about);
+        self.events.send(events::TURN_ENDED, || {
+            match answer {
+                Ok(answer) => about.extend(answer.describe()),
+                Err(error) => {
+                    about.insert("error".into(), json!(format!("{error:#}")));
+                }
+            }
+            about
+        });
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let mut about = std::mem::take(&mut self.about);
+        if !about.is_empty() {
+            self.events.send(events::TURN_ENDED, || {
+                about.insert("stopped_early".into(), json!("cancelled"));
+                about
+            });
+        }
+    }
 }
 
 impl Agent {
@@ -280,6 +335,7 @@ impl Agent {
         cwd: &Path,
         known: Sessions,
         hooks: HookSetup,
+        events: Arc<Events>,
     ) -> Result<Self> {
         let mut request = AgentRequest::Connect {
             target: profile.to_launch_target()?,
@@ -313,6 +369,9 @@ impl Agent {
 
         let state = Arc::new(Mutex::new(State {
             conn,
+            agent: profile.id.clone(),
+            events,
+            is_there: false,
             last_used: Instant::now(),
             known,
             unset: HashSet::new(),
@@ -349,10 +408,16 @@ impl Agent {
         })
     }
 
+    /// Say that it ends, and why.
+    pub fn tell_end(&self, why: &str) {
+        self.lock().tell_end(why);
+    }
+
     /// Cancel what runs and end the agent, with everything it has started.
-    pub async fn shut_down(&self) {
+    pub async fn shut_down(&self, why: &str) {
         {
             let mut state = self.lock();
+            state.tell_end(why);
             let sessions: Vec<String> = state.turns.drain().map(|(session, _)| session).collect();
             for session in sessions {
                 state.conn.send(AgentRequest::Cancel {
@@ -552,13 +617,16 @@ impl Agent {
         let entering = tokio::spawn(InUse::new(self).enter(claimed, prompt));
         let (running, prompt) = entering.await??;
         user.session(&running.session);
+        let ending = self.lock().begin(&running.session, &prompt);
         let answer = self.run(&running.session, prompt, user).await;
         let worktree = tokio::spawn(running.leave()).await.ok().flatten();
-        match (answer, worktree) {
+        let answer = match (answer, worktree) {
             (Ok(answer), worktree) => Ok(Answer { worktree, ..answer }),
             (Err(error), Some(worktree)) => Err(anyhow!("{error:#}\n{worktree}")),
             (Err(error), None) => Err(error),
-        }
+        };
+        ending.tell(&answer);
+        answer
     }
 
     /// A new session for `prompt`, and its turn.
@@ -744,6 +812,7 @@ impl Agent {
             if let Some(turn) = state.turns.get_mut(session) {
                 *turn = Turn {
                     sent: true,
+                    about: std::mem::take(&mut turn.about),
                     ..Turn::default()
                 };
             }
@@ -1029,10 +1098,24 @@ impl Agent {
             let open = turn.end.is_none() && turn.questions.iter().any(|q| q.id() == question.id());
             (!open).then_some(())
         });
+        let asker = Asker {
+            name: self.profile.name.clone(),
+            agent: self.profile.id.clone(),
+            session: session.to_owned(),
+        };
+        {
+            let state = self.lock();
+            let about = state.turns.get(session).map(|turn| turn.about.clone());
+            state.events.send(events::QUESTION, || {
+                let mut about = about.unwrap_or_default();
+                about.extend(question.describe());
+                about
+            });
+        }
         let result = tokio::select! {
             biased;
             withdrawn = withdrawn => return withdrawn,
-            result = user.ask(&self.profile.name, question) => result,
+            result = user.ask(&asker, question) => result,
         };
         let reply = result.map_or_else(|| question.refusal(), |result| question.reply(&result));
         self.lock().reply(session, question.id(), reply);
@@ -1157,6 +1240,52 @@ impl Turn {
     }
 }
 
+struct EndingCall {
+    session: String,
+    subagent: Option<String>,
+    id: String,
+}
+
+/// All that a tool call of `thread` has done.
+fn describe_call(thread: &AcpThread, call: &ToolCallEntry) -> Map<String, Value> {
+    let mut about = Map::from_iter([
+        ("call".into(), json!(call.id)),
+        ("title".into(), json!(call.title)),
+        ("status".into(), json!(call.status)),
+    ]);
+    if let Some(kind) = &call.kind {
+        about.insert("kind".into(), json!(kind));
+    }
+    for (name, raw) in [("input", &call.raw_input), ("output", &call.raw_output)] {
+        if let Some(raw) = raw {
+            let value = serde_json::from_str(raw).unwrap_or_else(|_| json!(raw));
+            about.insert(name.into(), value);
+        }
+    }
+    let (mut texts, mut diffs) = (Vec::new(), Vec::new());
+    for block in &call.blocks {
+        match block {
+            ToolCallBlock::Text(text) => texts.push(text.clone()),
+            ToolCallBlock::Diff { patch, .. } => diffs.extend(patch.clone()),
+            ToolCallBlock::Terminal { terminal_id } => {
+                let terminal = thread.terminal(terminal_id);
+                texts.extend(terminal.map(|terminal| terminal.buffer.plain_text()));
+            }
+            ToolCallBlock::SubagentSession { .. } => {}
+        }
+    }
+    for (name, parts) in [("text", texts), ("diff", diffs)] {
+        if !parts.is_empty() {
+            about.insert(name.into(), json!(parts.join("\n")));
+        }
+    }
+    if !call.locations.is_empty() {
+        let files = call.locations.iter().map(|location| &location.path);
+        about.insert("files".into(), json!(files.collect::<Vec<_>>()));
+    }
+    about
+}
+
 /// A tool call of `thread` or of a subagent under it.
 fn find_call<'a>(thread: &'a AcpThread, id: &str) -> Option<&'a ToolCallEntry> {
     let own = thread.entries().iter().rev().find_map(|entry| match entry {
@@ -1241,8 +1370,102 @@ impl State {
         }
     }
 
+    /// The turn of `prompt` in `session` begins.
+    fn begin(&mut self, session: &str, prompt: &Prompt) -> Ending {
+        let known = self.known.lock();
+        let cwd = known.get(session).map_or(&prompt.cwd, |opened| &opened.cwd);
+        let mut about = Map::from_iter([
+            ("agent".into(), json!(self.agent)),
+            ("session".into(), json!(session)),
+            ("cwd".into(), json!(cwd)),
+        ]);
+        drop(known);
+        let Caller { client, script } = &prompt.caller;
+        for (name, value) in [("client", client), ("script", script)] {
+            if let Some(value) = value {
+                about.insert(name.into(), json!(value));
+            }
+        }
+        if let Some(turn) = self.turns.get_mut(session) {
+            turn.about = about.clone();
+        }
+        Ending {
+            events: Arc::clone(&self.events),
+            about,
+        }
+    }
+
+    fn tell_end(&mut self, why: &str) {
+        if std::mem::take(&mut self.is_there) {
+            self.events.send(events::AGENT_ENDED, || {
+                Map::from_iter([
+                    ("agent".into(), json!(self.agent)),
+                    ("reason".into(), json!(why)),
+                ])
+            });
+        }
+    }
+
+    /// The tool call that `event` ends, with the subagent that made it.
+    fn ending_call(&self, event: &AgentEvent) -> Option<EndingCall> {
+        let AgentEvent::SessionEvent { session_id, event } = event else {
+            return None;
+        };
+        let thread = self.thread(session_id)?;
+        // What comes outside a turn is history, told when a session is opened again.
+        self.turns.get(session_id).filter(|turn| turn.sent)?;
+        let (mut subagent, mut inner) = (None, &**event);
+        while let AgentEvent::SubagentEvent { session_id, event } = inner {
+            (subagent, inner) = (Some(session_id.clone()), event);
+        }
+        let AgentEvent::ToolCallUpdate { id, status, .. } = inner else {
+            return None;
+        };
+        if !matches!(status, FieldPatch::Set(status) if ToolCallEntry::is_terminal_status(status)) {
+            return None;
+        }
+        let of = subagent
+            .as_ref()
+            .map_or(Some(thread), |id| thread.find_thread(id));
+        let before = of.and_then(|thread| thread.tool_call(id));
+        let is_new = before.is_none_or(|call| !ToolCallEntry::is_terminal_status(&call.status));
+        is_new.then(|| EndingCall {
+            session: session_id.clone(),
+            subagent,
+            id: id.clone(),
+        })
+    }
+
+    fn tell_call(&self, ending: EndingCall) {
+        let EndingCall {
+            session,
+            subagent,
+            id,
+        } = ending;
+        let thread = self.thread(&session);
+        let thread = thread.and_then(|thread| match &subagent {
+            Some(id) => thread.find_thread(id),
+            None => Some(thread),
+        });
+        let (Some(thread), Some(turn)) = (thread, self.turns.get(&session)) else {
+            return;
+        };
+        let Some(call) = thread.tool_call(&id).filter(|call| !is_the_tool(call)) else {
+            return;
+        };
+        self.events.send(events::TOOL_CALL_ENDED, || {
+            let mut about = turn.about.clone();
+            if let Some(subagent) = subagent {
+                about.insert("subagent".into(), json!(subagent));
+            }
+            about.extend(describe_call(thread, call));
+            about
+        });
+    }
+
     fn apply(&mut self, event: AgentEvent) {
         let mut unasked = None;
+        let ending_call = self.ending_call(&event);
         match &event {
             AgentEvent::SessionCreated {
                 session_id,
@@ -1303,11 +1526,22 @@ impl State {
             _ => None,
         };
         self.conn.apply_event(event);
+        if let Some(call) = ending_call {
+            self.tell_call(call);
+        }
+        if !self.is_there && self.over.is_none() && self.conn.is_connected() {
+            self.is_there = true;
+            self.events.send(events::AGENT_STARTED, || {
+                Map::from_iter([("agent".into(), json!(self.agent))])
+            });
+        }
         if let Some(question) = unasked {
             self.respond(question.id(), question.refusal());
         }
         if let Some(reason) = over {
-            self.over = Some(self.why_over(reason));
+            let why = self.why_over(reason);
+            self.tell_end(&why);
+            self.over = Some(why);
         }
     }
 

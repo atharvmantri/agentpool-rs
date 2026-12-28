@@ -7,7 +7,7 @@
 //! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
 //! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
 //! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
-//! permission first as Claude Code does, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent, anything else is echoed with the
+//! permission first as Claude Code does, `call` makes a tool call, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent, anything else is echoed with the
 //! session's options.
 //!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
@@ -16,7 +16,8 @@
 //! As its argument says, it has `many` models, has used 10 % more each time it is asked for the
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`, or takes MCP
 //! servers only `over-acp`, is `slow` to open a session again and to set an option,
-//! tells its options only in a session that is opened `early`, or is the `other` one, with models of another maker.
+//! tells its options only in a session that is opened `early`, is the `other` one, with models of another maker,
+//! or hands in an answer whenever there is a tool for it, `says-yes` or, at first, `says-no`.
 
 mod tool;
 
@@ -296,6 +297,8 @@ fn main() {
                     &session,
                     json!({ "sessionUpdate": "state_update", "state": "running" }),
                 );
+                let is_willing = (is("says-yes") || is("says-no")) && !open.server.is_null();
+                let agrees = is("says-yes") || prompt > 1;
                 match text {
                     "form" => {
                         asked += 1;
@@ -402,7 +405,7 @@ fn main() {
                         say(&session, prompt, "later");
                         idle(&session, "end_turn");
                     }
-                    _ if text == "tool" || text.starts_with("answer\n") => {
+                    _ if text == "tool" || text.starts_with("answer\n") || is_willing => {
                         let server = open.server.clone();
                         let mut over_acp = |method: &str, params: Value| {
                             send(&json!({
@@ -423,9 +426,40 @@ fn main() {
                         let said = if server.is_null() {
                             "no tool".into()
                         } else {
+                            let sample = format!(
+                                "answer\n{}",
+                                json!({
+                                    "ok": agrees, "done": agrees, "why": "because",
+                                    "problems": "some", "result": "green",
+                                })
+                            );
+                            let text = if is_willing { &sample } else { text };
                             tool::use_it(&server, text, &mut over_acp)
                         };
                         say(&session, prompt, &said);
+                        idle(&session, "end_turn");
+                    }
+                    "call" => {
+                        let call = json!({
+                            "sessionUpdate": "tool_call_update", "toolCallId": "call", "title": "Read a.txt",
+                            "kind": "read", "status": "in_progress", "rawInput": { "path": "a.txt" },
+                            "locations": [{ "path": "/a.txt" }],
+                        });
+                        update(&session, call);
+                        let content = json!([{
+                            "type": "content", "content": { "type": "text", "text": "what is in it" },
+                        }]);
+                        // Said twice, it has ended once.
+                        for _ in 0..2 {
+                            update(
+                                &session,
+                                json!({
+                                    "sessionUpdate": "tool_call_update", "toolCallId": "call",
+                                    "status": "completed", "content": content,
+                                }),
+                            );
+                        }
+                        say(&session, prompt, "done");
                         idle(&session, "end_turn");
                     }
                     "crash" => return,

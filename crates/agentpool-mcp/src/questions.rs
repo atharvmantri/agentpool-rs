@@ -6,6 +6,7 @@ use agentpool_core::services::agent::{
     ToolCallBlock,
 };
 use agentpool_core::thread::ToolCallEntry;
+use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::answers::is_the_tool;
@@ -54,11 +55,87 @@ impl Question {
         }
     }
 
+    fn text(&self) -> String {
+        match self {
+            Self::Permission(permission) => permission_text(permission),
+            Self::Elicitation(elicitation) => elicitation.message.clone(),
+        }
+    }
+
     /// What it says, with who asks.
     pub fn message(&self, agent: &str) -> String {
-        match self {
-            Self::Permission(permission) => permission_text(agent, permission),
-            Self::Elicitation(elicitation) => format!("{agent}: {}", elicitation.message),
+        format!("{agent}: {}", self.text())
+    }
+
+    /// The question for a program.
+    pub fn describe(&self) -> Map<String, Value> {
+        let mut about = match self {
+            Self::Permission(permission) => {
+                let options = permission.options.iter().map(|option| {
+                    json!({ "id": option.option_id, "name": option.name, "allows": option.is_allow })
+                });
+                let mut about =
+                    json!({ "kind": "permission", "options": options.collect::<Vec<_>>() });
+                if let Some(command) = &permission.command {
+                    about["command"] = json!(command.command);
+                }
+                about
+            }
+            Self::Elicitation(elicitation) => match &elicitation.mode {
+                ElicitationModeUi::Url { url, .. } => json!({ "kind": "link", "url": url }),
+                ElicitationModeUi::Form { .. } => {
+                    json!({ "kind": "form", "schema": self.params("")["requestedSchema"] })
+                }
+            },
+        };
+        about["message"] = json!(self.text());
+        match about {
+            Value::Object(about) => about,
+            _ => Map::new(),
+        }
+    }
+
+    /// The client's `ElicitResult` that means the same as the answer of a program: the ID of an
+    /// option, the values of a form, or yes or no.
+    pub fn result_of(&self, answer: &Value) -> Result<Value> {
+        let accept = |content: Value| json!({ "action": "accept", "content": content });
+        match (self, answer) {
+            (_, Value::Bool(false)) => Ok(json!({ "action": "decline" })),
+            (Self::Permission(permission), answer) => {
+                let options = &permission.options;
+                let option = match answer {
+                    Value::Bool(_) => options.iter().find(|option| option.allows_once),
+                    answer => options.iter().find(|option| answer == &option.option_id),
+                };
+                let option = option.with_context(|| {
+                    let known: Vec<&str> = options.iter().map(|o| o.option_id.as_str()).collect();
+                    format!(
+                        "{answer} is no answer to this permission. It can be the ID of an option \
+                         ({}), true to allow it once or false.",
+                        known.join(", ")
+                    )
+                })?;
+                Ok(accept(json!({ DECISION: option.option_id })))
+            }
+            (Self::Elicitation(_), Value::Bool(_)) if self.is_link() => Ok(accept(json!({}))),
+            (Self::Elicitation(_), answer) => {
+                if self.is_link() || !answer.is_object() {
+                    bail!(
+                        "{answer} is no answer to this question. It can be an object with the \
+                         values of a form, true once a link was opened, or false to decline."
+                    );
+                }
+                let schema = self.params("")["requestedSchema"].take();
+                let problem = jsonschema::validator_for(&schema).ok();
+                let problem = problem.and_then(|schema| {
+                    let problem = schema.iter_errors(answer).next()?;
+                    Some(problem.to_string())
+                });
+                if let Some(problem) = problem {
+                    bail!("The answer does not fit the form: {problem}");
+                }
+                Ok(accept(answer.clone()))
+            }
         }
     }
 
@@ -206,8 +283,8 @@ fn form(message: String, properties: Value, required: &[&str]) -> Value {
     })
 }
 
-fn permission_text(agent: &str, permission: &PendingPermission) -> String {
-    let mut text = format!("{agent}: {}", permission.title);
+fn permission_text(permission: &PendingPermission) -> String {
+    let mut text = permission.title.clone();
     if let Some(description) = &permission.description {
         text.push_str(&format!("\n{description}"));
     }

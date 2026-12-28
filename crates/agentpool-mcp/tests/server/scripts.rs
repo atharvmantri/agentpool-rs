@@ -55,6 +55,12 @@ impl Client {
     }
 }
 
+/// The JSON in the result of a task.
+fn json_of(state: &Value) -> Value {
+    let (text, _) = texts(&state["result"]);
+    serde_json::from_str(&text).unwrap_or_else(|_| panic!("{state}"))
+}
+
 fn id_of(about: &str) -> String {
     let id = about.lines().next().unwrap().strip_prefix("script: ");
     id.expect(about).to_owned()
@@ -482,4 +488,276 @@ fn many_scripts_run_at_once() {
         let state = client.wait(task);
         assert_eq!(texts(&state["result"]).0, format!("n{n}50000"), "{state}");
     }
+}
+
+/// Wait until the only running script waits for an event.
+fn listening(client: &mut Client) {
+    client.script_when(|script| script["waits_for"].to_string().contains("event"));
+}
+
+#[test]
+fn a_script_waits_for_the_prompts_of_others() {
+    let shared = Shared::start(&folder());
+    let mut one = shared.client("one");
+    one.start_script(
+        r#"const seen = [];
+        while (seen.length < 3) seen.push(await event("turn_ended", it => it.script !== script));
+        return [seen, (await ask({ agent: "fake", prompt: `after ${seen[0].text}` })).text]"#,
+    );
+    listening(&mut one);
+    one.leave();
+
+    let mut two = shared.client("two");
+    let asked = two.start("hello", json!({}));
+    two.wait(&asked);
+    two.failure("fail", json!({}));
+    let hangs = two.start("hang", json!({}));
+    two.overview_when(|overview| overview["prompts"][0]["session"].is_string());
+    two.request("tasks/cancel", json!({ "taskId": hangs }));
+
+    let id = two.overview()["scripts"][0]["id"].clone();
+    let task_two = two.start_script_with(json!({ "id": id }));
+    let state = two.wait(&task_two);
+    let found = json_of(&state);
+    let folder = two.folder.path();
+    let hello = json!({
+        "name": "turn_ended", "agent": "fake", "session": found[0][0]["session"], "cwd": folder,
+        "client": "two", "text": "hello (prompt 1, small, edit)",
+    });
+    assert_eq!(found[0][0], hello);
+    assert_eq!(found[0][1]["error"], "out of quota", "{found}");
+    assert_eq!(found[0][2]["stopped_early"], "cancelled", "{found}");
+    let after = "after hello (prompt 1, small, edit) (prompt 1, small, edit)";
+    assert_eq!(found[1], after);
+}
+
+#[test]
+fn events_between_two_calls_are_not_missed() {
+    let mut client = Client::with_tasks();
+    let (found, _) = client.script(
+        r#"const agent = "fake";
+        await ask({ agent, prompt: "call" });
+        await ask({ agent, prompt: "second" });
+        const call = await event("tool_call_ended");
+        // What does not fit stays for later, also what is older.
+        const second = await event("turn_ended", async it => it.text.startsWith("second"));
+        const first = await event(["question", "turn_ended"]);
+        const start = Date.now();
+        const none = await event("turn_ended", { timeout: 50 });
+        const nothing = await event(["tool_call_ended", "turn_ended"], () => true, { timeout: 0 });
+        const started = await event();
+        const waited = Date.now() - start;
+        return { call, second: second.text, first: first.text, none, nothing, started, waited: waited > 45 && waited < 5000, own: call.script === script }"#,
+    );
+    let call = &found["call"];
+    assert_eq!(
+        found,
+        json!({
+            "call": {
+                "name": "tool_call_ended", "agent": "fake", "session": call["session"], "cwd": client.folder.path(),
+                "client": "test", "script": call["script"],
+                "call": "call", "title": "Read a.txt", "kind": "read", "status": "completed",
+                "input": { "path": "a.txt" }, "text": "what is in it", "files": ["/a.txt"],
+            },
+            "second": "second (prompt 1, small, edit)", "first": "done",
+            "none": null, "nothing": null,
+            "started": { "name": "agent_started", "agent": "fake" },
+            "waited": true, "own": true,
+        })
+    );
+}
+
+#[test]
+fn a_script_hears_of_agents_and_questions() {
+    let mut client = Client::with_tasks();
+    let task = client.start_script(
+        r#"const seen = [];
+        for (;;) {
+          const it = await event(["agent_started", "agent_ended", "question"]);
+          seen.push(it);
+          if (seen.length === 4) return seen;
+        }"#,
+    );
+    listening(&mut client);
+    let asked = client.start("permission", json!({}));
+    let state = client.wait(&asked);
+    client.answer(&asked, &state, "yes");
+    client.wait(&asked);
+    client.failure("crash", json!({}));
+    client.start("hello", json!({}));
+    let state = client.wait(&task);
+    let seen = json_of(&state);
+    let seen = seen.as_array().unwrap();
+    let names: Vec<_> = seen.iter().map(|it| it["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        ["agent_started", "question", "agent_ended", "agent_started"]
+    );
+    let question = &seen[1];
+    assert_eq!(
+        (
+            &question["kind"],
+            &question["client"],
+            &question["options"][2]
+        ),
+        (
+            &json!("permission"),
+            &json!("test"),
+            &json!({ "id": "yes", "name": "Yes", "allows": true })
+        )
+    );
+    assert!(seen[2]["reason"].is_string(), "{}", seen[2]);
+}
+
+#[test]
+fn scripts_tell_each_other_what_they_like() {
+    let shared = Shared::start(&folder());
+    let (mut one, mut two) = (shared.client("one"), shared.client("two"));
+    let task = one.start_script("return await event('review_done')");
+    listening(&mut one);
+    let (sent, _) = two.script(
+        "emit('review_done', { files: ['a'] }); return [script, await event('review_done')]",
+    );
+    let state = one.wait(&task);
+    let got = json_of(&state);
+    assert_eq!(
+        got,
+        json!({ "name": "review_done", "script": sent[0], "data": { "files": ["a"] } })
+    );
+    assert_eq!(sent[1], got);
+    for (code, wanted) in [
+        (
+            "\nemit('turn_ended', {})",
+            "Only the server sends `turn_ended`: take another name.",
+        ),
+        (
+            "\nemit()",
+            "`emit` takes the name of an event and its data.",
+        ),
+        (
+            "\nawait event('a', 5)",
+            "The filter of `event` has to be a function.",
+        ),
+        (
+            "\nawait event({})",
+            "`event` takes the name of an event or a list of them",
+        ),
+        (
+            "\nawait event('a', { timeout: '5' })",
+            "The `timeout` of `event` has to be a number of milliseconds.",
+        ),
+        (
+            "\nawait ask({ agent: 'fake', prompt: 'a', onQuestion: true })",
+            "`onQuestion` has to be a function.",
+        ),
+        (
+            "emit('a')\nawait event('a', it => it.no.where)",
+            "Cannot read properties of undefined",
+        ),
+    ] {
+        let (error, _) = two.script_error(code);
+        assert!(error.contains(wanted), "{error}");
+        assert!(
+            error.contains("> 2 | ") && !error.contains("agentpool:"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_program_answers_the_questions_of_its_agents() {
+    let mut client = Client::with_tasks();
+    let (found, _) = client.script(
+        r#"const answers = ["always", true, false];
+        const seen = [];
+        const texts = [];
+        for (const answer of answers) {
+          const { text } = await ask({ agent: "fake", prompt: "permission", onQuestion: async it => { await sleep(1); seen.push(it); return answer } });
+          texts.push(text);
+        }
+        const form = await ask({ agent: "fake", prompt: "form", onQuestion: it => { seen.push(it); return { name: "a" } } });
+        const none = await ask({ agent: "fake", prompt: "hello", onQuestion: () => { throw "never" } });
+        return { texts, form: form.text, none: none.text, permission: seen[0], question: seen[3] }"#,
+    );
+    assert_eq!(
+        found["texts"],
+        json!(["permission: always", "permission: yes", "permission: no"])
+    );
+    assert_eq!(
+        (&found["form"], &found["none"]),
+        (
+            &json!("answer: \"a\""),
+            &json!("hello (prompt 1, small, edit)")
+        )
+    );
+    let permission = &found["permission"];
+    assert_eq!(permission["agent"], "fake");
+    assert!(
+        permission["message"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf build")
+    );
+    assert_eq!(permission["options"][0]["id"], "all");
+    let question = &found["question"];
+    assert_eq!(
+        (
+            &question["kind"],
+            &question["message"],
+            &question["schema"]["properties"]
+        ),
+        (
+            &json!("form"),
+            &json!("Which one?"),
+            &json!({ "name": { "type": "string", "title": "name" } })
+        )
+    );
+}
+
+#[test]
+fn an_answer_that_is_none_goes_wrong_where_it_is_given() {
+    let mut client = Client::with_tasks();
+    let ask = |prompt: &str, handler: &str| {
+        format!("return await ask({{ agent: 'fake', prompt: '{prompt}', onQuestion: {handler} }})")
+    };
+    for (prompt, handler, wanted) in [
+        (
+            "permission",
+            "() => 'maybe'",
+            "\"maybe\" is no answer to this permission. It can be the ID of an option (all, always, yes, no), true to allow it once or false.",
+        ),
+        (
+            "form",
+            "() => ({ name: 5 })",
+            "The answer does not fit the form: 5 is not of type \"string\"",
+        ),
+        ("form", "() => 'a'", "\"a\" is no answer to this question."),
+        (
+            "permission",
+            "it => it.no.where",
+            "Cannot read properties of undefined",
+        ),
+    ] {
+        let (error, _) = client.script_error(&ask(prompt, handler));
+        assert!(error.contains(wanted), "{error}");
+        // The prompt does not go on without it.
+        client.overview_when(|overview| overview["prompts"] == json!([]));
+    }
+    // Without an answer the user is asked.
+    let task = client.start_script(&ask("permission", "it => undefined"));
+    let state = client.wait(&task);
+    assert_eq!(state["status"], "input_required", "{state}");
+    client.answer(&task, &state, "yes");
+    let start = Instant::now();
+    let state = loop {
+        let state = client.wait(&task);
+        if state["status"] == "completed" {
+            break state;
+        }
+        assert!(start.elapsed() < PATIENCE, "{state}");
+    };
+    assert!(
+        texts(&state["result"]).0.contains("permission: yes"),
+        "{state}"
+    );
 }

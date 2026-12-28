@@ -20,11 +20,12 @@ use rmcp::handler::server::common::schema_for_type;
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use rmcp::schemars;
 use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio::sync::{oneshot, watch};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
-use crate::agent::User;
+use crate::agent::{Asker, User};
+use crate::events::{self, Queue};
 use crate::prompts::{Caller, start_of};
 use crate::questions::Question;
 use crate::server::Agents;
@@ -67,36 +68,7 @@ pub struct RunScript {
 pub fn tool() -> Tool {
     Tool::new(
         RUN_SCRIPT,
-        "Run a JavaScript program (types are allowed) that prompts agents, waits, decides and goes \
-         on. It costs no tokens while it waits, and only what it returns comes back to you. Runs in \
-         the background if the client supports tasks. Top-level `await` and `return` work. It has \
-         no files, network or shell of its own: agents do that work.\n\n\
-         ask({agent | pick, prompt, cwd?, session?, schema?, worktree?, files?, options?, meta?}): \
-         the parameters of the tool `ask_agent`. Gives {agent, session, text, value?: the answer \
-         after the `schema`, worktree?: {folder, commits?, diff?, removed?}, picked?, \
-         stopped_early?}, and throws an Error if it fails. With `pick.count`: {answers: [one of \
-         these each, with `error` if it failed], about?}. Pass a `session` back to go on in it.\n\
-         agents({agent?, search?, pick?, limit?}): the result of `agent_info`, as an object.\n\
-         sessions({text?, folder?, since?, jq?, ...}): the result of `past_sessions`, as an object.\n\
-         result(id): what another script has returned.\n\
-         sleep(ms). console.log(...): the last lines come with the result. args, cwd, and script: \
-         its own ID.\n\n\
-         All of them but console.log give promises. Prompts that still run when the program ends \
-         are cancelled, so await what you need.\n\n\
-         Two opinions, and a third if they differ:\n\
-         const schema = {type: \"object\", properties: {ok: {type: \"boolean\"}, why: {type: \
-         \"string\"}}, required: [\"ok\", \"why\"]}\n\
-         const prompt = \"Review the last commit for bugs.\"\n\
-         const both = await Promise.all([\"codex\", \"claude\"].map(agent => ask({agent, prompt, \
-         schema})))\n\
-         if (both[0].value.ok === both[1].value.ok) return both.map(it => it.value)\n\
-         return (await ask({agent: \"gemini\", prompt: `Settle this: ${JSON.stringify(both.map(it \
-         => it.value))}`})).text\n\n\
-         A script belongs to the server: with `agentpool-mcp serve` it goes on when its client is \
-         gone, without it it ends with the client. Cancelling the task ends it, and so does \
-         `cancel_prompt`. `running_prompts` lists the scripts, also those that have ended in the \
-         last day; `id` gets the result of one. If an agent asks something and no client is there, \
-         the question waits until one calls this with the `id`.",
+        include_str!("run_script.md").trim_end(),
         schema_for_type::<RunScript>(),
     )
 }
@@ -221,6 +193,7 @@ fn start(
     cwd: Option<PathBuf>,
 ) -> Result<Arc<Script>> {
     let script = Arc::new(Script::new(code, client, cwd));
+    script.lock().queue = Some(agents.events().listen());
     let runtime = script.runtime(agents);
     let options = CompileOptions::new().typescript(true);
     let compiled = runtime.compile_with(&script.code, &options);
@@ -319,19 +292,39 @@ struct State {
     count: u64,
     waits: BTreeMap<u64, String>,
     /// The prompts that run, by what they wait as.
-    prompts: BTreeMap<u64, AbortHandle>,
+    prompts: BTreeMap<u64, Prompt>,
     questions: BTreeMap<u64, Open>,
     log: Log,
     /// The last thing that happened.
     news: String,
+    /// Its events, as long as it runs.
+    queue: Option<Arc<Queue>>,
+    /// The prompts whose questions the program answers, until they have run.
+    handlers: BTreeMap<u64, Handler>,
+    /// Questions that the program has got.
+    asked: BTreeMap<u64, (Question, oneshot::Sender<Option<Value>>)>,
     /// Messages of errors, and where in the program the call was.
     failed: VecDeque<(String, String)>,
     end: Option<End>,
 }
 
+struct Prompt {
+    task: AbortHandle,
+    /// The handler of its questions.
+    handler: Option<u64>,
+}
+
+/// Brings the questions of a prompt to the program.
+struct Handler {
+    /// Until the prompt has it.
+    sender: Option<mpsc::UnboundedSender<Value>>,
+    /// While the program is not waiting for the next one.
+    questions: Option<mpsc::UnboundedReceiver<Value>>,
+}
+
 /// A question that only a client can answer.
 struct Open {
-    agent: String,
+    asker: Asker,
     question: Question,
     answer: oneshot::Sender<Value>,
 }
@@ -411,9 +404,9 @@ impl Drop for RunningPrompt<'_> {
     fn drop(&mut self) {
         let mut state = self.waits.script.lock();
         if let Some(prompt) = state.prompts.remove(&self.waits.id)
-            && !prompt.is_finished()
+            && !prompt.task.is_finished()
         {
-            prompt.abort();
+            prompt.task.abort();
             let line = format!("Still running at the end, so cancelled: {}", self.label);
             state.log.add(&line);
         }
@@ -454,17 +447,17 @@ impl Script {
         };
         let (script, agents) = (Arc::clone(self), Arc::clone(agents));
         let globals = move |_: &_| {
-            let log = {
-                let script = Arc::clone(&script);
-                HostFunction::new(move |args, _| {
-                    let line = args.first().and_then(HostValue::as_host_string);
-                    script.log(&line.unwrap_or_default().to_string_lossy());
-                    HostValue::Undefined
-                })
-            };
+            let at_once = |work| HostValue::from(script.function_at_once(&agents, work));
             let function = |work| HostValue::from(script.function(Arc::clone(&agents), work));
             [
-                ("__log", HostValue::from(log)),
+                ("__log", at_once(Self::write)),
+                ("__open", at_once(Self::open)),
+                ("__answer", at_once(Self::answer)),
+                ("__stop", at_once(Self::stop)),
+                ("__take", at_once(Self::take)),
+                ("__emit", at_once(Self::emit)),
+                ("__question", function(Self::question)),
+                ("__next", function(Self::next)),
                 ("__ask", function(Self::ask)),
                 ("__agents", function(Self::agents)),
                 ("__sessions", function(Self::sessions)),
@@ -497,6 +490,135 @@ impl Script {
                 }
             }
         })
+    }
+
+    /// One the program does not wait for, called where it runs.
+    fn function_at_once(self: &Arc<Self>, agents: &Arc<Agents>, work: AtOnce) -> HostFunction {
+        let (script, agents) = (Arc::clone(self), Arc::clone(agents));
+        HostFunction::new(move |args, _| {
+            let args = args.iter().map(|arg| arg.to_json().unwrap_or_default());
+            let done = work(&agents, &script, args.collect());
+            done.map(|value| HostValue::from_json(&value))
+                .map_err(|error| HostError::located("Error", format!("{error:#}")))
+        })
+    }
+
+    fn write(_: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
+        let [line] = arguments(args);
+        script.log(line.as_str().unwrap_or_default());
+        Ok(Value::Null)
+    }
+
+    /// Make a handler for the questions of a prompt.
+    fn open(_: &Agents, script: &Self, _: Vec<Value>) -> Result<Value> {
+        let (sender, questions) = mpsc::unbounded_channel();
+        let handler = Handler {
+            sender: Some(sender),
+            questions: Some(questions),
+        };
+        let mut state = script.lock();
+        state.count += 1;
+        let id = state.count;
+        state.handlers.insert(id, handler);
+        Ok(json!(id))
+    }
+
+    /// The next question for the handler, with the number to answer it, or null after the last one.
+    fn question(_: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [id] = arguments(args);
+            let id = number(&id);
+            let questions = {
+                let mut state = script.lock();
+                let handler = state.handlers.get_mut(&id);
+                handler.and_then(|handler| handler.questions.take())
+            };
+            let mut questions = questions.context("no such handler")?;
+            let next = questions.recv().await;
+            let mut state = script.lock();
+            if next.is_none() {
+                state.handlers.remove(&id);
+            } else if let Some(handler) = state.handlers.get_mut(&id) {
+                handler.questions = Some(questions);
+            }
+            Ok(next.unwrap_or_default())
+        })
+    }
+
+    /// What the program answers to a question, or null.
+    fn answer(_: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
+        let [key, answer] = arguments(args);
+        let asked = script.lock().asked.remove(&number(&key));
+        // The agent can have taken it back.
+        if let Some((question, reply)) = asked {
+            let result = (!answer.is_null()).then(|| question.result_of(&answer));
+            let _ = reply.send(result.transpose()?);
+        }
+        Ok(Value::Null)
+    }
+
+    /// End a prompt whose handler has failed.
+    fn stop(_: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
+        let [id] = arguments(args);
+        let id = Some(number(&id));
+        let state = script.lock();
+        let mut prompts = state.prompts.values();
+        if let Some(prompt) = prompts.find(|prompt| prompt.handler == id) {
+            prompt.task.abort();
+        }
+        Ok(Value::Null)
+    }
+
+    /// The next event after a number, with its own number, or null after the time.
+    fn next(_: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
+        Box::pin(async move {
+            let [names, last, time] = arguments(args);
+            let names: Vec<String> = serde_json::from_value(names)
+                .context("`event` takes the name of an event or a list of them")?;
+            let time = match &time {
+                Value::Null => None,
+                time => Some(milliseconds(time)?),
+            };
+            let queue = script.lock().queue.clone();
+            let queue = queue.context("The script has ended.")?;
+            let what = if names.is_empty() {
+                "any event".to_owned()
+            } else {
+                format!("event {}", names.join(" | "))
+            };
+            let _waits = script.waits(what);
+            let next = queue.next(&names, number(&last));
+            let next = match time {
+                None => Some(next.await),
+                Some(time) => tokio::time::timeout(time, next).await.ok(),
+            };
+            let lost = queue.lost();
+            if lost > 0 {
+                let line = "older events were dropped: there were too many since the last `event`";
+                script.log(&format!("{lost} {line}"));
+            }
+            Ok(next.map_or(Value::Null, |(number, event)| json!([number, event])))
+        })
+    }
+
+    /// Whether the event was still there.
+    fn take(_: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
+        let [event] = arguments(args);
+        let queue = script.lock().queue.clone();
+        Ok(json!(queue.is_some_and(|queue| queue.take(number(&event)))))
+    }
+
+    fn emit(agents: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
+        let [name, data] = arguments(args);
+        let name = name.as_str().filter(|name| !name.is_empty());
+        let name = name.context("`emit` takes the name of an event and its data.")?;
+        if events::OWN.contains(&name) {
+            bail!("Only the server sends `{name}`: take another name.");
+        }
+        agents.events().send(name, || {
+            Map::from_iter([("script".into(), json!(script.id)), ("data".into(), data)])
+        });
+        Ok(Value::Null)
     }
 
     fn sleep(_: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
@@ -538,12 +660,20 @@ impl Script {
 
     fn ask(agents: Arc<Agents>, script: Arc<Self>, args: Vec<Value>) -> Work {
         Box::pin(async move {
-            let [request] = arguments(args);
-            script.prompt(agents, request).await
+            let [request, handler] = arguments(args);
+            script.prompt(agents, request, handler.as_u64()).await
         })
     }
 
-    async fn prompt(self: &Arc<Self>, agents: Arc<Agents>, mut request: Value) -> Result<Value> {
+    /// The program has a `handler` for the questions, or else they go to a client.
+    async fn prompt(
+        self: &Arc<Self>,
+        agents: Arc<Agents>,
+        mut request: Value,
+        handler: Option<u64>,
+    ) -> Result<Value> {
+        // Dropped with the prompt, or here, it ends the handler.
+        let program = handler.and_then(|id| self.lock().handlers.get_mut(&id)?.sender.take());
         let fields = request.as_object_mut();
         let fields = fields.context("`ask` takes an object, such as {agent, prompt}.")?;
         if let Some(own) = &self.cwd {
@@ -564,7 +694,10 @@ impl Script {
                 client: script.client.clone(),
                 script: Some(script.id.clone()),
             };
-            let user = ScriptUser { script: &script };
+            let user = ScriptUser {
+                script: &script,
+                program,
+            };
             agents.ask(request, caller, &user).await?.describe()
         });
         let running = RunningPrompt {
@@ -572,7 +705,11 @@ impl Script {
             label,
         };
         let id = running.waits.id;
-        self.lock().prompts.insert(id, asking.abort_handle());
+        let prompt = Prompt {
+            task: asking.abort_handle(),
+            handler,
+        };
+        self.lock().prompts.insert(id, prompt);
         let answer = asking.await;
         self.lock().prompts.remove(&id);
         answer.unwrap_or_else(|_| bail!("The prompt was cancelled."))
@@ -663,7 +800,7 @@ impl Script {
 
     fn end_cancelled(&self) {
         let prompts = std::mem::take(&mut self.lock().prompts);
-        prompts.values().for_each(AbortHandle::abort);
+        prompts.values().for_each(|prompt| prompt.task.abort());
         self.end(How::Cancelled, Err("The script was cancelled.".into()));
     }
 
@@ -685,6 +822,7 @@ impl Script {
             bytes,
         });
         state.questions.clear();
+        state.queue = None;
         drop(state);
         self.changed.send_replace(());
     }
@@ -732,18 +870,18 @@ impl Script {
                     .questions
                     .iter()
                     .filter(|(id, _)| !asked.contains(*id));
-                let new = new.map(|(id, open)| (*id, open.agent.clone(), open.question.clone()));
+                let new = new.map(|(id, open)| (*id, open.asker.clone(), open.question.clone()));
                 (state.news.clone(), new.collect::<Vec<_>>())
             };
             if news != told {
                 client.progress(&news);
                 told = news;
             }
-            for (id, agent, question) in new {
+            for (id, asker, question) in new {
                 asked.insert(id);
                 asking.push(async move {
                     let answer = tokio::select! {
-                        answer = client.ask(&agent, &question) => answer,
+                        answer = client.ask(&asker, &question) => answer,
                         () = self.until(|state| !state.questions.contains_key(&id)) => None,
                     };
                     (id, answer)
@@ -834,7 +972,7 @@ impl Script {
         about["waits_for"] = state.waits.values().cloned().collect();
         let questions = state.questions.values();
         let questions: Vec<Value> = questions
-            .map(|open| cut(&open.question.message(&open.agent), 500).into())
+            .map(|open| cut(&open.question.message(&open.asker.name), 500).into())
             .collect();
         if !questions.is_empty() {
             about["open_questions"] = json!(questions);
@@ -847,12 +985,18 @@ impl Script {
 }
 
 type Work = Pin<Box<dyn Future<Output = Result<Value>> + Send>>;
+type AtOnce = fn(&Agents, &Script, Vec<Value>) -> Result<Value>;
 type Function = fn(Arc<Agents>, Arc<Script>, Vec<Value>) -> Work;
 
 /// What a program has given, or null.
 fn arguments<const N: usize>(args: Vec<Value>) -> [Value; N] {
     let mut args = args.into_iter();
     std::array::from_fn(|_| args.next().unwrap_or_default())
+}
+
+/// One of our own that a program gives back.
+fn number(value: &Value) -> u64 {
+    value.as_f64().unwrap_or_default() as u64
 }
 
 /// A time as programs give it.
@@ -867,6 +1011,31 @@ fn milliseconds(value: &Value) -> Result<Duration> {
 /// Whom the agents of a script ask.
 struct ScriptUser<'a> {
     script: &'a Script,
+    program: Option<mpsc::UnboundedSender<Value>>,
+}
+
+impl ScriptUser<'_> {
+    /// What the program answers, if it wants to.
+    async fn ask_program(&self, asker: &Asker, question: &Question) -> Option<Value> {
+        let program = self.program.as_ref()?;
+        let mut about = question.describe();
+        about.insert("agent".into(), json!(asker.agent));
+        about.insert("session".into(), json!(asker.session));
+        let (reply, answer) = oneshot::channel();
+        let asked = {
+            let mut state = self.script.lock();
+            state.count += 1;
+            let id = state.count;
+            state.asked.insert(id, (question.clone(), reply));
+            Asked {
+                script: self.script,
+                id,
+            }
+        };
+        let _waits = self.script.waits("onQuestion".into());
+        program.send(json!([asked.id, about])).ok()?;
+        answer.await.ok()?
+    }
 }
 
 /// A question, as long as it is open.
@@ -877,20 +1046,26 @@ struct Asked<'a> {
 
 impl Drop for Asked<'_> {
     fn drop(&mut self) {
-        self.script.lock().questions.remove(&self.id);
+        let mut state = self.script.lock();
+        state.questions.remove(&self.id);
+        state.asked.remove(&self.id);
+        drop(state);
         self.script.changed.send_replace(());
     }
 }
 
 impl User for ScriptUser<'_> {
-    /// Stays open until a client answers it: nobody else says yes or no.
-    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+    /// Stays open until the program or a client answers it: nobody else says yes or no.
+    async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
+        if let Some(answer) = self.ask_program(asker, question).await {
+            return Some(answer);
+        }
         let (answer, answered) = oneshot::channel();
         let id = {
             let mut state = self.script.lock();
             state.count += 1;
             let open = Open {
-                agent: agent.to_owned(),
+                asker: asker.clone(),
                 question: question.clone(),
                 answer,
             };
@@ -902,7 +1077,7 @@ impl User for ScriptUser<'_> {
             script: self.script,
             id,
         };
-        self.script.tell(&question.message(agent));
+        self.script.tell(&question.message(&asker.name));
         answered.await.ok()
     }
 

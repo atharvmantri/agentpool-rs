@@ -26,9 +26,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::agent::{
-    Agent, Answer, InUse, Offer, Prompt, Sessions, User, category_name, find_option,
+    Agent, Answer, Asker, InUse, Offer, Prompt, Sessions, User, category_name, find_option,
 };
 use crate::answers::{Answers, Schema};
+use crate::events::Events;
 use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
 use crate::models::{self, Models};
 use crate::past::{self, PAST_SESSIONS, Past};
@@ -218,6 +219,7 @@ pub struct Agents {
     recent: std::sync::Mutex<HashMap<String, Recent>>,
     prompts: Prompts,
     scripts: Scripts,
+    events: Arc<Events>,
     answers: Answers,
     models: Models,
 }
@@ -232,6 +234,7 @@ impl Agents {
             recent: std::sync::Mutex::default(),
             prompts: Prompts::default(),
             scripts: Scripts::default(),
+            events: Arc::default(),
             answers: Answers::new(),
             models: Models::default(),
         });
@@ -257,7 +260,7 @@ impl Agents {
             });
             let idle: Vec<_> = idle.map(|(_, agent)| agent).collect();
             drop(running);
-            shut_down(idle).await;
+            shut_down(idle, "it was not used for a while").await;
         }
     }
 
@@ -296,7 +299,7 @@ impl Agents {
         let agent = running.remove(&id);
         drop(running);
         if let Some(agent) = agent {
-            agent.shut_down().await;
+            agent.shut_down("it was turned off").await;
         }
         Ok(format!("`{id}` is off."))
     }
@@ -336,10 +339,17 @@ impl Agents {
         };
         let mut hooks = HookSetup::new(&self.profiles, Some(&profile));
         hooks.recent = Some(self.recent(&id));
-        let agent = Arc::new(Agent::start(profile, cwd, sessions, hooks).await?);
+        let events = Arc::clone(&self.events);
+        let agent = Arc::new(Agent::start(profile, cwd, sessions, hooks, events).await?);
         let in_use = InUse::new(&agent);
-        running.insert(id, agent);
+        if let Some(old) = running.insert(id, agent) {
+            old.tell_end("its profile was changed");
+        }
         Ok(in_use)
+    }
+
+    pub fn events(&self) -> &Events {
+        &self.events
     }
 
     pub fn scripts(&self) -> &Scripts {
@@ -354,7 +364,7 @@ impl Agents {
     pub async fn shut_down(&self) {
         self.scripts.shut_down().await;
         let agents = std::mem::take(&mut *self.running.lock().await);
-        shut_down(agents.into_values()).await;
+        shut_down(agents.into_values(), "the server has ended").await;
         let worktrees: Vec<_> = {
             let sessions = self.sessions.lock().expect("sessions");
             sessions.values().flat_map(Sessions::worktrees).collect()
@@ -734,6 +744,7 @@ impl Agents {
                     Some(schema) => Some(self.answers.tool(Arc::clone(schema)).await?),
                     None => None,
                 },
+                caller: caller.clone(),
             };
             let caller = caller.clone();
             asking.push(async move {
@@ -807,14 +818,12 @@ struct One<'a, U> {
 }
 
 impl<U: User> User for One<'_, U> {
-    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
-        match self.name {
-            Some(found) => {
-                let agent = format!("{agent} ({})", found.model);
-                self.user.ask(&agent, question).await
-            }
-            None => self.user.ask(agent, question).await,
+    async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
+        let mut asker = asker.clone();
+        if let Some(found) = self.name {
+            asker.name.push_str(&format!(" ({})", found.model));
         }
+        self.user.ask(&asker, question).await
     }
 
     fn progress(&self, message: &str) {
@@ -827,10 +836,10 @@ impl<U: User> User for One<'_, U> {
     }
 }
 
-async fn shut_down(agents: impl IntoIterator<Item = Arc<Agent>>) {
+async fn shut_down(agents: impl IntoIterator<Item = Arc<Agent>>, why: &'static str) {
     let mut ending = tokio::task::JoinSet::new();
     for agent in agents {
-        ending.spawn(async move { agent.shut_down().await });
+        ending.spawn(async move { agent.shut_down(why).await });
     }
     while ending.join_next().await.is_some() {}
 }
@@ -1182,7 +1191,7 @@ impl Client {
 }
 
 impl User for Client {
-    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+    async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
         let can_answer = if question.is_link() {
             self.can.supports_url()
         } else {
@@ -1191,7 +1200,7 @@ impl User for Client {
         if !can_answer {
             return None;
         }
-        let params = question.params(agent);
+        let params = question.params(&asker.name);
         match &self.way {
             Way::Task(task) => {
                 let request = json!({ "method": "elicitation/create", "params": params });

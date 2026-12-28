@@ -15,8 +15,47 @@ const log = (...values) => __log(values.map(text).join(" "));
 
 const ask = async (request) => {
   const from = at();
-  return await __ask(from, request);
+  const { onQuestion, ...rest } = request ?? {};
+  if (onQuestion === undefined) return await __ask(from, rest);
+  if (typeof onQuestion !== "function") throw new TypeError("`onQuestion` has to be a function.");
+  const id = __open();
+  return await new Promise((resolve, reject) => {
+    __ask(from, rest, id).then(resolve, reject);
+    const fail = (error) => {
+      __stop(id);
+      reject(error);
+    };
+    const answer = async ([key, question]) => __answer(key, await onQuestion(question));
+    const listen = async () => {
+      // One may take long, and others can come meanwhile.
+      for (let next; (next = await __question(from, id)); ) answer(next).catch(fail);
+    };
+    listen().catch(fail);
+  });
 };
+const event = async (names, filter, options) => {
+  const from = at();
+  if (options === undefined && filter && typeof filter === "object") {
+    options = filter;
+    filter = undefined;
+  }
+  if (filter != null && typeof filter !== "function") {
+    throw new TypeError("The filter of `event` has to be a function.");
+  }
+  const timeout = options?.timeout ?? undefined;
+  if (timeout !== undefined && !(typeof timeout === "number" && timeout >= 0)) {
+    throw new TypeError("The `timeout` of `event` has to be a number of milliseconds.");
+  }
+  const end = timeout === undefined ? undefined : Date.now() + timeout;
+  for (let last = 0; ; ) {
+    const left = end === undefined ? undefined : end - Date.now();
+    const next = await __next(from, [names ?? []].flat(), last, left);
+    if (!next) return null;
+    last = next[0];
+    if ((!filter || (await filter(next[1]))) && __take(last)) return next[1];
+  }
+};
+const emit = (name, data) => __emit(name, data);
 const agents = async (request) => {
   const from = at();
   return await __agents(from, request ?? {});
@@ -35,6 +74,6 @@ const sleep = async (ms) => {
 };
 
 return {
-  ask, agents, sessions, result, sleep,
+  ask, agents, sessions, result, event, emit, sleep,
   console: { log, info: log, debug: log, warn: log, error: log, dir: log, table: log },
 };
