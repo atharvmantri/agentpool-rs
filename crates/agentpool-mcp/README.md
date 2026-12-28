@@ -138,7 +138,8 @@ still running then ends too.
   - `faster_than_percent` compares the tokens per second of the models on OpenRouter. In your
     subscription a model can be faster or slower.
 - `claude -p` cancels a background task that asks something.
-- `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. To use the subscription, give the
-  profile's `source` an `"env": {"ANTHROPIC_API_KEY": ""}`.
+- `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. It then pays by use and tells no quota. To
+  use the subscription, add the line `ANTHROPIC_API_KEY=` to the agent's environment in the app, or
+  `"env": {"ANTHROPIC_API_KEY": ""}` to its `source` in `agents.json`.
 - An agent that needs a login can't be logged in from here: use its own command or the app.
 - Remote agents don't get the app's local tools; they work on their own machine.
