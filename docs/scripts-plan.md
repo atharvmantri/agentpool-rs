@@ -34,6 +34,21 @@ emit("fix_ready", { fix })
 - Some clients have something like it built in, such as the workflows of Claude Code.
 - With tools of other MCP servers in it, this becomes a framework, with their logins, errors and versions.
 
+## Next to MCP
+
+Looked at on 2026-12-28. This needs no [extension](https://modelcontextprotocol.io/extensions/overview) of MCP: an extension is
+for what both sides have to understand, and `run_script` is a tool like any other. It uses two that exist: Tasks (beta, to
+become part of the core) and Events (beta).
+
+- MCP sees programs that call tools ("code mode") as the
+  [client's work](https://modelcontextprotocol.io/docs/2026-07-28/develop/clients/client-best-practices#programmatic-tool-calling-/-code-mode):
+  it has the tools of all servers, the logins and the user's permission. Nothing found about scripts on the server. A
+  proposal for chains of tool calls ([SEP-1610](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/1610)) was closed
+  as dormant.
+- So what a client with code mode can do itself (ask several, compare, ask again) is no strong reason for us. What it can't:
+  go on for hours without the client, and wait for events. That makes step 2 the interesting one.
+- What helps those clients at once: tools with an `outputSchema`, as their programs get types from it.
+
 ## Engine: psychoscript
 
 [psychoscript](https://github.com/anomalyco/psychoscript) is JavaScript (and TypeScript), native in Rust and on crates.io.
