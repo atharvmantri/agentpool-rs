@@ -1,7 +1,7 @@
 # Scripts in `agentpool-mcp`
 
 Status: step 1 is built (2026-12-28), with the server's own events: `src/scripts.rs`, `src/scripts.js` and `src/events.rs` of
-`agentpool-mcp`; for users: [docs/site/scripts.md](site/scripts.md). To do: the [comparison](#is-it-worth-it), then MCP events. What was
+`agentpool-mcp`; for users: [docs/site/scripts.md](site/scripts.md). To do: MCP events. What was
 decided while building is [below](#decided-while-building).
 
 An agent writes a small program that runs on the server: it prompts agents, waits, decides, and goes on, without
@@ -127,7 +127,7 @@ Looked at in the code (2026-12-28):
 
 1. `run_script` with `ask`, `agents`, `sessions`, cancelling, scripts that outlive their client, the list.
 2. Events, `onQuestion`.
-3. Docs page with tested examples; the comparison below.
+3. Docs page with tested examples.
 
 ### Decided while building
 
