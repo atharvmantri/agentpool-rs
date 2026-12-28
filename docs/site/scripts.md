@@ -1,0 +1,195 @@
+# Scripts
+
+A script is a small JavaScript program that runs on the server `agentpool-mcp`: it prompts agents, waits, decides
+and goes on. An agent writes it and starts it with the tool `run_script`. While it waits no model runs, and only what it
+returns goes into the context of the agent that started it.
+
+A [hook](hooks.md) is "when this happens, do that", for every message. A script is "do this, wait for that, decide, go on".
+
+```js
+const schema = { type: "object", properties: { ok: { type: "boolean" }, why: { type: "string" } }, required: ["ok", "why"] }
+const prompt = "Review the last commit for bugs."
+const both = await Promise.all(["codex", "claude"].map(agent => ask({ agent, prompt, schema })))
+if (both[0].value.ok === both[1].value.ok) return both.map(it => it.value)
+return (await ask({ agent: "gemini", prompt: `Settle this: ${JSON.stringify(both.map(it => it.value))}` })).text
+```
+
+## The tool
+
+| Parameter of `run_script` | |
+|---|---|
+| `code` | the program. `await` and `return` work at the top, and types (TypeScript) are allowed |
+| `args` | any JSON, in the program as `args` |
+| `cwd` | the folder agents work in if an `ask` names none, in the program as `cwd`. Without: the client's |
+| `id` | instead of all these: a script that is there already. Waits for its end and returns its result |
+
+The result is what the program returns, the script's ID and the last lines of its log. An error has the line:
+
+```text
+Error: out of quota
+session: 01a2b3
+    at <program>:4:22
+
+> 4 | const review = await ask({ agent: "claude", prompt })
+```
+
+## What a program can use
+
+| | |
+|---|---|
+| `ask({agent, prompt, …})` | prompts an agent, with the parameters of `ask_agent`: also `pick`, `session`, `schema`, `worktree`, `files`, `options`, `meta`. Gives [an answer](#answers), throws if it fails |
+| `event(names, filter, {timeout})` | waits for the next [event](#events) that fits |
+| `emit(name, data)` | sends an event to all scripts |
+| `agents({…})` | what `agent_info` says, as an object |
+| `sessions({…})` | what `past_sessions` finds, as an object |
+| `result(id)` | what another script has returned |
+| `sleep(ms)` | |
+| `console.log(…)` | the last 16 KB come with the result |
+| `args`, `cwd`, `script` | the parameters, and the script's own ID |
+
+There are no files, network or processes: agents have those.
+
+### Answers
+
+`ask` gives an object:
+
+| Field | |
+|---|---|
+| `agent`, `session` | who has answered; give the `session` to another `ask` to go on in it |
+| `text` | the answer |
+| `value` | with a `schema`: the data |
+| `worktree` | with `worktree`: its `folder`, and the `commits` and `diff` in it, or `removed` if nothing was changed |
+| `picked` | with a `pick`: who was picked and why |
+| `stopped_early` | why, if the agent has stopped before it was done |
+
+With `pick.count` it is `{answers: […], about}`, where one that failed has an `error`.
+
+## Events
+
+`event` waits for something that happens on the server, whichever client or script has caused it.
+
+| Name | Data |
+|---|---|
+| `turn_ended` | a prompt is done: the fields of [an answer](#answers), or `error` |
+| `question` | an agent asks something, see [below](#questions-of-agents) |
+| `tool_call_ended` | `call`, `title`, `kind`, `status`, `input`, `output`, `text`, `diff`, `files`, and `subagent` if one has made it |
+| `agent_started`, `agent_ended` | `agent`, and for its end the `reason` |
+| any other | from `emit`: `data`, and the `script` that has sent it |
+
+An event is one object with its `name` and these fields. The first three also have `agent`, `session`, `cwd`, the `client` whose
+prompt it is, and the `script` if one has asked.
+
+- The first argument is a name or a list of names; without, any event counts. The second is a function that says whether an event
+  fits. After the `timeout` (milliseconds) `event` gives `null`; without one it waits as long as it takes.
+- Events from the start of the program on wait until they are taken, oldest first. So none is missed between two calls, and
+  one that did not fit is still there for the next call. At most 1,000 events or 8 MB wait; the log says if older ones were
+  dropped. Texts are cut at 100 KB.
+- A script also gets the events it has caused itself. `it.script !== script` leaves them out.
+- They come from the agents that `agentpool-mcp` runs, not from those of the app, and with `agentpool-mcp serve` from all clients.
+  Text that is still being written is no event.
+
+## Questions of agents
+
+If an agent asks for a permission or something else, the function `onQuestion` can answer:
+
+```js
+const { text } = await ask({
+  agent: "codex",
+  prompt: "Fix the failing tests.",
+  onQuestion: question => {
+    if (question.command?.startsWith("cargo test")) return true
+    console.log("left to the user:", question.message)
+  },
+})
+return text
+```
+
+| `kind` | Also has | Answer |
+|---|---|---|
+| `permission` | `options` (`id`, `name`, `allows`), `command` if it wants to run one, `tool` (`title`, `kind`, `input`, `files`) | the `id` of an option, `true` to allow it once, `false` |
+| `form` | `schema` | an object that fits, `false` to decline |
+| `link` | `url` | `true` once it was opened, `false` |
+
+All have `agent`, `session` and `message`. If there is no function, or it returns nothing, the question goes to the user of the client that waits
+for the script. If there is none, it stays open until a client calls `run_script` with the script's `id`. The
+server itself never says yes or no. `running_prompts` shows the open questions.
+
+## How long it runs
+
+- A script belongs to the server. With [`agentpool-mcp serve`](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#one-server-for-all-clients)
+  it goes on when the client that has started it is gone. Without it, the server ends with its client, and so do its scripts.
+  They do not come back after a restart of the server.
+- `running_prompts` lists the scripts with what they wait for, and those that ended in the last day with their ID. `run_script` with
+  that `id` gives the result.
+- Cancelling the task ends the script, and so does `cancel_prompt` with `script`. Its prompts are cancelled too.
+  Whoever only waits for it with its `id` can stop that without ending it.
+- When the program ends, prompts it has not waited for are cancelled. The log names them.
+- There is no limit for the time. A program can use 256 MB of memory and return 16 MB; more than 40 KB of a result is not shown,
+  but `result(id)` in another script has all of it. The last 200 results, or 64 MB, are kept for a day.
+
+## Examples
+
+Fix, review, and again until the review is fine:
+
+```js
+const schema = { type: "object", properties: { ok: { type: "boolean" }, problems: { type: "string" } }, required: ["ok", "problems"] }
+let work = await ask({ agent: "codex", prompt: args.task, worktree: true })
+for (let round = 1; round <= 3; round++) {
+  const { value } = await ask({ agent: "claude", cwd: work.worktree.folder, prompt: "Review the changes since the last commit.", schema })
+  console.log("round", round, value)
+  if (value.ok) return { folder: work.worktree.folder, rounds: round }
+  work = await ask({ agent: "codex", session: work.session, prompt: `Fix these problems: ${value.problems}` })
+}
+return { folder: work.worktree?.folder, unfinished: true }
+```
+
+Review what somebody else's agent has done in this folder, when it is done:
+
+```js
+const done = await event("turn_ended", it => it.cwd === cwd && it.script !== script)
+return (await ask({ agent: "codex", prompt: `Review the uncommitted changes. They were made for: ${done.text}` })).text
+```
+
+The same question about many files, four at a time, whatever fails:
+
+```js
+const files = [...args.files]
+const found = {}
+const work = async () => {
+  for (let file; (file = files.shift()); ) {
+    try {
+      found[file] = (await ask({ agent: "gemini", prompt: `Which functions of ${file} lack tests?` })).text
+    } catch (error) {
+      found[file] = `failed: ${error.message}`
+    }
+  }
+}
+await Promise.all([work(), work(), work(), work()])
+return found
+```
+
+Look now and then, for an hour at most, and tell the other scripts:
+
+```js
+const schema = { type: "object", properties: { done: { type: "boolean" }, result: { type: "string" } }, required: ["done"] }
+const end = Date.now() + 60 * 60_000
+let session
+while (Date.now() < end) {
+  const look = await ask({ agent: "gemini", session, prompt: "Is the CI of the last commit done? Look with `gh run list`.", schema })
+  session = look.session
+  if (look.value.done) {
+    emit("ci_done", look.value)
+    return look.value.result
+  }
+  await sleep(5 * 60_000)
+}
+return "not done after an hour"
+```
+
+Another script that waits for it:
+
+```js
+const ci = await event("ci_done", { timeout: 2 * 60 * 60_000 })
+if (!ci) return "nothing in two hours"
+return (await ask({ agent: "codex", prompt: `The CI says: ${ci.data.result}. Sum up what is next.` })).text
+```

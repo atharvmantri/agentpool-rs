@@ -699,6 +699,8 @@ fn a_program_answers_the_questions_of_its_agents() {
             .contains("rm -rf build")
     );
     assert_eq!(permission["options"][0]["id"], "all");
+    assert_eq!(permission["command"], "rm -rf build");
+    assert_eq!(permission["tool"]["kind"], "execute");
     let question = &found["question"];
     assert_eq!(
         (
@@ -760,4 +762,84 @@ fn an_answer_that_is_none_goes_wrong_where_it_is_given() {
         texts(&state["result"]).0.contains("permission: yes"),
         "{state}"
     );
+}
+
+/// Those of the docs and of the tool's description do what they say.
+#[test]
+fn the_examples_work() {
+    let folder = folder();
+    let profile = |id: &str, kind: &str| {
+        let source = json!({ "type": "custom", "command": example("fake_agent"), "args": [kind] });
+        json!({ "id": id, "name": id, "source": source })
+    };
+    let agents = [
+        ("codex", "says-yes"),
+        ("claude", "says-no"),
+        ("gemini", "says-yes"),
+    ];
+    let agents = agents.map(|(id, kind)| profile(id, kind));
+    let profiles = folder.path().join("agents.json");
+    std::fs::write(profiles, json!({ "agents": agents }).to_string()).unwrap();
+    let repo = repository(&folder);
+    let shared = Shared::start(&folder);
+    let (mut client, mut other) = (shared.client("test"), shared.client("other"));
+
+    let docs = include_str!("../../../../docs/site/scripts.md");
+    let blocks = docs.split("```js\n").skip(1);
+    let mut examples: Vec<_> = blocks
+        .map(|block| block.split("```").next().unwrap().to_owned())
+        .collect();
+    assert_eq!(examples.len(), 7);
+    let tools = client.request("tools/list", json!({}));
+    let tools = tools["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|tool| tool["name"] == "run_script");
+    let description = tool.unwrap()["description"].as_str().unwrap();
+    let blocks = description.split("\n\n");
+    let blocks: Vec<_> = blocks
+        .filter_map(|block| block.split_once(":\nconst "))
+        .map(|(_, code)| format!("const {code}"))
+        .collect();
+    assert_eq!(blocks.len(), 2, "{description}");
+    examples.extend(blocks);
+
+    let mut run = |code: &str| {
+        let args = json!({ "task": "edit", "files": ["a", "b", "c", "d", "e"] });
+        client.start_script_with(json!({ "code": code, "cwd": repo, "args": args }))
+    };
+    // Two wait for a prompt of somebody else, so nothing else may run yet.
+    let mut tasks = std::collections::BTreeMap::new();
+    for index in [3, 8] {
+        tasks.insert(index, run(&examples[index]));
+    }
+    other.overview_when(|overview| {
+        let scripts = overview["scripts"].as_array().unwrap();
+        let waits = |script: &&Value| script["waits_for"] == json!(["event turn_ended"]);
+        scripts.iter().filter(waits).count() == 2
+    });
+    let task = other.start("hello", json!({ "agent": "codex", "cwd": repo }));
+    other.wait(&task);
+    for (index, code) in examples.iter().enumerate() {
+        tasks.entry(index).or_insert_with(|| run(code));
+    }
+    let results = tasks.values().map(|task| {
+        let state = client.wait(task);
+        assert_eq!(state["result"]["isError"], false, "{state}");
+        texts(&state["result"]).0
+    });
+    let results: Vec<_> = results.collect();
+    let settled = r#"Settle this: [{"ok":true,"#;
+    assert!(results[0].starts_with(settled), "{results:?}");
+    let fix = "Fix the failing tests.";
+    assert!(results[1].starts_with(fix), "{results:?}");
+    let fixed: Value = serde_json::from_str(&results[2]).unwrap();
+    assert_eq!(fixed["unfinished"], true, "{results:?}");
+    let review = "Review the uncommitted changes. They were made for: hello (prompt 1";
+    assert!(results[3].starts_with(review), "{results:?}");
+    let files: Value = serde_json::from_str(&results[4]).unwrap();
+    assert_eq!(files.as_object().unwrap().len(), 5, "{results:?}");
+    assert_eq!(results[5], "green");
+    let ci = "The CI says: green.";
+    assert!(results[6].starts_with(ci), "{results:?}");
+    assert!(results[7].starts_with(settled), "{results:?}");
+    assert!(results[8].starts_with(review), "{results:?}");
 }

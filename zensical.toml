@@ -15,6 +15,7 @@ nav = [
   { "Agents" = "agents.md" },
   { "Tools for agents" = "tools.md" },
   { "Hooks" = "hooks.md" },
+  { "Scripts" = "scripts.md" },
   { "Keyboard shortcuts" = "shortcuts.md" },
   { "Settings" = "settings.md" },
   { "ACP v2 coverage" = "acp-coverage.md" },

@@ -8,8 +8,9 @@ profiles of the agentpool-rs app.
 |---|---|
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
-| `running_prompts` | the prompts that agents work on right now, and the agents that have a process |
-| `cancel_prompt` | cancels one of them, marked as destructive |
+| `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
+| `running_prompts` | the prompts that agents work on right now, the agents that have a process, and the scripts |
+| `cancel_prompt` | cancels a prompt or a script, marked as destructive |
 | `past_sessions` | searches and queries the [conversations](#past-sessions) that agents have had on this computer |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
 | `hooks` | the [hooks](#hooks), with what is wrong with them and what came of the last runs |
@@ -258,6 +259,22 @@ case.
   read, in `~/.local/state/agentpool-rs` (macOS: `~/Library/Application Support/agentpool-rs`,
   Windows: `%LOCALAPPDATA%\agentpool-rs`). Without the token nobody gets in.
 
+## Scripts
+
+`run_script` runs a small JavaScript program on the server. It prompts agents, waits for what happens there and goes on,
+without a model that waits with it:
+
+```js
+const done = await event("turn_ended", it => it.cwd === cwd && it.script !== script)
+return (await ask({ agent: "codex", prompt: `Review the uncommitted changes. They were made for: ${done.text}` })).text
+```
+
+A script belongs to the server: with `agentpool-mcp serve` it goes on when its client is gone. All functions and events, and more
+examples: [Scripts](https://phil65.github.io/agentpool-rs/scripts/). The engine is
+[psychoscript](https://github.com/anomalyco/psychoscript).
+
+Like `running_prompts`, scripts see what runs for all clients of the server.
+
 ## Hooks
 
 A hook is a jq filter on every ACP message between client and agents, and what happens when it fires: refuse a
@@ -363,6 +380,18 @@ narrower filter, such as `[.messages[]][50:][] | …`.
 `waits_for_answer` means that the agent has asked the client's user something. A prompt without a
 `session` is still being started. `cancel_prompt` takes the `agent` and the `session`; whoever asked
 gets an error that says so, and can go on in the session.
+
+If there are [scripts](#scripts), `scripts` lists them, also those that ended in the last day:
+
+```json
+{"scripts": [{
+  "id": "script-3fa9c1d2", "state": "running", "client": "claude-code", "cwd": "/home/me/project",
+  "since": "2026-12-28T14:01:00+01:00", "seconds": 443, "code": "const done = await event(…",
+  "waits_for": ["event turn_ended"]
+}]}
+```
+
+`cancel_prompt` ends one with its `id` as `script`.
 
 ## Limits
 

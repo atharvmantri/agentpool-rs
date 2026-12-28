@@ -19,8 +19,37 @@ const MAX_ABOUT: usize = 4000;
 /// Something the agent waits for.
 #[derive(Debug, Clone)]
 pub enum Question {
-    Permission(PendingPermission),
+    Permission(Permission),
     Elicitation(PendingElicitation),
+}
+
+#[derive(Debug, Clone)]
+pub struct Permission {
+    request: PendingPermission,
+    tool: Option<Box<Tool>>,
+}
+
+/// The tool call a permission is about, for programs.
+#[derive(Debug, Clone)]
+struct Tool {
+    /// Its title, kind, input and files.
+    about: Value,
+    command: Option<String>,
+}
+
+impl From<PendingPermission> for Permission {
+    fn from(request: PendingPermission) -> Self {
+        let tool = None;
+        Self { request, tool }
+    }
+}
+
+impl std::ops::Deref for Permission {
+    type Target = PendingPermission;
+
+    fn deref(&self) -> &PendingPermission {
+        &self.request
+    }
 }
 
 /// The answer in the terms of the agent's connection.
@@ -34,9 +63,15 @@ impl Question {
     /// Say what `call`, which the permission is about, will do: the title alone can be as little as
     /// "Run command?".
     pub fn explain(&mut self, call: &ToolCallEntry) {
-        if let Self::Permission(permission) = self
-            && permission.command.is_none()
-        {
+        let Self::Permission(permission) = self else {
+            return;
+        };
+        permission.tool = Some(Box::new(Tool {
+            about: describe_call(call),
+            command: command_of(call),
+        }));
+        let permission = &mut permission.request;
+        if permission.command.is_none() {
             let about = about_call(call, &permission.title);
             let description = permission.description.get_or_insert_default();
             if !about.is_empty() && !description.contains(&about) {
@@ -76,6 +111,12 @@ impl Question {
                 });
                 let mut about =
                     json!({ "kind": "permission", "options": options.collect::<Vec<_>>() });
+                if let Some(tool) = &permission.tool {
+                    about["tool"] = tool.about.clone();
+                    if let Some(command) = &tool.command {
+                        about["command"] = json!(command);
+                    }
+                }
                 if let Some(command) = &permission.command {
                     about["command"] = json!(command.command);
                 }
@@ -297,20 +338,37 @@ fn permission_text(permission: &PendingPermission) -> String {
     text
 }
 
-/// The command, the changes or else the input of a tool call, without repeating the question's title.
-fn about_call(call: &ToolCallEntry, title: &str) -> String {
-    let input: Option<Value> = call
-        .raw_input
-        .as_deref()
-        .and_then(|input| serde_json::from_str(input).ok());
-    let command = match input.as_ref().and_then(|input| input.get("command")) {
-        Some(Value::String(command)) => Some(command.clone()),
-        Some(Value::Array(words)) => {
+/// What a tool call runs, if it is a command.
+fn command_of(call: &ToolCallEntry) -> Option<String> {
+    let input: Value = serde_json::from_str(call.raw_input.as_deref()?).ok()?;
+    match &input["command"] {
+        Value::String(command) => Some(command.clone()),
+        Value::Array(words) => {
             let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
             Some(words.join(" "))
         }
         _ => None,
-    };
+    }
+}
+
+fn describe_call(call: &ToolCallEntry) -> Value {
+    let mut about = json!({ "title": call.title });
+    if let Some(kind) = &call.kind {
+        about["kind"] = json!(kind);
+    }
+    if let Some(input) = &call.raw_input {
+        about["input"] = serde_json::from_str(input).unwrap_or_else(|_| json!(input));
+    }
+    if !call.locations.is_empty() {
+        let files = call.locations.iter().map(|location| &location.path);
+        about["files"] = json!(files.collect::<Vec<_>>());
+    }
+    about
+}
+
+/// The command, the changes or else the input of a tool call, without repeating the question's title.
+fn about_call(call: &ToolCallEntry, title: &str) -> String {
+    let command = command_of(call);
     let patches: Vec<&str> = call
         .blocks
         .iter()
@@ -446,7 +504,7 @@ mod tests {
             allows_once: id == "once",
             refuses_once: id == "no",
         };
-        Question::Permission(PendingPermission {
+        let request = PendingPermission {
             request_id: 7,
             title: "Run a command".into(),
             description: None,
@@ -458,7 +516,8 @@ mod tests {
             ],
             tool_call_id: None,
             command: None,
-        })
+        };
+        Question::Permission(request.into())
     }
 
     fn selected(reply: &Reply) -> Option<&str> {
@@ -492,7 +551,10 @@ mod tests {
     fn without_a_plain_no_the_request_is_cancelled() {
         let mut question = permission();
         if let Question::Permission(permission) = &mut question {
-            permission.options.retain(|option| option.option_id != "no");
+            permission
+                .request
+                .options
+                .retain(|option| option.option_id != "no");
         }
         assert!(matches!(
             question.refusal(),

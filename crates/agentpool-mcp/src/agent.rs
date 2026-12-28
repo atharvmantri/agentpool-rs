@@ -1566,7 +1566,9 @@ impl State {
             inner = event;
         }
         let question = match inner {
-            AgentEvent::PermissionRequested(request) => Question::Permission(request.clone()),
+            AgentEvent::PermissionRequested(request) => {
+                Question::Permission(request.clone().into())
+            }
             AgentEvent::ElicitationRequested(request) => Question::Elicitation(request.clone()),
             AgentEvent::PermissionCancelled { request_id }
             | AgentEvent::ElicitationCancelled { request_id } => {
