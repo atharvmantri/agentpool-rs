@@ -10,6 +10,7 @@ profiles of the agentpool-rs app.
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
 | `running_prompts` | the prompts that agents work on right now, and the agents that have a process |
 | `cancel_prompt` | cancels one of them, marked as destructive |
+| `past_sessions` | searches and queries the [conversations](#past-sessions) that agents have had on this computer |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
 | `hooks` | the [hooks](#hooks), with what is wrong with them and what came of the last runs |
 | `set_hook` | adds, replaces or removes a hook, marked as destructive |
@@ -266,6 +267,82 @@ permission, run a command when a turn ends, add something to each prompt. They a
 
 `try_hook` uses the last messages of each agent, up to 4 MB, which are kept in memory only. Like
 `running_prompts`, it shows those of all clients of the server.
+
+## Past sessions
+
+`past_sessions` looks into the conversations that Claude Code, Codex, Antigravity, OpenCode 2 and Zed keep on
+this computer, whoever started them. [tracestore](https://github.com/phil65/tracestore) reads them where the
+agents have them, without an index, and changes nothing. "Where was the login fixed?":
+
+```json
+{"text": "login", "folder": "/home/me/project", "since": "7d"}
+```
+
+```json
+{"sessions": [{
+  "agent": "claude", "id": "0b9f...", "title": "Fix the login", "cwd": "/home/me/project",
+  "started_at": "2026-12-24T09:00:00Z", "updated_at": "2026-12-24T09:05:12Z", "message_count": 42,
+  "usage": {"input": 310, "output": 9120, "cache_read": 1250400, "cache_write": 80100},
+  "matches": [{"message_id": "u1", "role": "user", "timestamp": "2026-12-24T09:00:00Z", "excerpt": "The login fails"}],
+  "ask_agent": {"agent": "claude", "session": "0b9f...", "cwd": "/home/me/project"}
+}]}
+```
+
+- **Filters**: `agents`, `id`, `folder`, `text` (with `tools` also in what tools got and gave), `since` and
+  `until` ("7d", "12h", a date or a time), `subagents`. The last active sessions come first.
+- **`ask_agent`** has the arguments to go on in the session with the tool of that name. It is there if an
+  agent in `agents.json` can open it, known by how that is started: Claude Code, Codex, Antigravity
+  (`agy acp`) or OpenCode. Without a `cwd` in it, the session's folder is gone, and Claude Code or Codex can go
+  on in another one.
+- **What can't go on**: subagents, sessions of Zed, and archived ones of Codex (`codex unarchive <id>` brings
+  them back). Nor can those of Antigravity and OpenCode whose folder is gone.
+- An agent that keeps its sessions elsewhere (`CLAUDE_CONFIG_DIR` or `CODEX_HOME` in its environment) isn't
+  offered for those found here, and its own are not found.
+- **Results are cut** at 40 KB, at the `limit`, and after 30 seconds. `stopped` says which it was (`size`,
+  `limit`, `timeout`), and `next_offset` is the `offset` to go on with.
+- What can't be read is in `errors`. Each call has a process of its own, which ends if it is cancelled.
+
+### With jq
+
+With `jq`, that filter runs on each session, by default on the last 100. What it gives is in the `outputs`; sessions
+without any are left out:
+
+```json
+{"jq": ".messages[].parts[] | select(.type == \"tool_result\" and .is_error) | .name", "since": "2026-12-24"}
+```
+
+```json
+{"sessions": [{
+  "agent": "claude", "id": "0b9f...", "title": "Fix the login", "cwd": "/home/me/project",
+  "updated_at": "2026-12-24T09:05:12Z", "outputs": ["Bash", "Edit"],
+  "ask_agent": {"agent": "claude", "session": "0b9f...", "cwd": "/home/me/project"}
+}]}
+```
+
+The tool's description has the shape of a session in short,
+[tracestore's README](https://github.com/phil65/tracestore#jq-over-all-sessions) all of it. An error in one session
+ends the outputs of that one only.
+
+### What was used
+
+`usage` sums up the tokens by agent, model and time (`hour`, `day`, `month` or `total`), subagents included, for the last 7 days or
+`since` a time:
+
+```json
+{"usage": "day", "since": "2d", "agents": ["claude"]}
+```
+
+```json
+{"since": "2026-12-26T14:03:11Z", "usage": [
+  {"time": "2026-12-28", "agent": "claude", "model": "claude-opus-5-6", "responses": 212,
+   "input": 1904, "output": 88120, "cache_read": 20415200, "cache_write": 912000}
+]}
+```
+
+- Times are in the time zone of the computer. `input` leaves out what was read from or written to the cache.
+- They are tokens, not money: `agent_info` has the API prices of the models of an agent.
+- Zed only tells what a thread has used in all; it counts where the thread was last active.
+- The tokens of one session or folder are in `.usage` for `jq`.
 
 ## Running prompts
 

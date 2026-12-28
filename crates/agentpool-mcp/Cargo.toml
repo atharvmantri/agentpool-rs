@@ -16,15 +16,17 @@ anyhow = "1.0.105"
 async-channel = "2.5.0"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+jiff = "0.2"
 jsonschema = { version = "0.68", default-features = false }
 model-scores = { path = "../model-scores", version = "0.1.0" }
 models-dev = { path = "../models-dev", version = "0.1.0" }
 rmcp = { version = "3.17", default-features = false, features = ["server", "transport-io", "elicitation", "schemars"] }
 schemars = "1.0"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 smol = "2.0.2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracestore = { version = "0.4.0", features = ["jq"] }
 
 [dev-dependencies]
 tempfile = "3"

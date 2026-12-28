@@ -6,6 +6,7 @@ mod agent;
 mod answers;
 mod hooks;
 mod models;
+mod past;
 mod pick;
 mod prompts;
 mod questions;
@@ -62,6 +63,8 @@ async fn main() -> Result<()> {
             }
             // Started by agents, see `answers`.
             "answer" => return shared::pass_on(&answers::connect()?),
+            // Started by `past::query`.
+            "past" => return past::work(),
             "--version" => {
                 println!("agentpool-mcp {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());

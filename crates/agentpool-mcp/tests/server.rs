@@ -102,6 +102,16 @@ fn server(folder: &Folder) -> Command {
     ] {
         server.env(name, folder.path());
     }
+    // The sessions of other agents
+    for (name, value) in [
+        ("CLAUDE_CONFIG_DIR", "claude"),
+        ("CODEX_HOME", "codex"),
+        ("XDG_DATA_HOME", "data"),
+        ("USERPROFILE", ""),
+    ] {
+        server.env(name, folder.path().join(value));
+    }
+    server.env_remove("OPENCODE_DB").env("TZ", "UTC");
     git_settings(&mut server);
     server
         .arg("--agents")
@@ -2168,5 +2178,287 @@ fn a_wrong_hook_is_not_saved_and_one_in_the_file_is_told() {
     assert_eq!(
         client.finish("hello", json!({})).0,
         "hello (prompt 1, small, edit)"
+    );
+}
+
+fn lines(path: &Path, lines: &[Value]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(path, text).unwrap();
+}
+
+/// A session of Claude Code in `cwd`: a prompt, a command and an answer.
+fn claude_session(path: &Path, day: u32, cwd: &Path, prompt: &str) {
+    let line = |second: u32, parent: Option<&str>, message: Value| {
+        json!({
+            "type": message["role"], "uuid": format!("m{second}"), "parentUuid": parent,
+            "timestamp": format!("2026-12-{day:02}T10:00:{second:02}.000Z"), "cwd": cwd,
+            "message": message,
+        })
+    };
+    let answer = |id: &str, content: Value| {
+        json!({
+            "role": "assistant", "id": id, "type": "message", "model": "claude-opus-5-6",
+            "content": content, "usage": { "input_tokens": 10, "output_tokens": 200 },
+        })
+    };
+    let call = json!([{
+        "type": "tool_use", "id": "t", "name": "Bash", "input": { "command": "docker ps" },
+    }]);
+    let result = json!([{ "type": "tool_result", "tool_use_id": "t", "content": "none" }]);
+    let done = json!([{ "type": "text", "text": "All done" }]);
+    lines(
+        path,
+        &[
+            line(0, None, json!({ "role": "user", "content": prompt })),
+            line(1, Some("m0"), answer("a1", call)),
+            line(2, Some("m1"), json!({ "role": "user", "content": result })),
+            line(3, Some("m2"), answer("a2", done)),
+        ],
+    );
+}
+
+const ROLLOUT: &str = "01a00000-0000-7000-8000-000000000001";
+const ARCHIVED: &str = "01a00000-0000-7000-8000-000000000002";
+
+fn codex_session(folder: &Path, id: &str, day: u32, cwd: &Path) {
+    let name = format!("rollout-2026-12-{day:02}T10-00-00-{id}.jsonl");
+    let prompt = json!([{ "type": "input_text", "text": "Look at the code" }]);
+    let line = |kind: &str, payload: Value| {
+        json!({
+            "timestamp": format!("2026-12-{day:02}T10:00:00.000Z"), "type": kind,
+            "payload": payload,
+        })
+    };
+    lines(
+        &folder.join(name),
+        &[
+            line("session_meta", json!({ "id": id, "cwd": cwd })),
+            line(
+                "response_item",
+                json!({ "type": "message", "role": "user", "content": prompt }),
+            ),
+        ],
+    );
+}
+
+/// Sessions of Claude Code (days 1 to 3, the last one in a folder that is gone, the first with a
+/// subagent) and Codex (4, and 5 archived), and the fake agent as both of them.
+fn client_with_past() -> Client {
+    let folder = folder();
+    let command = example("fake_agent");
+    let agent = |id: &str, arg: &str| {
+        let source = json!({ "type": "custom", "command": command, "args": [arg] });
+        json!({ "id": id, "name": id, "source": source })
+    };
+    let agents = [
+        agent("my claude", "claude-agent-acp"),
+        agent("x", "codex-acp"),
+    ];
+    let agents = json!({ "agents": agents }).to_string();
+    std::fs::write(folder.path().join("agents.json"), agents).unwrap();
+    let at = |path: &str| folder.path().join(path);
+    let (work, gone) = (at("work"), at("gone"));
+    std::fs::create_dir_all(&work).unwrap();
+    let sessions = "claude/projects/work";
+    let session = |id: &str| at(&format!("{sessions}/{id}.jsonl"));
+    claude_session(&session("stored"), 1, &work, "Fix the login");
+    let subagent = at(&format!("{sessions}/stored/subagents/agent-1.jsonl"));
+    claude_session(&subagent, 1, &work, "Search the needle");
+    claude_session(&session("second"), 2, &work, "Write a test");
+    claude_session(&session("third"), 3, &gone, "Fix the logout");
+    codex_session(&at("codex/sessions/2026/12/04"), ROLLOUT, 4, &work);
+    codex_session(&at("codex/archived_sessions"), ARCHIVED, 5, &work);
+    Client::start_in(&folder, can_all(), &[])
+}
+
+fn ids(found: &Value) -> Vec<&str> {
+    let sessions = found["sessions"].as_array().expect("sessions").iter();
+    sessions.map(|it| it["id"].as_str().unwrap()).collect()
+}
+
+#[test]
+fn past_sessions_are_listed_and_go_on() {
+    let mut client = client_with_past();
+    let work = client.folder.path().join("work");
+    let mut past = |arguments: Value| client.json("past_sessions", arguments);
+    let all = past(json!({}));
+    assert_eq!(ids(&all), [ARCHIVED, ROLLOUT, "third", "second", "stored"]);
+    assert!(all.get("next_offset").is_none(), "{all}");
+    let can_go_on = all["sessions"].as_array().unwrap().iter();
+    let can_go_on: Vec<_> = can_go_on
+        .map(|it| it["ask_agent"]["agent"].as_str())
+        .collect();
+    let claude = Some("my claude");
+    assert_eq!(can_go_on, [None, Some("x"), claude, claude, claude]);
+    // Its folder is gone
+    assert_eq!(all["sessions"][2]["ask_agent"].get("cwd"), None);
+
+    let found = past(json!({ "text": "LOGIN", "folder": work, "since": "2026-12-01" }));
+    let session = &found["sessions"][0];
+    assert_eq!(session["matches"][0]["excerpt"], "Fix the login");
+    let mut go_on = json!({ "agent": "my claude", "session": "stored", "cwd": work });
+    let usage = json!({ "input": 20, "output": 400, "cache_read": 0, "cache_write": 0 });
+    for (field, value) in [
+        ("agent", json!("claude")),
+        ("title", json!("Fix the login")),
+        ("cwd", json!(work)),
+        ("updated_at", json!("2026-12-01T10:00:03Z")),
+        ("message_count", json!(4)),
+        ("usage", usage),
+        ("ask_agent", go_on.clone()),
+    ] {
+        assert_eq!(session[field], value, "{field}");
+    }
+    assert_eq!(ids(&found).len(), 1);
+
+    let mut pages = Vec::new();
+    let mut offset = json!(0);
+    while !offset.is_null() {
+        let page = past(json!({ "limit": 2, "offset": offset }));
+        pages.push(ids(&page).len());
+        offset = page["next_offset"].clone();
+    }
+    assert_eq!(pages, [2, 2, 1]);
+    let mut past = |arguments: Value| ids(&past(arguments)).join(" ");
+    assert_eq!(past(json!({ "until": "2026-12-01" })), "stored");
+    assert_eq!(past(json!({ "agents": ["codex"], "limit": 1 })), ARCHIVED);
+    assert_eq!(past(json!({ "text": "docker" })), "");
+    let tools = json!({ "text": "docker", "tools": true, "limit": 1 });
+    assert_eq!(past(tools), "third");
+    let needle = json!({ "text": "needle", "subagents": true });
+    assert_eq!(past(needle), "agent-1");
+    assert_eq!(past(json!({ "id": "agent-1" })), "agent-1");
+
+    go_on["prompt"] = json!("hello");
+    let task = client.call("ask_agent", go_on)["taskId"].clone();
+    let state = client.wait(task.as_str().unwrap());
+    let answer = texts(&state["result"]).0;
+    assert_eq!(answer, "hello (prompt 1, small, edit)", "{state}");
+}
+
+#[test]
+fn past_sessions_go_through_a_jq_filter() {
+    let mut client = client_with_past();
+    let mut past = |arguments: Value| client.json("past_sessions", arguments);
+    let commands = "def calls: .messages[].parts[] | select(.type == \"tool_call\");\n\
+                    calls | select(.name == \"Bash\") | .args.command # of a shell";
+    let found = past(json!({ "jq": commands, "limit": 4 }));
+    // Codex has run none, and is looked at all the same
+    assert_eq!(ids(&found), ["third", "second"]);
+    assert_eq!(found["sessions"][1]["outputs"], json!(["docker ps"]));
+    assert_eq!(found["sessions"][1]["ask_agent"]["session"], "second");
+    assert_eq!(
+        (&found["stopped"], &found["next_offset"]),
+        (&json!("limit"), &json!(4))
+    );
+    let rest = past(json!({ "jq": commands, "offset": 4 }));
+    assert_eq!(ids(&rest), ["stored"]);
+    assert!(rest.get("stopped").is_none(), "{rest}");
+
+    let fails = past(json!({ "jq": ".messages[-1].text, error(\"no\")", "agents": ["claude"] }));
+    assert_eq!(fails["sessions"][0]["outputs"], json!(["All done"]));
+    assert_eq!(fails["errors"][2]["place"], "stored", "{fails}");
+    assert_eq!(fails["errors"][2]["message"], "no");
+
+    // 15 KB each: two fit, and each comes whole
+    let long = "range(3) | \"\" + (\"x\" * 5000)";
+    let mut offset = json!(0);
+    let mut seen = Vec::new();
+    while !offset.is_null() {
+        let page = past(json!({ "jq": long, "offset": offset }));
+        for session in page["sessions"].as_array().unwrap() {
+            assert_eq!(session["outputs"].as_array().unwrap().len(), 3);
+        }
+        seen.push(ids(&page).len());
+        offset = page["next_offset"].clone();
+        assert_eq!(page["stopped"] == "size", !offset.is_null());
+    }
+    assert_eq!(seen, [2, 2, 1]);
+    // More than fits, by itself
+    let huge = json!({ "jq": "range(100) | \"\" + (\"x\" * 5000)", "id": "stored" });
+    let huge = past(huge);
+    assert_eq!(
+        (&huge["stopped"], &huge["next_offset"]),
+        (&json!("size"), &json!(1))
+    );
+    assert!(huge["sessions"][0]["outputs"].as_array().unwrap().len() > 5);
+
+    for (arguments, error) in [
+        (
+            json!({ "jq": ".messages | lenght" }),
+            "lenght/0 (line 1, column 13)",
+        ),
+        (json!({ "jq": ".), (." }), "`jq`: "),
+        (
+            json!({ "since": "yesterday" }),
+            "`since`: `yesterday` is not like",
+        ),
+        (json!({ "folder": "work" }), "absolute"),
+        (json!({ "tools": true }), "there is none"),
+        (
+            json!({ "usage": "day", "jq": "." }),
+            "`usage` is of all sessions",
+        ),
+    ] {
+        let result = client.call("past_sessions", arguments);
+        assert_eq!(result["isError"], true, "{result}");
+        let text = texts(&result).0;
+        assert!(text.contains(error), "{text}");
+    }
+}
+
+#[test]
+fn the_tokens_of_past_sessions_are_summed_up() {
+    let mut client = client_with_past();
+    let mut usage = |arguments: Value| client.json("past_sessions", arguments);
+    let row = |time: &str, responses: u32| {
+        json!({
+            "time": time, "agent": "claude", "model": "claude-opus-5-6", "responses": responses,
+            "input": responses * 10, "output": responses * 200, "cache_read": 0, "cache_write": 0,
+        })
+    };
+    // The first day has a subagent
+    let days = usage(json!({ "usage": "day", "since": "2026-12-01", "until": "2026-12-02" }));
+    assert_eq!(
+        days["usage"],
+        json!([row("2026-12-02", 2), row("2026-12-01", 4)])
+    );
+    let hours = json!({ "usage": "hour", "since": "2026-12-01", "limit": 1 });
+    let hours = usage(hours);
+    assert_eq!(hours["usage"], json!([row("2026-12-03T10", 2)]));
+    assert_eq!(hours["next_offset"], 1);
+    let total = json!({ "usage": "total", "since": "2026-12-01", "agents": ["claude"] });
+    let total = usage(total);
+    assert_eq!(total["usage"][0]["output"], 1600);
+    assert_eq!(total["usage"][0].get("time"), None);
+    assert_eq!(total["since"], "2026-12-01T00:00:00Z");
+}
+
+#[test]
+fn a_long_look_at_past_sessions_ends_when_nobody_waits() {
+    let mut client = client_with_past();
+    let start = Instant::now();
+    let forever = json!({
+        "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+        "params": {
+            "name": "past_sessions", "arguments": { "jq": "last(range(1e15))" },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+        },
+    });
+    writeln!(client.stdin.as_mut().unwrap(), "{forever}").unwrap();
+    client.json("hooks", json!({}));
+    std::thread::sleep(Duration::from_millis(300));
+    drop(client.stdin.take());
+    assert!(client.server.wait().unwrap().success());
+    // It would take 30 seconds
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
     );
 }

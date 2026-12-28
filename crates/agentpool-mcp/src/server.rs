@@ -30,6 +30,7 @@ use crate::agent::{
 use crate::answers::{Answers, Schema};
 use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
 use crate::models::{self, Models};
+use crate::past::{self, PAST_SESSIONS, Past};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::prompts::Prompts;
 use crate::questions::Question;
@@ -58,7 +59,8 @@ const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors
     modes and remaining quota; `ask_agent` gives one a prompt. Both take a `pick` instead of a \
     name: the best model by a score, with limits such as the quota left, or several of them with a \
     `count`. The agent sees only that prompt and the folder, nothing of this conversation. Each \
-    answer names its session: pass it back to follow up in the same context. With `set_hook` you can \
+    answer names its session: pass it back to follow up in the same context. `past_sessions` searches \
+    and queries all conversations that agents have had on this computer. With `set_hook` you can \
     react to all that goes on between client and agents, e.g. refuse a permission or run a command \
     when a turn ends.";
 
@@ -1384,6 +1386,7 @@ impl ServerHandler for Server {
         )
         .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));
         let mut tools = vec![list, ask, running, cancel, set_enabled];
+        tools.push(past::tool());
         tools.extend(hooks::tools());
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -1422,6 +1425,14 @@ impl ServerHandler for Server {
             TRY_HOOK => {
                 let request = arguments(request.arguments)?;
                 Ok(text_result(self.agents.try_hook(request).await).into())
+            }
+            PAST_SESSIONS => {
+                let request: Past = arguments(request.arguments)?;
+                tokio::select! {
+                    biased;
+                    () = context.ct.cancelled() => Err(ErrorData::internal_error("cancelled", None)),
+                    found = past::query(request, &self.agents.profiles) => Ok(text_result(found).into()),
+                }
             }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;

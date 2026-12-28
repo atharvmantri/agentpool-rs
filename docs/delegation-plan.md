@@ -1,7 +1,6 @@
 # Plan: more for `ask_agent`, and past sessions
 
-Status (2026-12-28): 1. to 3. and the [hooks](hooks-plan.md) are done. One after the other, each on its
-own: 4. is next, and uses the jq of the hooks. The users are agents: one general mechanism with a powerful query
+Status (2026-12-28): all four and the [hooks](hooks-plan.md) are done. The users are agents: one general mechanism with a powerful query
 is better than many options.
 
 ## 1. A worktree per prompt
@@ -18,19 +17,14 @@ Done: `count` in the `pick`, see [its README](../crates/agentpool-mcp/README.md#
 
 ## 4. Past sessions, with jq
 
-A tool to query the conversations the agents keep on disk, with the jq of the hooks.
+Done: `past_sessions`, see [its README](../crates/agentpool-mcp/README.md#past-sessions).
 
-- Reading: [tracestore](https://github.com/phil65/tracestore) (Rust, ours) has it all: Claude Code, Codex,
-  Antigravity, OpenCode and Zed in one model (`Session`, `Message`, parts), filters by text, role and time,
-  token usage by hour and model. It keeps no index and only reads.
-- Two steps, because there can be gigabytes: first tracestore's own filters narrow the sessions down (agent,
-  folder, time, text), then the jq filter runs on each that is left. Without a time, only the latest.
-- Without a filter: a list (agent, title, folder, time, messages, tokens). Results have a limit and pages.
-- A found session can be continued with `ask_agent`, if its key is what the agent takes as `session`: to check
-  per agent.
-- Also a fast answer to "what did it cost": the token usage by agent, model and time.
-- Needed in tracestore: its types as JSON (`Serialize`), in the same shape as in Python. To check: its bundled
-  SQLite next to what the app links.
+- One tool for the list, the jq filter and the token usage. All reading is
+  [tracestore](https://github.com/phil65/tracestore)'s, only in `agentpool-mcp`.
+- Each call is a process of its own (`agentpool-mcp past`): cancelling ends it at once, the memory (up to 1 GB
+  for all sessions) is given back, and a filter that wants more than there is ends only that.
+- Tried live with `ask_agent`: sessions of Claude Code and Codex. By their docs and source only: Antigravity
+  and OpenCode.
 
 ## Left out for now
 
