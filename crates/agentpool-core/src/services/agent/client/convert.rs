@@ -9,15 +9,15 @@ use agent_client_protocol::v2::schema::{
     BackgroundWork, CompactionStatus, ContentBlock, CreateElicitationRequest,
     CreateElicitationResponse, CursorAnchor, CursorAnchorPosition, CursorId,
     ElicitationAcceptAction, ElicitationAction, ElicitationContentValue, ElicitationMode,
-    ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ForkSessionRequest,
-    HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer, McpServerHttp, McpServerStdio,
-    MultiSelectItems, NewSessionRequest, PlanEntryPriority, PlanEntryStatus, PlanUpdateContent,
-    PromptSuggestion, ProviderInfo, QuotaMeterStatus, QuotaPool, QuotaPoolState, ReplayFrom,
-    ReplayFromStart, RequestPermissionSubject, ResumeSessionRequest, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, SessionInfo, SessionStatus, SessionUpdate, StateUpdate,
-    StringFormat, SystemPrompt, SystemPromptMode, TextContent, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolKind, Usage,
+    ElicitationPropertySchema, EmbeddedResourceResource, EnvVariable, ErrorStopReason,
+    ForkSessionRequest, HttpHeader, InitialSessionConfigOption, LlmProtocol, McpServer,
+    McpServerHttp, McpServerStdio, MultiSelectItems, NewSessionRequest, PlanEntryPriority,
+    PlanEntryStatus, PlanUpdateContent, PromptSuggestion, ProviderInfo, QuotaMeterStatus,
+    QuotaPool, QuotaPoolState, ReplayFrom, ReplayFromStart, RequestPermissionSubject,
+    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionInfo, SessionStatus,
+    SessionUpdate, StateUpdate, StopReason, StringFormat, SystemPrompt, SystemPromptMode,
+    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, Usage,
 };
 use base64::Engine as _;
 
@@ -946,10 +946,24 @@ fn extract_state_background(state: &StateUpdate) -> Option<Vec<BackgroundWorkUi>
     Some(raw.iter().map(convert_background_work).collect())
 }
 
+/// The name ACP gives a stop reason (`end_turn`, `cancelled`, ...), and what went wrong for `error`.
+pub(super) fn stop_reason_name(reason: &StopReason) -> String {
+    if let StopReason::Error(ErrorStopReason {
+        error: Some(error), ..
+    }) = reason
+    {
+        return format!("error: {}", error.message);
+    }
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|value| Some(value.get("stopReason")?.as_str()?.to_owned()))
+        .unwrap_or_else(|| format!("{reason:?}"))
+}
+
 pub(super) fn convert_state_update(state: StateUpdate) -> SessionActivity {
     match state {
         StateUpdate::Idle(idle) => SessionActivity::Idle {
-            stop_reason: idle.stop_reason.map(|r| format!("{r:?}")),
+            stop_reason: idle.stop_reason.as_ref().map(stop_reason_name),
         },
         StateUpdate::RequiresAction(_) => SessionActivity::RequiresAction,
         StateUpdate::Running(_) | StateUpdate::Unknown(_) => SessionActivity::Running,

@@ -1,0 +1,286 @@
+//! The server as a client sees it: the real binary on stdio with a fake agent behind it.
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const PATIENCE: Duration = Duration::from_secs(30);
+
+struct Client {
+    server: Child,
+    stdin: ChildStdin,
+    messages: Receiver<Value>,
+    requests: u64,
+    capabilities: Value,
+    folder: tempfile::TempDir,
+}
+
+/// Next to the server's binary: `cargo test` builds the examples too.
+fn fake_agent() -> PathBuf {
+    let server = Path::new(env!("CARGO_BIN_EXE_agentpool-mcp"));
+    let name = format!("fake_agent{}", std::env::consts::EXE_SUFFIX);
+    server.parent().unwrap().join("examples").join(name)
+}
+
+impl Client {
+    fn new(capabilities: Value) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let profiles = folder.path().join("agents.json");
+        let profile = |id: &str, command: PathBuf| {
+            json!({
+                "id": id, "name": format!("The {id}"),
+                "source": { "type": "custom", "command": command },
+            })
+        };
+        let agents = json!({ "agents": [
+            profile("fake", fake_agent()),
+            profile("broken", folder.path().join("missing")),
+        ] });
+        std::fs::write(&profiles, agents.to_string()).unwrap();
+
+        let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"))
+            .arg("--agents")
+            .arg(&profiles)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = server.stdin.take().unwrap();
+        let stdout = BufReader::new(server.stdout.take().unwrap());
+        let (tx, messages) = channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                let _ = tx.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        Self {
+            server,
+            stdin,
+            messages,
+            requests: 0,
+            capabilities,
+            folder,
+        }
+    }
+
+    /// A client with background tasks whose user can be asked.
+    fn with_tasks() -> Self {
+        Self::new(json!({
+            "elicitation": { "form": {} },
+            "extensions": { "io.modelcontextprotocol/tasks": {} },
+        }))
+    }
+
+    fn request(&mut self, method: &str, mut params: Value) -> Value {
+        self.requests += 1;
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+            "io.modelcontextprotocol/clientCapabilities": self.capabilities,
+        });
+        let request = json!({
+            "jsonrpc": "2.0", "id": self.requests, "method": method, "params": params,
+        });
+        writeln!(self.stdin, "{request}").unwrap();
+        loop {
+            let message = self.messages.recv_timeout(PATIENCE).expect("an answer");
+            if message["id"] == self.requests {
+                assert!(message.get("error").is_none(), "{message}");
+                return message["result"].clone();
+            }
+        }
+    }
+
+    fn call(&mut self, tool: &str, arguments: Value) -> Value {
+        self.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )
+    }
+
+    fn ask(&mut self, prompt: &str, more: Value) -> Value {
+        let mut arguments = json!({
+            "agent": "fake", "prompt": prompt, "cwd": self.folder.path(),
+        });
+        for (key, value) in more.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        self.call("ask_agent", arguments)
+    }
+
+    /// Start a task and return its ID.
+    fn start(&mut self, prompt: &str, more: Value) -> String {
+        let created = self.ask(prompt, more);
+        assert_eq!(created["resultType"], "task", "{created}");
+        created["taskId"].as_str().unwrap().to_owned()
+    }
+
+    /// The task once its status is no longer `working`.
+    fn wait(&mut self, task: &str) -> Value {
+        let start = Instant::now();
+        loop {
+            let state = self.request("tasks/get", json!({ "taskId": task }));
+            if state["status"] != "working" {
+                return state;
+            }
+            assert!(start.elapsed() < PATIENCE, "{state}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn finish(&mut self, prompt: &str, more: Value) -> (String, String) {
+        let task = self.start(prompt, more);
+        let state = self.wait(&task);
+        assert_eq!(state["status"], "completed", "{state}");
+        texts(&state["result"])
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+/// The answer and what is said about it.
+fn texts(result: &Value) -> (String, String) {
+    let text = |index: usize| {
+        let text = result["content"][index]["text"].as_str();
+        text.unwrap_or_default().to_owned()
+    };
+    (text(0), text(1))
+}
+
+#[test]
+fn lists_models_modes_and_quota_and_says_what_is_broken() {
+    let mut client = Client::with_tasks();
+    let (text, _) = texts(&client.call("list_agents", json!({})));
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let [fake, broken] = list["agents"].as_array().unwrap().as_slice() else {
+        panic!("{list}");
+    };
+    assert_eq!(fake["id"], "fake");
+    assert_eq!(
+        fake["options"][0],
+        json!({ "id": "model", "name": "model", "default": "small", "values": ["small", "large"] })
+    );
+    assert_eq!(fake["quota"][0]["meters"][0]["used_percent"], 42.0);
+    assert_eq!(broken["id"], "broken");
+    assert!(broken["unavailable"].is_string(), "{broken}");
+}
+
+#[test]
+fn a_session_keeps_its_context_and_options() {
+    let mut client = Client::with_tasks();
+    let options = json!({ "options": { "mode": "read-only", "model": "large" } });
+    let first = client.finish("hello", options);
+    assert_eq!(first.0, "hello (prompt 1, large, read-only)");
+    assert_eq!(first.1, "session: session-1");
+    let second = client.finish("again", json!({ "session": "session-1" }));
+    assert_eq!(second.0, "again (prompt 2, large, read-only)");
+    let other = client.finish("new", json!({}));
+    assert_eq!(other.0, "new (prompt 1, small, edit)");
+    assert_eq!(other.1, "session: session-2");
+}
+
+#[test]
+fn a_session_of_an_earlier_process_is_opened_again() {
+    let mut client = Client::with_tasks();
+    let stored = client.finish("hello", json!({ "session": "stored" }));
+    assert_eq!(stored.0, "hello (prompt 1, small, edit)");
+    let task = client.start("hello", json!({ "session": "unknown" }));
+    let state = client.wait(&task);
+    assert_eq!(state["result"]["isError"], true, "{state}");
+    assert!(texts(&state["result"]).0.contains("unknown"), "{state}");
+}
+
+#[test]
+fn a_prompt_does_not_run_with_other_options_than_asked_for() {
+    let mut client = Client::with_tasks();
+    for (options, hint) in [
+        (json!({ "mode": "readonly" }), "edit, read-only"),
+        (json!({ "effort": "high" }), "model, mode"),
+    ] {
+        let task = client.start("hello", json!({ "options": options }));
+        let state = client.wait(&task);
+        assert_eq!(state["result"]["isError"], true, "{state}");
+        assert!(texts(&state["result"]).0.contains(hint), "{state}");
+    }
+}
+
+#[test]
+fn a_turn_that_ends_with_an_error_is_one() {
+    let mut client = Client::with_tasks();
+    let task = client.start("fail", json!({}));
+    let state = client.wait(&task);
+    assert_eq!(state["result"]["isError"], true, "{state}");
+    let about = texts(&state["result"]).1;
+    assert_eq!(
+        about,
+        "session: session-1\nstopped early: error: out of quota"
+    );
+}
+
+#[test]
+fn a_permission_is_the_users_to_give() {
+    let mut client = Client::with_tasks();
+    for (action, content, outcome) in [
+        ("accept", json!({ "decision": "yes" }), "\"yes\""),
+        ("decline", Value::Null, "\"no\""),
+    ] {
+        let task = client.start("permission", json!({}));
+        let state = client.wait(&task);
+        assert_eq!(state["status"], "input_required", "{state}");
+        let (key, question) = state["inputRequests"]
+            .as_object()
+            .and_then(|requests| requests.iter().next())
+            .unwrap();
+        let message = &question["params"]["message"];
+        assert_eq!(message, "The fake: Run command?\nClean up\nrm -rf build");
+        let answer = json!({ key: { "action": action, "content": content } });
+        client.request(
+            "tasks/update",
+            json!({ "taskId": task, "inputResponses": answer }),
+        );
+        let state = client.wait(&task);
+        let expected = format!("permission: {outcome}");
+        assert_eq!(texts(&state["result"]).0, expected, "{state}");
+    }
+}
+
+#[test]
+fn without_a_user_to_ask_the_answer_is_no() {
+    let mut client = Client::new(json!({}));
+    let result = client.ask("permission", json!({}));
+    assert_eq!(texts(&result).0, "permission: \"no\"", "{result}");
+}
+
+#[test]
+fn a_cancelled_task_cancels_the_turn_and_leaves_the_session() {
+    let mut client = Client::with_tasks();
+    let (_, about) = client.finish("hello", json!({}));
+    assert_eq!(about, "session: session-1");
+    let more = json!({ "session": "session-1" });
+    let task = client.start("hang", more.clone());
+    let busy = client.start("hello", more.clone());
+    let busy = client.wait(&busy);
+    assert!(texts(&busy["result"]).0.contains("busy"), "{busy}");
+
+    client.request("tasks/cancel", json!({ "taskId": task }));
+    assert_eq!(client.wait(&task)["status"], "cancelled");
+    let start = Instant::now();
+    let answer = loop {
+        // The agent needs a moment to stop.
+        let (answer, _) = client.finish("still there?", more.clone());
+        if !answer.contains("busy") {
+            break answer;
+        }
+        assert!(start.elapsed() < PATIENCE, "{answer}");
+    };
+    assert_eq!(answer, "still there? (prompt 3, small, edit)");
+}

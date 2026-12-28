@@ -1,0 +1,62 @@
+# agentpool-mcp
+
+An MCP server that lets one coding agent ask others: Claude Code asks Codex for a review, or the
+other way round. The others run over [ACP](https://agentclientprotocol.com) v2, in the profiles
+of the agentpool-rs app.
+
+| Tool | |
+|---|---|
+| `list_agents` | the agents, with their models, modes and other session options, and the remaining quota where an agent tells it |
+| `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
+
+There are no roles and no built-in prompts: the caller writes the prompt.
+
+- **In the background.** For clients with MCP tasks (Claude Code 2.1.304 or later) `ask_agent`
+  returns at once, and the client gets the answer when it is there. Other clients wait for it.
+- **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
+  restart if the agent stores its sessions.
+- **Permissions and questions** of the agent go to the client's user as elicitations, one per
+  request. A client that can't ask anyone refuses them. In Claude Code, an `Elicitation` hook can
+  answer instead of the user.
+- **Options** (`{"model": "...", "mode": "..."}`) are set before the prompt. If one can't be set,
+  the prompt isn't sent.
+
+## Install
+
+```bash
+cargo install --git https://github.com/phil65/agentpool-rs agentpool-mcp
+claude mcp add --scope user agentpool -- agentpool-mcp
+```
+
+Or as a Claude Code plugin, which only registers the server (the binary has to be on `PATH`):
+
+```bash
+claude plugin marketplace add phil65/agentpool-rs
+claude plugin install agentpool-mcp@agentpool-rs
+```
+
+## Agents
+
+They come from the app's `agents.json` (on Linux `~/.config/agentpool-rs/agents.json`), or from the
+file given with `--agents`:
+
+```json
+{
+  "agents": [
+    {"id": "codex", "name": "Codex", "source": {"type": "registry", "registry_id": "codex-acp"}},
+    {"id": "claude", "name": "Claude", "source": {"type": "custom", "command": "claude-agent-acp"}}
+  ]
+}
+```
+
+An agent starts when it is first needed and runs until the client ends the server. A turn that is
+still running then ends too.
+
+## Limits
+
+- ACP v2 only. Agents that still speak v1 are listed as `unavailable`.
+- `claude -p` cancels a background task that asks something.
+- `claude-agent-acp` uses `ANTHROPIC_API_KEY` if it is set. To use the subscription, give the
+  profile's `source` an `"env": {"ANTHROPIC_API_KEY": ""}`.
+- An agent that needs a login can't be logged in from here: use its own command or the app.
+- Remote agents don't get the app's local tools; they work on their own machine.

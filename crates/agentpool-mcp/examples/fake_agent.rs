@@ -1,0 +1,188 @@
+//! A small ACP v2 agent for the tests: line-delimited JSON-RPC on stdio, no model.
+//!
+//! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled,
+//! `fail` ends with an error, anything else is echoed with the session's options.
+
+use std::collections::HashMap;
+use std::io::{BufRead as _, Write as _};
+
+use serde_json::{Value, json};
+
+struct Session {
+    model: String,
+    mode: String,
+    prompts: usize,
+}
+
+fn send(message: &Value) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{message}").unwrap();
+    out.flush().unwrap();
+}
+
+fn update(session: &str, update: Value) {
+    send(&json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": session, "update": update },
+    }));
+}
+
+fn say(session: &str, prompt: usize, text: &str) {
+    update(
+        session,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": format!("answer-{prompt}"),
+            "content": { "type": "text", "text": text },
+        }),
+    );
+}
+
+fn idle(session: &str, reason: &str) {
+    update(
+        session,
+        json!({ "sessionUpdate": "state_update", "state": "idle", "stopReason": reason }),
+    );
+}
+
+fn options(model: &str, mode: &str) -> Value {
+    let select = |id: &str, current: &str, values: [&str; 2]| {
+        json!({
+            "configId": id, "name": id, "category": id, "type": "select", "currentValue": current,
+            "options": values.map(|value| json!({ "value": value, "name": value })),
+        })
+    };
+    json!([
+        select("model", model, ["small", "large"]),
+        select("mode", mode, ["edit", "read-only"]),
+    ])
+}
+
+fn main() {
+    let mut sessions: HashMap<String, Session> = HashMap::new();
+    let new_session = || Session {
+        model: "small".into(),
+        mode: "edit".into(),
+        prompts: 0,
+    };
+    let mut hanging: Option<String> = None;
+    let mut asking: Option<(String, usize)> = None;
+
+    for line in std::io::stdin().lock().lines() {
+        let Ok(message) = serde_json::from_str::<Value>(&line.unwrap()) else {
+            continue;
+        };
+        let (id, params) = (&message["id"], &message["params"]);
+        let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        let respond = |result: Value| {
+            send(&json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+        };
+        let Some(method) = message["method"].as_str() else {
+            // The answer to our permission request.
+            if let Some((session, prompt)) = asking.take() {
+                let outcome = &message["result"]["outcome"];
+                say(
+                    &session,
+                    prompt,
+                    &format!("permission: {}", outcome["optionId"]),
+                );
+                idle(&session, "end_turn");
+            }
+            continue;
+        };
+        match method {
+            "initialize" => respond(json!({
+                "protocolVersion": 2,
+                "info": { "name": "fake", "version": "1" },
+                "capabilities": { "session": { "options": {} }, "quota": {} },
+            })),
+            "quota/status" => respond(json!({ "pools": [{
+                "poolId": "plan",
+                "meters": [{ "meterId": "week", "usedPercent": 42.0 }],
+            }] })),
+            "session/options" => respond(json!({ "configOptions": options("small", "edit") })),
+            "session/new" => {
+                let session = format!("session-{}", sessions.len() + 1);
+                sessions.insert(session.clone(), new_session());
+                respond(json!({
+                    "sessionId": session, "configOptions": options("small", "edit"),
+                }));
+            }
+            "session/resume" if session == "stored" => {
+                sessions.insert(session, new_session());
+                respond(json!({ "configOptions": options("small", "edit") }));
+            }
+            "session/set_config_option" => {
+                let open = sessions.get_mut(&session).unwrap();
+                let value = params["value"].as_str().unwrap().to_owned();
+                match params["configId"].as_str().unwrap() {
+                    "model" => open.model = value,
+                    _ => open.mode = value,
+                }
+                respond(json!({ "configOptions": options(&open.model, &open.mode) }));
+            }
+            "session/prompt" => {
+                let open = sessions.get_mut(&session).unwrap();
+                open.prompts += 1;
+                let prompt = open.prompts;
+                respond(json!({ "messageId": format!("prompt-{prompt}") }));
+                update(
+                    &session,
+                    json!({ "sessionUpdate": "state_update", "state": "running" }),
+                );
+                let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
+                match text {
+                    "permission" => {
+                        asking = Some((session.clone(), prompt));
+                        send(&json!({
+                            "jsonrpc": "2.0", "id": 1000 + prompt,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": session,
+                                "title": "Run command?",
+                                "subject": {
+                                    "type": "tool_call",
+                                    "toolCall": {
+                                        "toolCallId": format!("call-{prompt}"),
+                                        "title": "Clean up",
+                                        "rawInput": { "command": ["rm", "-rf", "build"] },
+                                    },
+                                },
+                                "options": [
+                                    { "optionId": "yes", "name": "Yes", "kind": "allow_once" },
+                                    { "optionId": "no", "name": "No", "kind": "reject_once" },
+                                ],
+                            },
+                        }));
+                    }
+                    "fail" => update(
+                        &session,
+                        json!({
+                            "sessionUpdate": "state_update", "state": "idle",
+                            "stopReason": "error",
+                            "error": { "code": -32603, "message": "out of quota" },
+                        }),
+                    ),
+                    "hang" => hanging = Some(session),
+                    _ => {
+                        let about =
+                            format!("{text} (prompt {prompt}, {}, {})", open.model, open.mode);
+                        say(&session, prompt, &about);
+                        idle(&session, "end_turn");
+                    }
+                }
+            }
+            "session/cancel" => {
+                if let Some(session) = hanging.take() {
+                    idle(&session, "cancelled");
+                }
+            }
+            _ if !id.is_null() => send(&json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": { "code": -32601, "message": format!("no {method} here") },
+            })),
+            _ => {}
+        }
+    }
+}

@@ -7283,3 +7283,29 @@ fn stdio_mcp_commands_are_looked_up_in_path_only() {
     assert_eq!(sent(&link), link);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stop_reasons_have_their_acp_names() {
+    let name = |update: serde_json::Value| {
+        let update = serde_json::from_value(update).unwrap();
+        match super::convert::convert_state_update(update) {
+            SessionActivity::Idle { stop_reason } => stop_reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    let idle = |reason: &str| serde_json::json!({ "state": "idle", "stopReason": reason });
+    for reason in [
+        "end_turn",
+        "max_tokens",
+        "cancelled",
+        "refusal",
+        "error",
+        "_custom",
+    ] {
+        assert_eq!(name(idle(reason)).as_deref(), Some(reason));
+    }
+    let mut failed = idle("error");
+    failed["error"] = serde_json::json!({ "code": -32603, "message": "out of quota" });
+    assert_eq!(name(failed).as_deref(), Some("error: out of quota"));
+    assert_eq!(name(serde_json::json!({ "state": "idle" })), None);
+}

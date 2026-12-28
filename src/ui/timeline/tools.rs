@@ -253,7 +253,9 @@ impl SubagentState {
             ThreadStatus::Running => Self::Running,
             ThreadStatus::RequiresAction => Self::Waiting,
             ThreadStatus::Idle { stop_reason } => match stop_reason.as_deref() {
-                Some("error" | "failed" | "refusal") => Self::Failed,
+                Some("failed" | "refusal") => Self::Failed,
+                // With what went wrong behind it, if the agent says so.
+                Some(reason) if reason.starts_with("error") => Self::Failed,
                 _ => Self::Done,
             },
         }

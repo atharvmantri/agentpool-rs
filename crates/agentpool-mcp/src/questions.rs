@@ -1,0 +1,408 @@
+//! What an agent asks during a turn (a permission, a form, a link), as an MCP elicitation and back.
+
+use agentpool_core::services::agent::{
+    ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
+    ElicitationValue, PendingElicitation, PendingPermission, PermissionDecision, TextFormat,
+    ToolCallBlock,
+};
+use agentpool_core::thread::ToolCallEntry;
+use serde_json::{Map, Value, json};
+
+/// The one field of a permission's form.
+const DECISION: &str = "decision";
+/// How much of a tool call a question shows, in characters.
+const MAX_ABOUT: usize = 4000;
+
+/// Something the agent waits for.
+#[derive(Debug, Clone)]
+pub enum Question {
+    Permission(PendingPermission),
+    Elicitation(PendingElicitation),
+}
+
+/// The answer in the terms of the agent's connection.
+#[derive(Debug, Clone)]
+pub enum Reply {
+    Permission(PermissionDecision),
+    Elicitation(ElicitationDecision),
+}
+
+impl Question {
+    /// Say what `call`, which the permission is about, will do: the title alone can be as little as
+    /// "Run command?".
+    pub fn explain(&mut self, call: &ToolCallEntry) {
+        if let Self::Permission(permission) = self
+            && permission.command.is_none()
+        {
+            let about = about_call(call);
+            let description = permission.description.get_or_insert_default();
+            if !about.is_empty() && !description.contains(&about) {
+                if !description.is_empty() {
+                    description.push_str("\n\n");
+                }
+                description.push_str(&about);
+            }
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Permission(permission) => permission.request_id,
+            Self::Elicitation(elicitation) => elicitation.request_id,
+        }
+    }
+
+    /// The parameters of the `elicitation/create` request that asks `agent`'s question.
+    pub fn params(&self, agent: &str) -> Value {
+        match self {
+            Self::Permission(permission) => {
+                let choices: Vec<Value> = permission
+                    .options
+                    .iter()
+                    .map(|option| json!({ "const": option.option_id, "title": option.name }))
+                    .collect();
+                form(
+                    permission_text(agent, permission),
+                    json!({ DECISION: { "type": "string", "title": "Decision", "oneOf": choices } }),
+                    &[DECISION],
+                )
+            }
+            Self::Elicitation(elicitation) => {
+                let message = format!("{agent}: {}", elicitation.message);
+                match &elicitation.mode {
+                    ElicitationModeUi::Url {
+                        url,
+                        elicitation_id,
+                    } => json!({
+                        "mode": "url",
+                        "message": message,
+                        "url": url,
+                        "elicitationId": elicitation_id,
+                    }),
+                    ElicitationModeUi::Form { fields, .. } => {
+                        let properties: Map<String, Value> = fields
+                            .iter()
+                            .map(|field| (field.name.clone(), field_schema(field)))
+                            .collect();
+                        let required: Vec<&str> = fields
+                            .iter()
+                            .filter(|field| field.required)
+                            .map(|field| field.name.as_str())
+                            .collect();
+                        form(message, Value::Object(properties), &required)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read the client's `ElicitResult`. Everything but a complete answer is a refusal.
+    pub fn reply(&self, result: &Value) -> Reply {
+        let action = result.get("action").and_then(Value::as_str);
+        let content = result.get("content").and_then(Value::as_object);
+        match self {
+            Self::Permission(permission) => {
+                let chosen = content
+                    .and_then(|content| content.get(DECISION))
+                    .and_then(Value::as_str)
+                    .filter(|id| permission.options.iter().any(|o| o.option_id == *id));
+                match (action, chosen) {
+                    (Some("accept"), Some(id)) => {
+                        Reply::Permission(PermissionDecision::Selected(id.to_owned()))
+                    }
+                    (Some("cancel"), _) => Reply::Permission(PermissionDecision::Cancelled),
+                    _ => self.refusal(),
+                }
+            }
+            Self::Elicitation(elicitation) => {
+                Reply::Elicitation(match (action, &elicitation.mode) {
+                    (Some("accept"), ElicitationModeUi::Url { .. }) => {
+                        ElicitationDecision::Accept(Vec::new())
+                    }
+                    (Some("accept"), ElicitationModeUi::Form { fields, .. }) => {
+                        ElicitationDecision::Accept(
+                            fields
+                                .iter()
+                                .filter_map(|field| {
+                                    let value = content?.get(&field.name)?;
+                                    Some((field.name.clone(), field_value(&field.kind, value)?))
+                                })
+                                .collect(),
+                        )
+                    }
+                    (Some("cancel"), _) => ElicitationDecision::Cancel,
+                    _ => ElicitationDecision::Decline,
+                })
+            }
+        }
+    }
+
+    /// The answer when nobody can be asked or the user says no: one refusal, not a lasting rule.
+    pub fn refusal(&self) -> Reply {
+        match self {
+            Self::Permission(permission) => {
+                // Agents list "no" before "never"; the first refusal is the smallest one.
+                let refusal = permission.options.iter().find(|option| !option.is_allow);
+                Reply::Permission(refusal.map_or(PermissionDecision::Cancelled, |option| {
+                    PermissionDecision::Selected(option.option_id.clone())
+                }))
+            }
+            Self::Elicitation(_) => Reply::Elicitation(ElicitationDecision::Decline),
+        }
+    }
+}
+
+fn form(message: String, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "mode": "form",
+        "message": message,
+        "requestedSchema": { "type": "object", "properties": properties, "required": required },
+    })
+}
+
+fn permission_text(agent: &str, permission: &PendingPermission) -> String {
+    let mut text = format!("{agent}: {}", permission.title);
+    if let Some(description) = &permission.description {
+        text.push_str(&format!("\n{description}"));
+    }
+    if let Some(command) = &permission.command {
+        text.push_str(&format!("\n\n{}", command.command));
+        if let Some(cwd) = &command.cwd {
+            text.push_str(&format!("\n(in {})", cwd.display()));
+        }
+    }
+    text
+}
+
+/// The command, the changes or else the input of a tool call.
+fn about_call(call: &ToolCallEntry) -> String {
+    let input: Option<Value> = call
+        .raw_input
+        .as_deref()
+        .and_then(|input| serde_json::from_str(input).ok());
+    let command = match input.as_ref().and_then(|input| input.get("command")) {
+        Some(Value::String(command)) => Some(command.clone()),
+        Some(Value::Array(words)) => {
+            let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
+            Some(words.join(" "))
+        }
+        _ => None,
+    };
+    let patches: Vec<&str> = call
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ToolCallBlock::Diff { patch, .. } => patch.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let paths: Vec<String> = call
+        .locations
+        .iter()
+        .map(|location| location.path.display().to_string())
+        .collect();
+    let mut about = vec![call.title.clone()];
+    if let Some(command) = command {
+        about.push(command);
+    } else if !patches.is_empty() {
+        about.extend(patches.into_iter().map(str::to_owned));
+    } else if !paths.is_empty() {
+        about.push(paths.join("\n"));
+    } else if let Some(input) = &call.raw_input {
+        about.push(input.clone());
+    }
+    about.dedup();
+    let about = about.join("\n");
+    let about = about.trim();
+    match about.char_indices().nth(MAX_ABOUT) {
+        Some((end, _)) => format!(
+            "{}\n[cut off here: {} characters in all]",
+            &about[..end],
+            about.chars().count()
+        ),
+        None => about.to_owned(),
+    }
+}
+
+fn field_schema(field: &ElicitationField) -> Value {
+    let choices = |options: &[agentpool_core::services::agent::ElicitationChoice]| -> Vec<Value> {
+        options
+            .iter()
+            .map(|choice| json!({ "const": choice.value, "title": choice.label }))
+            .collect()
+    };
+    let mut schema = match &field.kind {
+        ElicitationFieldKind::Text {
+            default,
+            min_length,
+            max_length,
+            format,
+        } => json!({
+            "type": "string",
+            "default": default,
+            "minLength": min_length,
+            "maxLength": max_length,
+            "format": format.as_ref().and_then(|format| match format {
+                TextFormat::Email => Some("email"),
+                TextFormat::Uri => Some("uri"),
+                TextFormat::Date => Some("date"),
+                TextFormat::DateTime => Some("date-time"),
+                TextFormat::Other(_) => None,
+            }),
+        }),
+        ElicitationFieldKind::SingleSelect { options, default } => {
+            json!({ "type": "string", "oneOf": choices(options), "default": default })
+        }
+        ElicitationFieldKind::MultiSelect {
+            options,
+            defaults,
+            min_items,
+            max_items,
+        } => json!({
+            "type": "array",
+            "items": { "anyOf": choices(options) },
+            "default": defaults,
+            "minItems": min_items,
+            "maxItems": max_items,
+        }),
+        ElicitationFieldKind::Boolean { default } => {
+            json!({ "type": "boolean", "default": default })
+        }
+        ElicitationFieldKind::Integer {
+            default,
+            minimum,
+            maximum,
+        } => {
+            json!({ "type": "integer", "default": default, "minimum": minimum, "maximum": maximum })
+        }
+        ElicitationFieldKind::Number {
+            default,
+            minimum,
+            maximum,
+        } => {
+            json!({ "type": "number", "default": default, "minimum": minimum, "maximum": maximum })
+        }
+    };
+    if let Some(schema) = schema.as_object_mut() {
+        schema.insert("title".into(), json!(field.label));
+        schema.insert("description".into(), json!(field.description));
+        schema.retain(|_, value| !value.is_null());
+    }
+    schema
+}
+
+fn field_value(kind: &ElicitationFieldKind, value: &Value) -> Option<ElicitationValue> {
+    Some(match kind {
+        ElicitationFieldKind::Text { .. } | ElicitationFieldKind::SingleSelect { .. } => {
+            ElicitationValue::String(value.as_str()?.to_owned())
+        }
+        ElicitationFieldKind::MultiSelect { .. } => ElicitationValue::StringArray(
+            value
+                .as_array()?
+                .iter()
+                .map(|item| item.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+        ),
+        ElicitationFieldKind::Boolean { .. } => ElicitationValue::Boolean(value.as_bool()?),
+        ElicitationFieldKind::Integer { .. } => ElicitationValue::Integer(value.as_i64()?),
+        ElicitationFieldKind::Number { .. } => ElicitationValue::Number(value.as_f64()?),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use agentpool_core::services::agent::PermissionOptionUi;
+
+    use super::*;
+
+    fn permission() -> Question {
+        let option = |id: &str, is_allow| PermissionOptionUi {
+            option_id: id.into(),
+            name: id.to_uppercase(),
+            is_allow,
+        };
+        Question::Permission(PendingPermission {
+            request_id: 7,
+            title: "Run a command".into(),
+            description: None,
+            options: vec![
+                option("always", true),
+                option("once", true),
+                option("no", false),
+                option("never", false),
+            ],
+            tool_call_id: None,
+            command: None,
+        })
+    }
+
+    fn selected(reply: &Reply) -> Option<&str> {
+        match reply {
+            Reply::Permission(PermissionDecision::Selected(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn only_a_named_option_allows() {
+        let question = permission();
+        let answer = |value: Value| question.reply(&value);
+        let once = answer(json!({ "action": "accept", "content": { "decision": "once" } }));
+        assert_eq!(selected(&once), Some("once"));
+        for refused in [
+            json!({ "action": "accept" }),
+            json!({ "action": "accept", "content": { "decision": "ONCE" } }),
+            json!({ "action": "decline", "content": { "decision": "once" } }),
+            json!({}),
+        ] {
+            assert_eq!(selected(&answer(refused.clone())), Some("no"), "{refused}");
+        }
+        assert!(matches!(
+            answer(json!({ "action": "cancel" })),
+            Reply::Permission(PermissionDecision::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn a_form_comes_back_with_the_types_of_its_fields() {
+        let field = |name: &str, kind| ElicitationField {
+            name: name.into(),
+            label: name.into(),
+            description: None,
+            required: name == "count",
+            kind,
+        };
+        let question = Question::Elicitation(PendingElicitation {
+            request_id: 1,
+            message: "How many?".into(),
+            mode: ElicitationModeUi::Form {
+                title: None,
+                description: None,
+                fields: vec![
+                    field(
+                        "count",
+                        ElicitationFieldKind::Integer {
+                            default: Some(2),
+                            minimum: None,
+                            maximum: None,
+                        },
+                    ),
+                    field("sure", ElicitationFieldKind::Boolean { default: None }),
+                ],
+            },
+        });
+        let params = question.params("Codex");
+        assert_eq!(params["message"], "Codex: How many?");
+        assert_eq!(params["requestedSchema"]["required"], json!(["count"]));
+        assert_eq!(
+            params["requestedSchema"]["properties"]["count"],
+            json!({ "type": "integer", "title": "count", "default": 2 })
+        );
+        let reply = question
+            .reply(&json!({ "action": "accept", "content": { "count": 3, "sure": "yes" } }));
+        let Reply::Elicitation(ElicitationDecision::Accept(values)) = reply else {
+            panic!("expected an answer");
+        };
+        assert_eq!(values, [("count".into(), ElicitationValue::Integer(3))]);
+    }
+}

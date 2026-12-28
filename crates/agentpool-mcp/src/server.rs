@@ -1,0 +1,452 @@
+//! The MCP side: `list_agents` and `ask_agent`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agentpool_core::services::agent::{
+    AgentProfile, AgentProfileStore, AgentSource, ConfigOptionKindUi, ConfigOptionUi,
+    QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
+};
+use anyhow::{Context as _, Result, anyhow, bail};
+use rmcp::handler::server::common::schema_for_type;
+use rmcp::model::*;
+use rmcp::service::{Peer, RequestContext, RoleServer};
+use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
+use rmcp::{ErrorData, ServerHandler, schemars};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::agent::{Agent, Answer, Prompt, User, category_name};
+use crate::questions::Question;
+
+const LIST_AGENTS: &str = "list_agents";
+const ASK_AGENT: &str = "ask_agent";
+
+/// A result stays readable for a day after the call, and so does a question.
+const TASK_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const TASK_POLL_MS: u64 = 1000;
+/// Some agents offer hundreds of models: `list_agents` for one agent has them all.
+const MAX_CHOICES: usize = 30;
+
+const INSTRUCTIONS: &str = "Ask other coding agents (other models, other vendors) for a review, \
+    a second opinion or a piece of work. `list_agents` tells which there are, with their models, \
+    modes and remaining quota; `ask_agent` gives one a prompt. The agent sees only that prompt and \
+    the folder, nothing of this conversation. Each answer names its session: pass it back to \
+    follow up in the same context.";
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListAgents {
+    /// Only this agent (ID or name), with all choices of its options.
+    agent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AskAgent {
+    /// The agent's ID or name from `list_agents`.
+    agent: String,
+    /// What to do, with everything the agent needs to know.
+    prompt: String,
+    /// The folder the agent works in, as an absolute path.
+    cwd: PathBuf,
+    /// The session of an earlier answer of this agent, to go on in the same context.
+    session: Option<String>,
+    /// Session options to set first, e.g. {"model": "...", "mode": "..."}: IDs and values as in
+    /// `list_agents`. Without: the agent's own defaults, or the session's current values.
+    #[serde(default)]
+    options: BTreeMap<String, Value>,
+}
+
+/// The agents of a profile file, started when they are needed and kept running.
+pub struct Agents {
+    profiles: PathBuf,
+    running: Mutex<HashMap<String, Arc<Agent>>>,
+}
+
+impl Agents {
+    pub fn new(profiles: PathBuf) -> Self {
+        Self {
+            profiles,
+            running: Mutex::default(),
+        }
+    }
+
+    /// Read on every call: the file changes when the user adds an agent in the app.
+    fn profiles(&self) -> Vec<AgentProfile> {
+        AgentProfileStore::load_from(self.profiles.clone())
+            .profiles()
+            .to_vec()
+    }
+
+    fn find(&self, agent: &str) -> Result<AgentProfile> {
+        let profiles = self.profiles();
+        let wanted = agent.trim();
+        let by_id = profiles.iter().find(|profile| profile.id == wanted);
+        by_id
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .find(|profile| profile.name.eq_ignore_ascii_case(wanted))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                let known: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+                anyhow!("There is no agent `{wanted}`. Known: {}", known.join(", "))
+            })
+    }
+
+    /// The running agent of `profile`; started (again) if there is none or its profile changed.
+    async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<Arc<Agent>> {
+        let mut running = self.running.lock().await;
+        if let Some(agent) = running.get(&profile.id)
+            && !agent.is_over()
+            && *agent.profile() == profile
+        {
+            return Ok(Arc::clone(agent));
+        }
+        let id = profile.id.clone();
+        let agent = Arc::new(Agent::start(profile, cwd).await?);
+        running.insert(id, Arc::clone(&agent));
+        Ok(agent)
+    }
+
+    async fn list(&self, only: Option<&str>) -> Result<Value> {
+        let profiles = match only {
+            Some(agent) => vec![self.find(agent)?],
+            None => self.profiles(),
+        };
+        if profiles.is_empty() {
+            bail!(
+                "No agents are set up in {}. Add them in the agentpool-rs app or in that file.",
+                self.profiles.display()
+            );
+        }
+        let cwd = std::env::current_dir().context("no working directory")?;
+        let mut described = tokio::task::JoinSet::new();
+        let count = profiles.len();
+        for (index, profile) in profiles.into_iter().enumerate() {
+            let agent = self.running(profile.clone(), &cwd).await;
+            let (cwd, all) = (cwd.clone(), only.is_some());
+            described.spawn(async move {
+                let offer = match agent {
+                    Ok(agent) => agent.offer(&cwd).await,
+                    Err(error) => Err(error),
+                };
+                let mut entry = json!({ "id": profile.id, "name": profile.name });
+                if matches!(profile.source, AgentSource::Remote { .. }) {
+                    // It works on its own machine: a folder of this one means nothing there.
+                    entry["remote"] = json!(true);
+                }
+                match offer {
+                    Ok(offer) => {
+                        let options: Vec<Value> =
+                            offer.options.iter().map(|o| describe(o, all)).collect();
+                        entry["options"] = json!(options);
+                        if let Some(quota) = offer.quota {
+                            entry["quota"] = quota.iter().map(describe_quota).collect();
+                        }
+                    }
+                    Err(error) => entry["unavailable"] = json!(format!("{error:#}")),
+                }
+                (index, entry)
+            });
+        }
+        let mut agents = vec![Value::Null; count];
+        while let Some(done) = described.join_next().await {
+            let (index, entry) = done?;
+            agents[index] = entry;
+        }
+        Ok(json!({ "agents": agents }))
+    }
+
+    async fn ask(&self, request: AskAgent, user: &impl User) -> Result<Answer> {
+        let profile = self.find(&request.agent)?;
+        if !request.cwd.is_absolute() {
+            bail!("`cwd` has to be an absolute path.");
+        }
+        let remote = matches!(profile.source, AgentSource::Remote { .. });
+        if !remote && !request.cwd.is_dir() {
+            bail!("`cwd` is no folder: {}", request.cwd.display());
+        }
+        let agent = self.running(profile, &request.cwd).await?;
+        let prompt = Prompt {
+            text: request.prompt,
+            cwd: request.cwd,
+            session: request.session,
+            options: request.options,
+        };
+        agent.ask(prompt, user).await
+    }
+}
+
+fn describe(option: &ConfigOptionUi, all: bool) -> Value {
+    let mut entry = json!({ "id": option.id, "name": option.name });
+    if let Some(category) = category_name(option.category)
+        && category != option.id
+    {
+        entry["category"] = json!(category);
+    }
+    match &option.kind {
+        ConfigOptionKindUi::Boolean { current_value } => {
+            entry["default"] = json!(current_value);
+        }
+        ConfigOptionKindUi::Select {
+            current_value,
+            options,
+        } => {
+            entry["default"] = json!(current_value);
+            let shown = if all { options.len() } else { MAX_CHOICES };
+            let choices: Vec<Value> = options
+                .iter()
+                .take(shown)
+                .map(|choice| {
+                    if choice.name == choice.value {
+                        json!(choice.value)
+                    } else {
+                        json!({ "value": choice.value, "name": choice.name })
+                    }
+                })
+                .collect();
+            entry["values"] = json!(choices);
+            if options.len() > shown {
+                entry["more_values"] = json!(options.len() - shown);
+            }
+        }
+    }
+    entry
+}
+
+fn describe_quota(pool: &QuotaPoolUi) -> Value {
+    let state = pool.state.map(|state| match state {
+        QuotaPoolStateUi::Available => "available",
+        QuotaPoolStateUi::Exhausted => "exhausted",
+        QuotaPoolStateUi::Unavailable => "unavailable",
+    });
+    let meters: Vec<Value> = pool.meters.iter().map(describe_meter).collect();
+    without_nulls(json!({
+        "id": pool.id, "label": pool.label, "state": state, "meters": meters,
+    }))
+}
+
+fn describe_meter(meter: &QuotaMeterUi) -> Value {
+    let status = meter.status.map(|status| match status {
+        QuotaMeterStatusUi::Ok => "ok",
+        QuotaMeterStatusUi::Warning => "warning",
+        QuotaMeterStatusUi::Exceeded => "exceeded",
+    });
+    without_nulls(json!({
+        "id": meter.id, "label": meter.label, "window": meter.window, "status": status,
+        "used_percent": meter.used_percent, "used": meter.used, "limit": meter.limit,
+        "remaining": meter.remaining, "unit": meter.unit, "resets_at": meter.resets_at,
+    }))
+}
+
+fn without_nulls(mut value: Value) -> Value {
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|_, field| !field.is_null());
+    }
+    value
+}
+
+/// How the client's user is asked, depending on how the tool runs.
+enum Client {
+    /// In a background task: the question becomes the task's state.
+    Task(TaskContext),
+    /// During a normal call: a request to the client.
+    Call(Peer<RoleServer>),
+    /// The client can't ask anyone.
+    Nobody,
+}
+
+impl User for Client {
+    async fn ask(&self, agent: &str, question: &Question) -> Option<Value> {
+        let params = question.params(agent);
+        match self {
+            Self::Task(task) => {
+                let request = json!({ "method": "elicitation/create", "params": params });
+                let request: InputRequest = serde_json::from_value(request).ok()?;
+                let key = format!("question-{}", question.id());
+                task.request_input(key, request).await.ok()
+            }
+            Self::Call(peer) => {
+                let params: ElicitRequestParams = serde_json::from_value(params).ok()?;
+                let result = peer.create_elicitation(params).await.ok()?;
+                serde_json::to_value(result).ok()
+            }
+            Self::Nobody => None,
+        }
+    }
+
+    fn progress(&self, message: &str) {
+        if let Self::Task(task) = self {
+            task.set_status_message(message);
+        }
+    }
+}
+
+fn answer_result(answer: Result<Answer>) -> CallToolResult {
+    let text = ContentBlock::text;
+    match answer {
+        Ok(answer) => {
+            let mut about = format!("session: {}", answer.session);
+            if let Some(reason) = &answer.stop_reason {
+                about.push_str(&format!("\nstopped early: {reason}"));
+            }
+            let content = vec![text(answer.text), text(about)];
+            if answer.failed {
+                CallToolResult::error(content)
+            } else {
+                CallToolResult::success(content)
+            }
+        }
+        Err(error) => CallToolResult::error(vec![text(format!("{error:#}"))]),
+    }
+}
+
+#[derive(Clone)]
+pub struct Server {
+    agents: Arc<Agents>,
+    tasks: TaskManager,
+}
+
+impl Server {
+    pub fn new(agents: Agents) -> Self {
+        Self {
+            agents: Arc::new(agents),
+            tasks: TaskManager::new(),
+        }
+    }
+}
+
+fn arguments<T: serde::de::DeserializeOwned>(
+    arguments: Option<JsonObject>,
+) -> Result<T, ErrorData> {
+    serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
+        .map_err(|error| ErrorData::invalid_params(error.to_string(), None))
+}
+
+impl ServerHandler for Server {
+    fn get_info(&self) -> ServerConfig {
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_tasks()
+            .build();
+        ServerConfig::new(capabilities)
+            .with_server_info(Implementation::new(
+                "agentpool-mcp",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let list = Tool::new(
+            LIST_AGENTS,
+            "The agents that can be asked: their session options (models, modes, ...) with the \
+             default and possible values, and the account's quota where the agent tells it. \
+             Starts agents that are not running yet, so the first call can take a while.",
+            schema_for_type::<ListAgents>(),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true));
+        let ask = Tool::new(
+            ASK_AGENT,
+            "Give an agent a prompt and get its answer and session ID. Runs in the background \
+             if the client supports tasks. The agent can change files in `cwd` as far as its \
+             mode allows; what it needs permission for goes to the user.",
+            schema_for_type::<AskAgent>(),
+        );
+        Ok(ListToolsResult::with_all_items(vec![list, ask]))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        match request.name.as_ref() {
+            LIST_AGENTS => {
+                let ListAgents { agent } = arguments(request.arguments)?;
+                let result = match self.agents.list(agent.as_deref()).await {
+                    Ok(agents) => {
+                        CallToolResult::success(vec![ContentBlock::text(agents.to_string())])
+                    }
+                    Err(error) => {
+                        CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))])
+                    }
+                };
+                Ok(result.into())
+            }
+            ASK_AGENT => {
+                let ask: AskAgent = arguments(request.arguments)?;
+                let capabilities = context.client_capabilities().unwrap_or_default();
+                let can_answer = capabilities.elicitation.is_some();
+                if !capabilities.supports_tasks() {
+                    let client = if can_answer {
+                        Client::Call(context.peer.clone())
+                    } else {
+                        Client::Nobody
+                    };
+                    return tokio::select! {
+                        () = context.ct.cancelled() => {
+                            Err(ErrorData::internal_error("cancelled", None))
+                        }
+                        answer = self.agents.ask(ask, &client) => Ok(answer_result(answer).into()),
+                    };
+                }
+                let agents = Arc::clone(&self.agents);
+                let mut options = TaskOptions::new().with_ttl_ms(TASK_TTL_MS);
+                options.poll_interval_ms = Some(TASK_POLL_MS);
+                let task = self.tasks.spawn(options, move |task| {
+                    Box::pin(async move {
+                        let client = if can_answer {
+                            Client::Task(task.clone())
+                        } else {
+                            Client::Nobody
+                        };
+                        tokio::select! {
+                            () = task.cancelled() => Err(TaskExit::Cancelled),
+                            answer = agents.ask(ask, &client) => Ok(answer_result(answer)),
+                        }
+                    })
+                });
+                Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
+            }
+            other => Err(ErrorData::invalid_params(
+                format!("unknown tool: {other}"),
+                None,
+            )),
+        }
+    }
+
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        Ok(GetTaskResult::new(self.tasks.get_task(&request.task_id)?))
+    }
+
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.tasks.cancel_task(&request.task_id)
+    }
+}

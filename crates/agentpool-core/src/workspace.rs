@@ -457,6 +457,11 @@ impl HeadlessConnection {
                 self.active_session_id = Some(session_id);
                 ConnectionEventEffect::None
             }
+            // Another session may have become the active one while this one was replayed.
+            AgentEvent::SessionResumed { ref session_id, .. } => {
+                let session_id = session_id.clone();
+                self.apply_session_event(Some(session_id), event)
+            }
             AgentEvent::SessionClosed { session_id } => {
                 self.remove_session(&session_id);
                 ConnectionEventEffect::None
@@ -577,6 +582,26 @@ mod tests {
         }
         let items: Vec<&str> = tail.iter().map(String::as_str).collect();
         assert_eq!(items, vec!["line-2", "line-3", "line-4"]);
+    }
+
+    #[test]
+    fn a_resumed_session_gets_its_own_options() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut conn = HeadlessConnection::new(1, "Agent", PathBuf::from("/"), tx);
+        let resuming = |id: &str| AgentEvent::SessionResuming {
+            session_id: id.into(),
+            title: None,
+        };
+        conn.apply_events([resuming("first"), resuming("second")]);
+        conn.apply_event(AgentEvent::SessionResumed {
+            session_id: "first".into(),
+            title: Some("First".into()),
+            config_options: Vec::new(),
+            available_commands: Vec::new(),
+        });
+        assert!(!conn.sessions["first"].is_replaying());
+        assert!(conn.sessions["second"].is_replaying());
+        assert_eq!(conn.sessions["second"].session_id(), Some("second"));
     }
 
     #[test]

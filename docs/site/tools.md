@@ -40,3 +40,9 @@ The agent has to support MCP over ACP; if it doesn't, the app says so.
 
 The same sheet holds presets for other MCP servers (stdio or HTTP), and can add them from the official MCP
 Registry. They are passed to agents that support it when a session starts.
+
+## Your agents, without the app
+
+`agentpool-mcp` is a separate MCP server that offers the agents you set up here to other coding agents, for
+example Claude Code: `list_agents` and `ask_agent`, in the background if the client supports MCP tasks. See
+[its README](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp).

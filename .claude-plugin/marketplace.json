@@ -1,0 +1,11 @@
+{
+  "name": "agentpool-rs",
+  "owner": { "name": "Philipp Temminghoff" },
+  "plugins": [
+    {
+      "name": "agentpool-mcp",
+      "source": "./crates/agentpool-mcp/plugin",
+      "description": "Ask other coding agents (Codex, ...) over ACP, as background tasks"
+    }
+  ]
+}
