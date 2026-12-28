@@ -18,6 +18,8 @@ per kind of condition. There, the hooks do not see the own tools of ACP agents.
   raw JSON-RPC messages, always in the form of ACP v2, also of v1 agents, and work the same in the app, in
   `agentpool-mcp` and in its shared server. An agent process has one connection, so a hook runs once.
 - `agentpool-mcp/src/hooks.rs`: the tools `hooks`, `set_hook` and `try_hook`.
+- `src/state/hooks.rs` and `src/ui/modals/hooks.rs`: the tab in the app's agents dialog. It shows, turns off and deletes; hooks are
+  written in the file or by agents. The tests there run hooks on the app's own connections.
 
 ## Decided while building
 
@@ -59,4 +61,3 @@ For one chunk of text, on a busy machine, on top of the 0.05 to 0.1 ms that the 
 - Filters can be tried on real history: tracestore turns past sessions into ACP v2 messages (`acp::replay`).
   Permission questions are not in it.
 - Whether a hook can also prompt an agent directly instead of a command. A command can do it already.
-- The app has no view of the hooks: it reads the file, and problems are in its log.

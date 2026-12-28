@@ -121,6 +121,7 @@ server itself never says yes or no. `running_prompts` shows the open questions.
   They do not come back after a restart of the server.
 - `running_prompts` lists the scripts with what they wait for, and those that ended in the last day with their ID. `run_script` with
   that `id` gives the result.
+- The app shows those of `agentpool-mcp serve` under **Agents → Shared server**, with their open questions, and can cancel them.
 - Cancelling the task ends the script, and so does `cancel_prompt` with `script`. Its prompts are cancelled too.
   Whoever only waits for it with its `id` can stop that without ending it.
 - When the program ends, prompts it has not waited for are cancelled. The log names them.

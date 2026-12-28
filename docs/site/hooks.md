@@ -22,6 +22,9 @@ the next message on.
 ]
 ```
 
+In the app, **Agents → Hooks** shows them: what is wrong with one that is not used, and what came of the last runs with
+the app's agents. There you can also turn a hook off or delete it.
+
 ## Fields
 
 | Field | |

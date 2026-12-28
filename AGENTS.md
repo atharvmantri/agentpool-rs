@@ -20,8 +20,8 @@ The workspace enforces a **compile-time boundary** between the UI-framework-agno
 - **`crates/model-scores/`** *(standalone crate)* — What AI models can do (indexes of Artificial Analysis, Elo of Design Arena) and how fast they are, from OpenRouter's model list: lookup by ID or name (no hit rather than a guess), and a blocking client with a copy on disk (once a day). `agentpool-mcp` shows them with the agents' models.
 - **`crates/models-dev/`** *(standalone crate)* — The models.dev catalog: typed models (modalities, limits, prices), lookup by ID or name, and a blocking client with a copy on disk (ETag). `agentpool-mcp` uses it to describe the agents' models.
 - **`src/`** *(Rune desktop shell, `#![forbid(unsafe_code)]`)* —
-  - `main.rs`, `state/{mod,session_state,connections,sessions,events,delegation,modals,shared_server}.rs`, `worker.rs`, `secrets.rs`, `speech.rs`, `demo.rs`: App bootstrap (`mimalloc` on Linux, `set_pretty_wrap(true)`, `prewarm_system_fonts()`, `trim_c_heap_at_rest(true)`), multi-connection state & background worker bridge, keyring secrets, `cpal` voice capture & inline WAV audio playback, and seeded demo scenes (`--scene acp-v2`, `full`, `overview`, etc.).
-  - `ui/`: Modular Rune views — `mod.rs` (`SplitView` with `SidebarPeek`, `Toolbar`, overlays/modals), `timeline/{mod,tools,shell,terminal}.rs` (virtualized transcript, `Markdown` with LaTeX math + search highlights, ANSI `TerminalBuffer` / `AnsiLogView`, `DiffView`), `row_height.rs` (bounded O(1) conservative lower-bound height estimator for `virtual_row_estimates`), `transcript.rs` (connect bar, subagent chrome, `FindBar`, headless tests & benchmarks), `turn_strip.rs` (session turn navigator), `composer.rs`, `sidebar.rs`, `inspector.rs` (`SegmentedControl` tabs, `Activity`, `DebugLog`, filterable `FileTree`, `GitChanges`, syntax-highlighted `CodeView`), `activity.rs`, `sketch.rs`, `overlays.rs`, `modals/{mod,picker,palette,agents,shared_server,setup,settings,providers,skills}.rs`, `mcp_registry.rs`, `status_bar.rs`.
+  - `main.rs`, `state/{mod,session_state,connections,sessions,events,delegation,modals,shared_server,hooks}.rs`, `worker.rs`, `secrets.rs`, `speech.rs`, `demo.rs`: App bootstrap (`mimalloc` on Linux, `set_pretty_wrap(true)`, `prewarm_system_fonts()`, `trim_c_heap_at_rest(true)`), multi-connection state & background worker bridge, keyring secrets, `cpal` voice capture & inline WAV audio playback, and seeded demo scenes (`--scene acp-v2`, `full`, `overview`, etc.).
+  - `ui/`: Modular Rune views — `mod.rs` (`SplitView` with `SidebarPeek`, `Toolbar`, overlays/modals), `timeline/{mod,tools,shell,terminal}.rs` (virtualized transcript, `Markdown` with LaTeX math + search highlights, ANSI `TerminalBuffer` / `AnsiLogView`, `DiffView`), `row_height.rs` (bounded O(1) conservative lower-bound height estimator for `virtual_row_estimates`), `transcript.rs` (connect bar, subagent chrome, `FindBar`, headless tests & benchmarks), `turn_strip.rs` (session turn navigator), `composer.rs`, `sidebar.rs`, `inspector.rs` (`SegmentedControl` tabs, `Activity`, `DebugLog`, filterable `FileTree`, `GitChanges`, syntax-highlighted `CodeView`), `activity.rs`, `sketch.rs`, `overlays.rs`, `modals/{mod,picker,palette,agents,shared_server,hooks,setup,settings,providers,skills}.rs`, `mcp_registry.rs`, `status_bar.rs`.
 
 ## Quick Reference Links
 
@@ -80,6 +80,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p excalidraw-core --all-features --all-targets -- -D warnings
 cargo test --workspace
+# (the app's tests with a real agent process use agentpool-mcp's fake agent: `src/state/hooks.rs`)
 cargo test -p excalidraw-core --all-features
 
 # Long-chat streaming, composer typing, and cold turn-jump benchmarks

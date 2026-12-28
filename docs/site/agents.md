@@ -26,10 +26,15 @@ with an icon for its kind; hover one for its name and the agent's description of
 
 [`agentpool-mcp`](tools.md#your-agents-without-the-app) gives your agents to other programs. If they share one
 `agentpool-mcp serve`, the **Shared server** tab shows what it is doing: the running prompts with the program
-that asked, their folder and session, how long they run and whether they wait for an answer, and the
-agents that have a process. You can cancel a prompt, stop the server, or start one if
+that asked, their folder and session, how long they run and whether they wait for an answer, the
+[scripts](scripts.md) with what they wait for and what they have logged last, and the
+agents that have a process. You can cancel a prompt or a script, stop the server, or start one if
 `agentpool-mcp` is next to the app or on your `PATH`. A server started there goes on when you close the app,
 and its agents run with the app's environment.
+
+## Hooks
+
+The **Hooks** tab shows your [hooks](hooks.md), which look at the messages between the app and its agents.
 
 ## From the command line
 
