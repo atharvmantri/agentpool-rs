@@ -153,7 +153,7 @@ enum Pending {
     Reopen {
         session: String,
         initial: Vec<Value>,
-        replay: Option<Replay>,
+        replay: Replay,
     },
     /// An initial option on its way, for an agent that takes none with the session itself.
     Initial {
@@ -183,6 +183,8 @@ enum Pending {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Replay {
+    /// Nobody asked for the past.
+    Unwanted,
     Full,
     /// The agent can go on with the session, but not show its past.
     Missing,
@@ -207,6 +209,9 @@ struct Session {
     /// The client is not told of the session yet.
     opening: bool,
     turn: Option<Turn>,
+    /// The message each accepted prompt became, by the client's key for it. A prompt that comes
+    /// again is that message, not a second one.
+    accepted: HashMap<String, String>,
     /// Prompts for later: v1 knows only one at a time.
     waiting: VecDeque<(RawJsonRpcId, Object)>,
     /// Counts prompts, also those of a replay.
@@ -483,16 +488,18 @@ impl Adapter {
         let load = self.abilities.agent("loadSession");
         let resume = self.abilities.session("resume");
         let (method, replay) = match (replay.is_some(), load, resume) {
-            (true, true, _) => ("session/load", Some(Replay::Full)),
-            (true, false, true) => ("session/resume", Some(Replay::Missing)),
-            (false, _, true) => ("session/resume", None),
-            // It repeats the past although nobody asked, which v2 allows.
-            (false, true, false) => ("session/load", None),
+            (true, true, _) => ("session/load", Replay::Full),
+            (true, false, true) => ("session/resume", Replay::Missing),
+            (false, _, true) => ("session/resume", Replay::Unwanted),
+            // It repeats the past all the same, which then stays here.
+            (false, true, false) => ("session/load", Replay::Unwanted),
             (_, false, false) => {
                 let message = "This agent speaks ACP v1 and cannot open earlier sessions";
                 return self.refuse(Side::Client, id, ErrorCode::METHOD_NOT_FOUND, message);
             }
         };
+        // Made to read its options and not deleted, a session is one like all others from here on.
+        self.probes.remove(&session);
         let initial = translate::session_params(&mut params, &self.abilities);
         self.pending.insert(
             id.clone(),
@@ -548,7 +555,7 @@ impl Adapter {
         }
     }
 
-    fn prompt(&mut self, id: RawJsonRpcId, session: String, mut params: Object) {
+    fn prompt(&mut self, id: RawJsonRpcId, session: String, params: Object) {
         let blocks = params.get("prompt").and_then(Value::as_array);
         let unknown = blocks.into_iter().flatten().find_map(|block| {
             let known = ["text", "image", "audio", "resource", "resource_link"];
@@ -559,18 +566,25 @@ impl Adapter {
             let message = format!("This agent speaks ACP v1, whose prompts have no `{kind}`");
             return self.refuse(Side::Client, id, ErrorCode::INVALID_PARAMS, message);
         }
-        params.remove("idempotencyKey");
+        let key = text(&params, "idempotencyKey");
         let state = self.session(&session);
-        if state.turn.is_some() {
+        if let Some(message) = state.accepted.get(&key) {
+            let answer = json!({ "messageId": message });
+            self.answer(Side::Client, id, answer);
+        } else if state.turn.is_some() {
             state.waiting.push_back((id, params));
         } else {
             self.start_turn(id, session, params);
         }
     }
 
-    fn start_turn(&mut self, id: RawJsonRpcId, session: String, params: Object) {
+    fn start_turn(&mut self, id: RawJsonRpcId, session: String, mut params: Object) {
         let message = self.make_id();
+        let key = params.remove("idempotencyKey");
         let state = self.session(&session);
+        if let Some(Value::String(key)) = key {
+            state.accepted.insert(key, message.clone());
+        }
         state.turns += 1;
         state.speaking = None;
         state.turn = Some(Turn {
@@ -647,8 +661,10 @@ impl Adapter {
         }
         self.update(session, idle);
 
-        if let Some((id, params)) = self.session(session).waiting.pop_front() {
-            self.start_turn(id, session.to_owned(), params);
+        while self.session(session).turn.is_none()
+            && let Some((id, params)) = self.session(session).waiting.pop_front()
+        {
+            self.prompt(id, session.to_owned(), params);
         }
     }
 
@@ -748,9 +764,7 @@ impl Adapter {
                 },
                 Ok(result),
             ) => {
-                if let Some(replay) = replay {
-                    self.replayed(&session, replay);
-                }
+                self.reopened(&session, replay);
                 self.opened(id, session, Object::new(), &result, initial);
             }
             (
@@ -822,8 +836,8 @@ impl Adapter {
         }
     }
 
-    /// The end of a replay, which v2 says before the answer.
-    fn replayed(&mut self, session: &str, replay: Replay) {
+    /// The end of a replay and the state of the session, which v2 says before the answer.
+    fn reopened(&mut self, session: &str, replay: Replay) {
         if replay == Replay::Missing {
             let notice = json!({
                 "sessionUpdate": "notice",
@@ -833,13 +847,18 @@ impl Adapter {
             });
             self.update(session, notice);
         }
-        self.update(session, json!({ "sessionUpdate": "replay_complete" }));
+        if replay != Replay::Unwanted {
+            self.update(session, json!({ "sessionUpdate": "replay_complete" }));
+        }
         let state = self.session(session);
         state.speaking = None;
-        if state.turn.is_none() {
-            let idle = json!({ "sessionUpdate": "state_update", "state": "idle" });
-            self.update(session, idle);
-        }
+        let now = if state.turn.is_some() {
+            "running"
+        } else {
+            "idle"
+        };
+        let update = json!({ "sessionUpdate": "state_update", "state": now });
+        self.update(session, update);
     }
 
     fn opened(
@@ -1015,13 +1034,28 @@ impl Adapter {
         if self.probes.contains(&session) {
             return;
         }
+        let reopening = self.pending.values().find_map(|pending| match pending {
+            Pending::Reopen {
+                session: of,
+                replay,
+                ..
+            } if *of == session => Some(*replay),
+            _ => None,
+        });
+        let running = self
+            .sessions
+            .get(&session)
+            .is_some_and(|state| state.turn.is_some());
+        if reopening == Some(Replay::Unwanted) && !running && is_past(&update) {
+            return;
+        }
         match self.sessions.get(&session) {
             // The answer that is still to come has the options.
             Some(state) if state.opening && sets_options(&update) => {
                 self.take_options(&session, &update);
             }
             Some(state) if state.opening => self.early.push((session, update)),
-            None if self.is_opening() => self.early.push((session, update)),
+            None if reopening.is_none() && self.is_opening() => self.early.push((session, update)),
             _ => self.translate_update(&session, update),
         }
     }
@@ -1203,6 +1237,21 @@ fn params(params: Option<RawJsonRpcParams>) -> Object {
 fn text(object: &Object, name: &str) -> String {
     let text = object.get(name).and_then(Value::as_str);
     text.unwrap_or_default().to_owned()
+}
+
+/// Whether an update tells what was said or done, not how the session is now.
+fn is_past(update: &Object) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some(
+            "user_message_chunk"
+                | "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
 }
 
 fn sets_options(update: &Object) -> bool {

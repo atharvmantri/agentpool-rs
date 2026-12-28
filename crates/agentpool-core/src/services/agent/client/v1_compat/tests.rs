@@ -78,7 +78,8 @@ impl Wire {
 
     fn prompt(&mut self, id: u64, text: &str) {
         self.client(json!({ "id": id, "method": "session/prompt", "params": {
-            "sessionId": "s", "prompt": [{ "type": "text", "text": text }], "idempotencyKey": "k",
+            "sessionId": "s", "prompt": [{ "type": "text", "text": text }],
+            "idempotencyKey": format!("key-{text}"),
         } }));
     }
 
@@ -306,7 +307,7 @@ fn ids_an_agent_uses_again_in_a_later_turn_are_new_ones() {
     let mut wire = Wire::with_session(json!({}), json!({}));
     let mut seen = Vec::new();
     for prompt in [2, 3] {
-        wire.prompt(prompt, "hi");
+        wire.prompt(prompt, &format!("prompt {prompt}"));
         wire.clear();
         let mut chunk = say("a");
         chunk["messageId"] = json!("m");
@@ -623,6 +624,9 @@ fn earlier_sessions_are_loaded_or_resumed() {
     wire.client(resume(Value::Null));
     assert_eq!(wire.to_agent[1]["method"], "session/resume");
     wire.clear();
+    wire.agent(json!({ "id": 1, "result": {} }));
+    assert_eq!(wire.raw_updates()[0]["state"], "idle");
+    wire.clear();
     wire.client(resume(json!({ "type": "cursor" })));
     assert_eq!(wire.answer(1)["error"]["code"], -32602);
 
@@ -636,6 +640,95 @@ fn earlier_sessions_are_loaded_or_resumed() {
     let mut wire = Wire::v1(json!({}));
     wire.client(resume(start));
     assert_eq!(wire.answer(1)["error"]["code"], -32601);
+}
+
+#[test]
+fn a_past_nobody_asked_for_stays_here() {
+    let mut wire = Wire::v1(json!({ "loadSession": true }));
+    let params = json!({ "sessionId": "s", "cwd": "/w" });
+    wire.client(json!({ "id": 1, "method": "session/resume", "params": params }));
+    assert_eq!(wire.to_agent[0]["method"], "session/load");
+    wire.update(say("old"));
+    wire.update(json!({ "sessionUpdate": "available_commands_update", "availableCommands": [] }));
+    wire.agent(json!({ "id": 1, "result": {} }));
+    wire.update(say("new"));
+    let updates = wire.raw_updates();
+    assert_eq!(updates.len(), 3, "{updates:?}");
+    assert_eq!(updates[0]["sessionUpdate"], "available_commands_update");
+    assert_eq!(updates[1]["state"], "idle");
+    assert_eq!(updates[2]["content"]["text"], "new");
+}
+
+#[test]
+fn a_replay_is_not_held_up_by_another_session() {
+    let mut wire = Wire::v1(json!({ "loadSession": true }));
+    wire.client(json!({ "id": 1, "method": "session/new", "params": { "cwd": "/w" } }));
+    wire.client(json!({ "id": 2, "method": "session/resume", "params": {
+        "sessionId": "s", "cwd": "/w", "replayFrom": { "type": "start" },
+    } }));
+    wire.update(say("old"));
+    wire.agent(json!({ "id": 2, "result": {} }));
+    let updates = wire.raw_updates();
+    assert_eq!(updates[0]["content"]["text"], "old");
+    assert_eq!(updates[1]["sessionUpdate"], "replay_complete");
+}
+
+#[test]
+fn a_session_made_for_its_options_can_be_opened() {
+    let mut wire = Wire::v1(json!({ "sessionCapabilities": { "resume": {} } }));
+    wire.client(json!({ "id": 1, "method": "session/options", "params": { "cwd": "/w" } }));
+    let probe = wire.to_agent[0]["id"].clone();
+    wire.agent(json!({ "id": probe, "result": { "sessionId": "s" } }));
+    let params = json!({ "sessionId": "s", "cwd": "/w" });
+    wire.client(json!({ "id": 2, "method": "session/resume", "params": params }));
+    wire.agent(json!({ "id": 2, "result": {} }));
+    wire.prompt(3, "a");
+    wire.clear();
+    wire.update(say("b"));
+    wire.ask_permission(70);
+    assert_eq!(wire.raw_updates()[0]["content"]["text"], "b");
+    assert_eq!(wire.to_client[1]["method"], "session/request_permission");
+    assert!(wire.to_agent.is_empty());
+}
+
+#[test]
+fn a_prompt_that_comes_again_does_not_run_again() {
+    let mut wire = Wire::with_session(json!({}), json!({}));
+    wire.prompt(2, "a");
+    let message = wire.answer(2)["result"]["messageId"].clone();
+    wire.prompt(3, "b");
+    // One during the turn, one that waits behind it, and one after the end.
+    wire.prompt(4, "a");
+    wire.prompt(5, "b");
+    wire.agent(json!({ "id": 2, "result": { "stopReason": "end_turn" } }));
+    wire.agent(json!({ "id": 3, "result": { "stopReason": "end_turn" } }));
+    wire.prompt(6, "a");
+    for id in [4, 6] {
+        assert_eq!(wire.answer(id)["result"]["messageId"], message);
+    }
+    assert_eq!(
+        wire.answer(5)["result"]["messageId"],
+        wire.answer(3)["result"]["messageId"]
+    );
+    let sent: Vec<_> = wire.to_agent.iter().map(|sent| &sent["id"]).collect();
+    assert_eq!(sent, [2, 3]);
+}
+
+#[test]
+fn what_the_agent_says_after_the_client_left_ends_the_translation() {
+    let (client, for_client) = Channel::duplex();
+    let (for_agent, agent) = Channel::duplex();
+    let translation = std::thread::spawn(|| smol::block_on(translate(for_client, for_agent)));
+    drop(client);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let last = RawJsonRpcMessage::notification("session/update".to_owned(), json!({})).unwrap();
+    let _ = agent.tx.unbounded_send(TransportFrame::Single(last));
+    drop(agent);
+    let start = std::time::Instant::now();
+    while !translation.is_finished() {
+        assert!(start.elapsed().as_secs() < 10, "it never ends");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 #[test]
