@@ -289,8 +289,9 @@ impl AppState {
         self.active_connection_mut()
             .model_defaults
             .insert(config_id.clone(), serde_json::Value::String(value.clone()));
-        if let Some(profile_id) = self.active_connection().active_profile_id.clone()
-            && let Some(mut profile) = self.agent_profiles.find(&profile_id).cloned()
+        let profile_id = self.active_connection().active_profile_id.clone();
+        self.refresh_agent_profiles();
+        if let Some(mut profile) = profile_id.and_then(|id| self.agent_profiles.find(&id).cloned())
         {
             profile
                 .default_config_options
@@ -416,6 +417,12 @@ impl AppState {
             return;
         };
         let disabled = !profile.disabled;
+        self.refresh_agent_profiles();
+        let profile = self.agent_profiles.find(id);
+        if profile.is_none_or(|profile| profile.disabled == disabled) {
+            // Someone else was faster.
+            return;
+        }
         self.agent_profiles.set_disabled(id, disabled);
         if let Err(err) = self.agent_profiles.save() {
             tracing::warn!(
@@ -424,30 +431,83 @@ impl AppState {
             );
         }
         if disabled {
-            // What another agent has delegated to it goes on.
-            let connections = self.connections.iter();
-            let own = connections
-                .filter(|conn| conn.active_profile_id.as_deref() == Some(id) && !conn.delegated)
-                .map(|conn| conn.id);
-            for conn_id in own.collect::<Vec<_>>() {
-                // The user keeps one connection of their own.
-                if self.connections.iter().filter(|c| !c.delegated).count() > 1 {
-                    self.close_connection(conn_id);
-                } else {
-                    self.stop_connection(conn_id);
-                }
-            }
-            if self.selected_profile_id.as_deref() == Some(id) {
-                let active = self.active_connection().active_profile_id.clone();
-                self.selected_profile_id = active.filter(|active| active != id).or_else(|| {
-                    let default = self.agent_profiles.default_profile();
-                    default.map(|p| p.id.clone())
-                });
-            }
+            self.end_agent_profile(id);
         } else if self.runtime.is_some() {
             self.start_agent_profile(id);
         }
         self.sync_workspace_mcp_snapshot();
+    }
+
+    /// End an agent that was turned off and close its tabs.
+    fn end_agent_profile(&mut self, id: &str) {
+        // What another agent has delegated to it goes on.
+        let connections = self.connections.iter();
+        let own = connections
+            .filter(|conn| conn.active_profile_id.as_deref() == Some(id) && !conn.delegated)
+            .map(|conn| conn.id);
+        for conn_id in own.collect::<Vec<_>>() {
+            // The user keeps one connection of their own.
+            if self.connections.iter().filter(|c| !c.delegated).count() > 1 {
+                self.close_connection(conn_id);
+            } else {
+                self.stop_connection(conn_id);
+            }
+        }
+        if self.selected_profile_id.as_deref() == Some(id) {
+            let active = self.active_connection().active_profile_id.clone();
+            self.selected_profile_id = active.filter(|active| active != id).or_else(|| {
+                let default = self.agent_profiles.default_profile();
+                default.map(|p| p.id.clone())
+            });
+        }
+    }
+
+    /// Take over what others have changed in `agents.json`, such as `agentpool-mcp`: as if it had
+    /// been done here. Also needed before each change, as saving writes the whole file.
+    pub fn refresh_agent_profiles(&mut self) {
+        let before = self.agent_profiles.clone();
+        match self.agent_profiles.refresh() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                let file = before.path().display();
+                tracing::warn!("Cannot use what `{file}` has now: {err}");
+                return;
+            }
+        }
+        for old in before.profiles() {
+            match self.agent_profiles.find(&old.id) {
+                Some(new) => {
+                    let turned_off = new.disabled && !old.disabled;
+                    if (&new.name, &new.icon_path) != (&old.name, &old.icon_path) {
+                        self.agent_picker_icons.remove(&old.id);
+                    }
+                    if turned_off {
+                        self.end_agent_profile(&old.id);
+                    }
+                }
+                None => self.forget_agent_profile(&old.id),
+            }
+        }
+        self.refresh_agent_picker_icons();
+        if self.runtime.is_some() {
+            let is_new = |id: &str| before.find(id).is_none_or(|old| old.disabled);
+            let enabled = self.agent_profiles.enabled().map(|p| p.id.clone());
+            for id in enabled.filter(|id| is_new(id)).collect::<Vec<_>>() {
+                self.start_agent_profile(&id);
+            }
+        }
+        self.sync_workspace_mcp_snapshot();
+    }
+
+    /// Nothing selects or edits a deleted profile any more.
+    pub(crate) fn forget_agent_profile(&mut self, id: &str) {
+        if self.selected_profile_id.as_deref() == Some(id) {
+            self.selected_profile_id = self.agent_profiles.default_profile().map(|p| p.id.clone());
+        }
+        if self.agents_modal.editing_id.as_deref() == Some(id) {
+            self.cancel_agent_profile_edit();
+        }
     }
 
     /// Stop one saved agent process without changing the selected agent.

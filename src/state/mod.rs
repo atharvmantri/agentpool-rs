@@ -340,6 +340,7 @@ impl AppState {
 
         let cwd = state.connections[0].cwd.clone();
         runtime.scan_workspace(initial_id, cwd);
+        runtime.watch_agent_profiles(state.agent_profiles.path().to_owned());
         state.runtime = Some(runtime);
         state.refresh_agent_picker_icons();
         state.start_secrets_migration();
@@ -414,6 +415,7 @@ impl AppState {
                 UiInboxEvent::SharedServerActed(result, view) => {
                     state.shared_server_acted(result, view);
                 }
+                UiInboxEvent::AgentProfilesWritten => state.refresh_agent_profiles(),
                 UiInboxEvent::HooksSeen(view) => state.hooks_seen(view),
                 UiInboxEvent::HookChanged(result, view) => state.hook_changed(result, view),
                 UiInboxEvent::McpRegistryLoaded {

@@ -220,8 +220,8 @@ file given with `--agents`:
 ```
 
 An agent that is turned off, in the app or with `set_agent_enabled`, has `"disabled": true` in the file.
-It is not offered; `agent_info` only names it under `turned_off`. The app reads the file when it starts,
-and writes its own state when something changes there: turn agents on and off in the app while it runs.
+It is not offered; `agent_info` only names it under `turned_off`. A running app
+follows within seconds: it ends an agent that was turned off here, and starts one that was turned on.
 
 An agent starts when it is first needed. If it was not used for 10 minutes, it ends and starts again when
 it is needed; `--idle SECONDS` changes that time, and with `--idle 0` it runs until the server ends, usually with its

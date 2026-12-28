@@ -8,6 +8,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -96,6 +97,20 @@ pub fn config_file_path(file_name: &str) -> PathBuf {
 /// read fallback when the new `agentpool-rs` config file does not exist yet.
 pub fn legacy_config_file_path(file_name: &str) -> Option<PathBuf> {
     platform_config_dir(LEGACY_APP_DIR_NAME).map(|dir| dir.join(file_name))
+}
+
+/// To see that a file has changed: when it was written, its size and (on Unix) its number, as it is
+/// usually replaced by another one.
+pub type Stamp = (Option<SystemTime>, u64, u64);
+
+/// None if the file is not there.
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let about = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&about);
+    #[cfg(not(unix))]
+    let number = 0;
+    Some((about.modified().ok(), about.len(), number))
 }
 
 /// Atomically write `bytes` to `path` by writing to a unique sibling temporary

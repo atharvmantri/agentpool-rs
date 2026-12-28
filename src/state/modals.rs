@@ -577,6 +577,12 @@ impl AppState {
             self.agents_modal.form_error = Some("Profile name is required.".into());
             return;
         }
+        let editing = self.agents_modal.editing_id.is_some();
+        self.refresh_agent_profiles();
+        if editing && self.agents_modal.editing_id.is_none() {
+            self.toast = Some("This agent profile was deleted in the meantime".into());
+            return;
+        }
         let old = self
             .agents_modal
             .editing_id
@@ -702,6 +708,7 @@ impl AppState {
     }
 
     pub fn add_registry_agent_profile(&mut self, agent: &RegistryAgent) {
+        self.refresh_agent_profiles();
         let id = self.agent_profiles.unique_id_for_name(&agent.name);
         let profile = AgentProfile::registry(id.clone(), &agent.name, &agent.id, BTreeMap::new());
         self.agent_profiles.upsert(profile);

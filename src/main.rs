@@ -236,6 +236,67 @@ mod tests {
     }
 
     #[test]
+    fn changes_others_make_to_the_agents_are_taken_over() {
+        use std::collections::BTreeMap;
+
+        use agentpool_core::services::agent::{AgentProfile, AgentProfileStore};
+
+        let folder = std::env::temp_dir().join(format!("agentpool-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let file = folder.join("agents.json");
+        let profile = |id: &str| AgentProfile::custom(id, id, id, vec![], BTreeMap::new());
+        let mut state = AppState::init();
+        state.agent_profiles = AgentProfileStore::empty(file.clone());
+        for id in ["claude", "codex", "gemini"] {
+            state.agent_profiles.upsert(profile(id));
+        }
+        state.agent_profiles.save().unwrap();
+        state.selected_profile_id = Some("claude".into());
+        state.ensure_saved_agent_connections();
+        assert_eq!(state.connections.len(), 3);
+
+        let mut other = AgentProfileStore::load_from(file.clone());
+        other.set_disabled("claude", true);
+        other.upsert(profile("new"));
+        other.save().unwrap();
+        // The app has not looked at the file since, and saves a change of its own.
+        state.toggle_agent_profile("codex");
+        let off = |store: &AgentProfileStore| -> Vec<(String, bool)> {
+            let profiles = store.profiles().iter();
+            profiles.map(|p| (p.id.clone(), p.disabled)).collect()
+        };
+        let expected = [
+            ("claude", true),
+            ("codex", true),
+            ("gemini", false),
+            ("new", false),
+        ];
+        let expected = expected.map(|(id, off)| (id.to_owned(), off));
+        assert_eq!(off(&AgentProfileStore::load_from(file.clone())), expected);
+        assert_eq!(off(&state.agent_profiles), expected);
+        let connections = state.connections.iter();
+        let agents: Vec<_> = connections
+            .map(|c| c.active_profile_id.as_deref())
+            .collect();
+        assert_eq!(agents, [Some("gemini")]);
+        assert_eq!(state.selected_profile_id.as_deref(), Some("gemini"));
+
+        // The user sees it on and turns it off, which another one has done already.
+        other.refresh().unwrap();
+        other.set_disabled("gemini", true);
+        other.save().unwrap();
+        state.toggle_agent_profile("gemini");
+        assert!(state.agent_profiles.find("gemini").unwrap().disabled);
+
+        other.remove("new");
+        other.save().unwrap();
+        state.open_agent_profile_editor("new");
+        state.save_agent_profile_form();
+        assert!(state.agent_profiles.find("new").is_none());
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
     fn stopping_and_starting_an_agent_does_not_change_selection() {
         let mut state = AppState::init();
         demo::scene_full(&mut state);

@@ -10,7 +10,8 @@ agents. The one you set as default connects when the app starts; you can switch 
 | Remote | a `ws://`, `wss://`, `http://` or `https://` address, with an optional bearer token and headers |
 
 The switch of a saved agent turns it off: it ends, its tabs close, and neither the app nor
-[`agentpool-mcp`](tools.md) offers it until you turn it on again. Its settings and secrets stay.
+[`agentpool-mcp`](tools.md) offers it until you turn it on again. Its settings and secrets stay. The app also follows what others
+change in `agents.json` while it runs, such as an agent turned off through `agentpool-mcp`.
 
 The registry tab shows whether an agent can run here: `Ready`, `Not on PATH`, or `Needs npx` / `uvx`.
 

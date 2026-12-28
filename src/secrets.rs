@@ -38,6 +38,7 @@ impl AppState {
     /// the files, refused new values go back in as plain text (with a one-time warning),
     /// stored values nothing refers to any more are deleted.
     pub fn on_secrets_written(&mut self, results: Vec<WriteResult>) {
+        self.refresh_agent_profiles();
         let mut settings_changed = false;
         let mut speech_changed = false;
         let mut profiles_changed = false;
@@ -140,6 +141,7 @@ impl AppState {
 
     /// Remove an agent profile, save `agents.json` and delete its keyring entries.
     pub fn remove_agent_profile(&mut self, id: &str) {
+        self.refresh_agent_profiles();
         let Some(writes) = self.agent_profiles.remove_secured(id) else {
             return;
         };
@@ -149,12 +151,7 @@ impl AppState {
                 self.agent_profiles.path().display()
             );
         }
-        if self.selected_profile_id.as_deref() == Some(id) {
-            self.selected_profile_id = self.agent_profiles.default_profile().map(|p| p.id.clone());
-        }
-        if self.agents_modal.editing_id.as_deref() == Some(id) {
-            self.cancel_agent_profile_edit();
-        }
+        self.forget_agent_profile(id);
         self.submit_secret_writes(writes);
         self.sync_workspace_mcp_snapshot();
     }

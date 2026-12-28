@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::auto_approve::auto_approve_args;
+use crate::persistence::{Stamp, stamp};
 use crate::secrets::{self, SecretKind, SecretLocation, SecretWrites, Settled, WriteResult};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig};
 use serde::{Deserialize, Serialize};
@@ -543,6 +544,8 @@ pub struct AgentProfilesFile {
 pub struct AgentProfileStore {
     path: PathBuf,
     data: AgentProfilesFile,
+    /// The file as it was last read or written.
+    seen: Option<Stamp>,
 }
 
 impl AgentProfileStore {
@@ -558,6 +561,7 @@ impl AgentProfileStore {
             return Self {
                 path,
                 data: migrated.data,
+                seen: None,
             };
         }
         Self::load_from(path)
@@ -567,8 +571,9 @@ impl AgentProfileStore {
     /// cannot be used; the latter is kept under another name
     /// (see [`load_json_or_default`](crate::persistence::load_json_or_default)).
     pub fn load_from(path: PathBuf) -> Self {
+        let seen = stamp(&path);
         let data = crate::persistence::load_json_or_default(&path);
-        Self { path, data }
+        Self { path, data, seen }
     }
 
     /// Create an empty in-memory store bound to `path` (for tests and `--demo`).
@@ -576,7 +581,22 @@ impl AgentProfileStore {
         Self {
             path,
             data: AgentProfilesFile::default(),
+            seen: None,
         }
+    }
+
+    /// Take over what others have written to the file since it was last read or saved here. Returns
+    /// whether that changed anything. If the file is gone or can't be used, the profiles stay.
+    pub fn refresh(&mut self) -> anyhow::Result<bool> {
+        let now = stamp(&self.path);
+        if now.is_none() || now == self.seen {
+            return Ok(false);
+        }
+        let data = serde_json::from_slice(&std::fs::read(&self.path)?)?;
+        self.seen = now;
+        let changed = self.data != data;
+        self.data = data;
+        Ok(changed)
     }
 
     pub fn path(&self) -> &Path {
@@ -757,8 +777,15 @@ impl AgentProfileStore {
     }
 
     /// Persist the catalog atomically as pretty-printed JSON, creating parent directories if needed.
-    pub fn save(&self) -> anyhow::Result<()> {
-        crate::persistence::write_json_pretty_atomic(&self.path, &self.data)
+    /// It replaces what others have written since the last [`refresh`](Self::refresh).
+    pub fn save(&mut self) -> anyhow::Result<()> {
+        if stamp(&self.path) != self.seen {
+            // Keeps a copy of a file that can't be used, such as one with a typo.
+            crate::persistence::load_json_or_default::<AgentProfilesFile>(&self.path);
+        }
+        crate::persistence::write_json_pretty_atomic(&self.path, &self.data)?;
+        self.seen = stamp(&self.path);
+        Ok(())
     }
 }
 
@@ -1581,5 +1608,25 @@ mod tests {
             parse_args_line(r#"C:\my\ dir\x.json "C:\a b\c" it\'s '\d' ''"#),
             [r"C:\my dir\x.json", r"C:\a b\c", "it's", r"\d", ""]
         );
+    }
+
+    #[test]
+    fn a_file_with_a_typo_changes_nothing_and_is_kept() {
+        let dir = std::env::temp_dir().join(format!("agentpool-typo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("agents.json");
+        let mut store = AgentProfileStore::empty(path.clone());
+        store.upsert(AgentProfile::custom("a", "A", "a", vec![], BTreeMap::new()));
+        store.save().unwrap();
+        assert!(!store.refresh().unwrap());
+
+        std::fs::write(&path, "{ \"agents\": [,] }").unwrap();
+        assert!(store.refresh().is_err());
+        assert_eq!(store.profiles().len(), 1);
+        store.save().unwrap();
+        let kept = std::fs::read_to_string(dir.join("agents.json.invalid")).unwrap();
+        assert_eq!(kept, "{ \"agents\": [,] }");
+        assert_eq!(AgentProfileStore::load_from(path).profiles().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

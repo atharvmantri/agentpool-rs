@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::persistence::write_json_pretty_atomic;
+use crate::persistence::{Stamp, stamp, write_json_pretty_atomic};
 use crate::process;
 use jq::{Filter, Input, on_big_stack};
 pub use recent::Recent;
@@ -384,19 +384,6 @@ pub struct HookFile {
     path: PathBuf,
     stamp: Option<Stamp>,
     hooks: Arc<[Arc<Hook>]>,
-}
-
-/// To see that a file has changed: when it was written, its size and (on Unix) its number, as it is
-/// usually replaced by another one.
-type Stamp = (Option<SystemTime>, u64, u64);
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let about = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let number = std::os::unix::fs::MetadataExt::ino(&about);
-    #[cfg(not(unix))]
-    let number = 0;
-    Some((about.modified().ok(), about.len(), number))
 }
 
 impl HookFile {

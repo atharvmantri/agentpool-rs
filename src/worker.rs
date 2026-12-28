@@ -16,7 +16,7 @@ use agentpool_core::{
     events::coalesce_agent_events,
     file_preview::load_file_preview,
     notifications::send_desktop_notification,
-    persistence::{write_atomic, write_json_pretty_atomic},
+    persistence::{stamp, write_atomic, write_json_pretty_atomic},
     secrets::{self, SecretStore, SecretWrites, SecretsWorker, WriteResult},
     services::{
         agent::{
@@ -51,7 +51,8 @@ pub enum SpeechOutcome {
     AudioClip(PathBuf),
 }
 
-/// How often an open tab of the agents dialog looks at what it shows.
+/// How often an open tab of the agents dialog looks at what it shows, and the app at the agent
+/// profiles.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// Maximum number of queued ACP events coalesced into a single Rune frame wake.
@@ -83,6 +84,8 @@ pub enum UiInboxEvent {
     /// What came of an action, and the server after it.
     SharedServerActed(Result<(), String>, SharedServerView),
     HooksSeen(HooksView),
+    /// `agents.json` was written, by this app or by others.
+    AgentProfilesWritten,
     /// What came of a change, and the hooks after it.
     HookChanged(Result<(), String>, HooksView),
     GitChangesLoaded {
@@ -373,6 +376,27 @@ impl WorkerRuntime {
     /// Look at the hooks of `file` until `watch` is dropped.
     pub fn watch_hooks(&self, file: PathBuf, watch: Weak<()>) {
         self.watch(watch, move || UiInboxEvent::HooksSeen(look_at_hooks(&file)));
+    }
+
+    /// Tell each time the agent profiles in `file` were written, by whomever.
+    pub fn watch_agent_profiles(&self, file: PathBuf) {
+        let inbox_tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        self.executor
+            .spawn(async move {
+                let mut seen = None;
+                while !inbox_tx.is_closed() {
+                    let path = file.clone();
+                    let now = smol::unblock(move || stamp(&path)).await;
+                    if now != seen {
+                        seen = now;
+                        let written = UiInboxEvent::AgentProfilesWritten;
+                        Self::send_and_wake(&inbox_tx, &waker, written).await;
+                    }
+                    smol::Timer::after(LOOK_AGAIN).await;
+                }
+            })
+            .detach();
     }
 
     pub fn act_on_hook(&self, file: PathBuf, action: HookAction) {
