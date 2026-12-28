@@ -1,4 +1,4 @@
-//! Modal dialogs: Command Palette, Agent Picker, Agents Manager (+ ACP Registry),
+//! Modal dialogs: Command Palette, Agent Picker, Agents Manager (+ ACP Registry, shared server),
 //! Session Setup (+ MCP Registry), Application Settings, LLM Providers, and Skills Inspector.
 
 mod agents;
@@ -7,6 +7,7 @@ mod picker;
 mod providers;
 mod settings;
 mod setup;
+mod shared_server;
 mod skills;
 
 use rune::{El, col, text};

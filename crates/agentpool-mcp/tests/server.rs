@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use agentpool_core::shared_server::SharedServer;
 use serde_json::{Value, json};
 
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -1211,4 +1212,27 @@ fn when_the_shared_server_ends_so_do_its_agents_and_clients() {
     shared.end();
     assert!(!client.server.wait().unwrap().success());
     assert!(cfg!(windows) || !is_there(&pid));
+}
+
+#[test]
+fn the_app_sees_what_runs_and_can_cancel_and_stop_it() {
+    let mut shared = Shared::start(&folder());
+    let app: SharedServer = serde_json::from_value(file_of_server(&shared.folder).1).unwrap();
+    assert_eq!(app.overview().unwrap(), Default::default());
+    let mut client = shared.client("one");
+    let task = client.start("hang", json!({}));
+    client.overview_when(|overview| overview["prompts"][0]["session"] == "session-1");
+    let overview = app.overview().unwrap();
+    let prompt = &overview.prompts[0];
+    assert_eq!((&*prompt.agent, &*prompt.prompt), ("fake", "hang"));
+    assert_eq!(prompt.client.as_deref(), Some("one"));
+    assert_eq!(overview.agents[0].idle_seconds, None);
+
+    let unknown = app.cancel("fake", "session-2").unwrap_err();
+    assert!(unknown.to_string().contains("No prompt runs"), "{unknown}");
+    app.cancel("fake", "session-1").unwrap();
+    assert_eq!(client.wait(&task)["result"]["isError"], true);
+    app.stop().unwrap();
+    shared.end();
+    assert!(!app.is_there());
 }

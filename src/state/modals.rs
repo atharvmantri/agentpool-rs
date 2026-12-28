@@ -23,12 +23,13 @@ use mcp_registry::{
 };
 use rune::{Image, TextEdit};
 
-use super::{ActiveModal, AppState, LightboxImage};
+use super::{ActiveModal, AppState, LightboxImage, SharedServerState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentsTab {
     Saved,
     Registry,
+    SharedServer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,7 @@ pub struct AgentsModalState {
     pub registry_search: TextEdit,
     pub registry_loading: bool,
     pub registry_error: Option<String>,
+    pub shared_server: SharedServerState,
 }
 
 impl Default for AgentsModalState {
@@ -92,6 +94,7 @@ impl Default for AgentsModalState {
             registry_search: TextEdit::new(""),
             registry_loading: false,
             registry_error: None,
+            shared_server: SharedServerState::default(),
         }
     }
 }
@@ -482,6 +485,7 @@ impl AppState {
         if self.registry_cache.is_none() && !self.agents_modal.registry_loading {
             self.fetch_acp_registry(false);
         }
+        self.watch_shared_server();
     }
 
     pub fn fetch_acp_registry(&mut self, force_refresh: bool) {

@@ -22,6 +22,15 @@ environment can be changed.
 The agent's session options (model, mode, and whatever else it offers) sit under the prompt, each
 with an icon for its kind; hover one for its name and the agent's description of it.
 
+## The shared server
+
+[`agentpool-mcp`](tools.md#your-agents-without-the-app) gives your agents to other programs. If they share one
+`agentpool-mcp serve`, the **Shared server** tab shows what it is doing: the running prompts with the program
+that asked, their folder and session, how long they run and whether they wait for an answer, and the
+agents that have a process. You can cancel a prompt, stop the server, or start one if
+`agentpool-mcp` is next to the app or on your `PATH`. A server started there goes on when you close the app,
+and its agents run with the app's environment.
+
 ## From the command line
 
 | Option | |

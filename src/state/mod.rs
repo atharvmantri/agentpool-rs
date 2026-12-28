@@ -10,6 +10,7 @@ mod events;
 mod modals;
 mod session_state;
 mod sessions;
+mod shared_server;
 mod workspace;
 
 use std::collections::{BTreeMap, HashMap};
@@ -46,6 +47,7 @@ pub use modals::{
 pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
 };
+pub use shared_server::{SharedServerAction, SharedServerState, SharedServerView, act, look};
 pub use workspace::{
     PaneGroup, PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab,
 };
@@ -402,6 +404,10 @@ impl AppState {
                             state.agents_modal.registry_error = Some(err);
                         }
                     }
+                }
+                UiInboxEvent::SharedServerSeen(view) => state.shared_server_seen(view),
+                UiInboxEvent::SharedServerActed(result, view) => {
+                    state.shared_server_acted(result, view);
                 }
                 UiInboxEvent::McpRegistryLoaded {
                     generation,

@@ -29,11 +29,14 @@ use agentpool_core::{
         TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
+    shared_server::{Overview, RunningAgent, RunningPrompt},
 };
 use async_channel::unbounded;
 use rune::TextEdit;
 
-use crate::state::{ActiveModal, AppState, ConnectionState, InspectorTab};
+use crate::state::{
+    ActiveModal, AgentsTab, AppState, ConnectionState, InspectorTab, SharedServerView,
+};
 
 pub type SceneEntry = (&'static str, fn(&mut AppState));
 
@@ -71,6 +74,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("agent-picker", scene_agent_picker),
     ("agents", scene_agents),
     ("agents-edit", scene_agents_edit),
+    ("shared-server", scene_shared_server),
+    ("shared-server-none", scene_shared_server_none),
     ("setup", scene_setup),
     ("settings", scene_settings),
     ("disconnected", scene_disconnected),
@@ -1243,6 +1248,63 @@ pub fn scene_agents_edit(s: &mut AppState) {
     if let Some(id) = id {
         s.open_agent_profile_editor(&id);
     }
+}
+
+/// The agents dialog's tab about the shared `agentpool-mcp serve`.
+pub fn scene_shared_server(s: &mut AppState) {
+    scene_agents(s);
+    let prompt = |agent: &str, client: &str, seconds: u64, prompt: &str| RunningPrompt {
+        agent: agent.into(),
+        session: Some(format!("019b6f2c-{seconds:04}")),
+        client: Some(client.into()),
+        cwd: "/home/me/projects/agentpool-rs".into(),
+        seconds,
+        waits_for_answer: false,
+        prompt: prompt.into(),
+    };
+    let mut waiting = prompt(
+        "claude-acp",
+        "codex",
+        94,
+        "Find out why the build fails on Windows and fix it",
+    );
+    waiting.waits_for_answer = true;
+    let mut starting = prompt(
+        "remote-opencode",
+        "claude-code",
+        2,
+        "Compare the two parsers",
+    );
+    starting.session = None;
+    let agent = |id: &str, idle_seconds| RunningAgent {
+        id: id.into(),
+        idle_seconds,
+    };
+    s.agents_modal.tab = AgentsTab::SharedServer;
+    s.agents_modal.shared_server.view = SharedServerView::Running(Overview {
+        prompts: vec![
+            prompt(
+                "claude-acp",
+                "claude-code",
+                312,
+                "Review the last commit. Look for races between ending an agent and a new request, and for…",
+            ),
+            waiting,
+            starting,
+        ],
+        agents: vec![
+            agent("claude-acp", None),
+            agent("gemini", Some(245)),
+            agent("remote-opencode", None),
+        ],
+    });
+}
+
+/// The same without a server.
+pub fn scene_shared_server_none(s: &mut AppState) {
+    scene_agents(s);
+    s.agents_modal.tab = AgentsTab::SharedServer;
+    s.agents_modal.shared_server.view = SharedServerView::None(Some("agentpool-mcp".into()));
 }
 
 pub fn scene_setup(s: &mut AppState) {

@@ -7,8 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use agentpool_core::{
     delegation::ConnectionId,
@@ -39,12 +40,15 @@ use mcp_registry::{ListServersParams, McpRegistryClient, ServerResponse};
 use rune::Waker;
 
 use crate::speech::MicRecorder;
+use crate::state::{SharedServerAction, SharedServerView, act, look};
 
 /// Outcome of a completed voice dictation / audio clip recording.
 pub enum SpeechOutcome {
     Transcript(String),
     AudioClip(PathBuf),
 }
+
+const SHARED_SERVER_REFRESH: Duration = Duration::from_secs(2);
 
 /// Maximum number of queued ACP events coalesced into a single Rune frame wake.
 const MAX_EVENT_BATCH: usize = 64;
@@ -71,6 +75,9 @@ pub enum UiInboxEvent {
         append: bool,
         result: Result<(Vec<ServerResponse>, Option<String>), String>,
     },
+    SharedServerSeen(SharedServerView),
+    /// What came of an action, and the server after it.
+    SharedServerActed(Result<(), String>, SharedServerView),
     GitChangesLoaded {
         cwd: PathBuf,
         snapshot: GitChangesSnapshot,
@@ -343,6 +350,36 @@ impl WorkerRuntime {
                 .map_err(|e| e.to_string());
                 Self::send_and_wake(&inbox_tx, &waker, UiInboxEvent::AcpRegistryLoaded(result))
                     .await;
+            })
+            .detach();
+    }
+
+    /// Look at the shared server for the profile file `agents` until `watch` is dropped.
+    pub fn watch_shared_server(&self, agents: PathBuf, watch: Weak<()>) {
+        let inbox_tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        self.executor
+            .spawn(async move {
+                while watch.strong_count() > 0 {
+                    let agents = agents.clone();
+                    let seen = smol::unblock(move || look(&agents)).await;
+                    let event = UiInboxEvent::SharedServerSeen(seen);
+                    Self::send_and_wake(&inbox_tx, &waker, event).await;
+                    smol::Timer::after(SHARED_SERVER_REFRESH).await;
+                }
+            })
+            .detach();
+    }
+
+    pub fn act_on_shared_server(&self, agents: PathBuf, action: SharedServerAction) {
+        let inbox_tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        self.executor
+            .spawn(async move {
+                let (result, view) =
+                    smol::unblock(move || (act(&agents, action), look(&agents))).await;
+                let event = UiInboxEvent::SharedServerActed(result, view);
+                Self::send_and_wake(&inbox_tx, &waker, event).await;
             })
             .detach();
     }

@@ -6,7 +6,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use super::env_lines_field;
+use super::{env_lines_field, shared_server};
 use crate::state::{AgentFormMode, AgentsTab, AppState};
 
 pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -37,6 +37,21 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     if app.registry_cache.is_none() && !app.agents_modal.registry_loading {
                         app.fetch_acp_registry(false);
                     }
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Shared server")
+                .variant(if s.agents_modal.tab == AgentsTab::SharedServer {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Regular)
+                .help("What agentpool-mcp is doing for other programs")
+                .on_press(|app: &mut AppState| {
+                    app.agents_modal.tab = AgentsTab::SharedServer;
+                    app.watch_shared_server();
                 })
                 .build(k),
         );
@@ -541,6 +556,7 @@ pub(super) fn render_agents_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             }
             reg
         }
+        AgentsTab::SharedServer => shared_server::render(s, k),
     };
 
     Dialog::new("dialog-agents", "ACP Agents")

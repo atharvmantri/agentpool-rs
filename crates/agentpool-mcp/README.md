@@ -145,6 +145,8 @@ case.
 
 - Tasks, answers and questions only go to the client they belong to. If a client ends, its prompts are
   cancelled; the agents stay for the others. `running_prompts` and `cancel_prompt` are about all clients.
+- The agentpool-rs app shows what the shared server is doing, and can start and stop it: **Shared server**
+  in its Agents Manager.
 - The agents run with the environment of the shared server, not with that of the client: `PATH`, API keys
   and proxies are those of the shell or program that started it. `--idle` also counts there.
 - A shared server is for one file of agents (`--agents`) and one version. Clients with another file or

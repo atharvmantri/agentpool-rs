@@ -6,12 +6,13 @@
 //! has the port of a server that is gone. From then on the connection is MCP as on stdio: one
 //! JSON-RPC message per line.
 
-use std::io::{Error, ErrorKind, Read as _, Result, Write as _};
+use std::io::{BufRead as _, BufReader, Error, ErrorKind, Read as _, Result, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::persistence::{state_dir, write_json_pretty_atomic};
 use crate::services::workspace_mcp::{constant_time_eq, random_token};
@@ -24,6 +25,7 @@ pub const MAX_HELLO: u64 = 64 * 1024;
 const CONNECT_LIMIT: Duration = Duration::from_millis(500);
 /// For the server's part of the greeting.
 const WELCOME_LIMIT: Duration = Duration::from_secs(2);
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 /// A running server, as its file describes it.
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,6 +58,38 @@ pub struct Hello {
 struct Welcome {
     proof: String,
     version: String,
+}
+
+/// What a server is doing, for all its clients.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Overview {
+    /// Oldest first.
+    pub prompts: Vec<RunningPrompt>,
+    /// The agents that have a process.
+    pub agents: Vec<RunningAgent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunningPrompt {
+    /// The ID of its profile.
+    pub agent: String,
+    /// `None` until it is open.
+    pub session: Option<String>,
+    pub client: Option<String>,
+    pub cwd: PathBuf,
+    pub seconds: u64,
+    /// The agent has asked the client's user something.
+    #[serde(default)]
+    pub waits_for_answer: bool,
+    /// Its first words.
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunningAgent {
+    pub id: String,
+    /// `None` while it is used.
+    pub idle_seconds: Option<u64>,
 }
 
 impl SharedServer {
@@ -134,6 +168,44 @@ impl SharedServer {
     /// Have the server end, with its agents. Also one of another version.
     pub fn stop(&self) -> Result<()> {
         self.greet(true).map(drop)
+    }
+
+    /// What the server is doing.
+    pub fn overview(&self) -> Result<Overview> {
+        Ok(serde_json::from_str(
+            &self.call("running_prompts", json!({}))?,
+        )?)
+    }
+
+    /// Cancel a prompt, whoever asked it.
+    pub fn cancel(&self, agent: &str, session: &str) -> Result<()> {
+        let prompt = json!({ "agent": agent, "session": session });
+        self.call("cancel_prompt", prompt).map(drop)
+    }
+
+    /// Call one of the server's MCP tools and return the text it answers.
+    fn call(&self, tool: &str, arguments: Value) -> Result<String> {
+        let mut stream = self.connect()?;
+        // This version of MCP needs no `initialize`.
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments, "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "agentpool-rs", "version": VERSION },
+                "io.modelcontextprotocol/clientCapabilities": {},
+            } },
+        });
+        stream.set_read_timeout(Some(ANSWER_LIMIT))?;
+        stream.write_all(format!("{request}\n").as_bytes())?;
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer)?;
+        let answer: Value = serde_json::from_str(&answer)?;
+        let result = &answer["result"];
+        match result["content"][0]["text"].as_str() {
+            Some(text) if result["isError"] != true => Ok(text.to_owned()),
+            Some(error) => Err(Error::other(error)),
+            None => Err(Error::other(format!("unexpected answer: {answer}"))),
+        }
     }
 
     /// The connection and the version of the server.
