@@ -548,13 +548,24 @@ impl Script {
     /// What the program answers to a question, or null.
     fn answer(_: &Agents, script: &Self, args: Vec<Value>) -> Result<Value> {
         let [key, answer] = arguments(args);
-        let asked = script.lock().asked.remove(&number(&key));
-        // The agent can have taken it back.
-        if let Some((question, reply)) = asked {
-            let result = (!answer.is_null()).then(|| question.result_of(&answer));
-            let _ = reply.send(result.transpose()?);
-        }
+        script.reply(number(&key), &answer)?;
         Ok(Value::Null)
+    }
+
+    fn reply(&self, key: u64, answer: &Value) -> Result<()> {
+        let question = self.lock().asked.get(&key).map(|(asked, _)| asked.clone());
+        // The agent can have taken it back.
+        let Some(question) = question else {
+            return Ok(());
+        };
+        // After a wrong answer it stays open until its prompt is stopped, so that no client gets it.
+        let result = (!answer.is_null()).then(|| question.result_of(answer));
+        let result = result.transpose()?;
+        let asked = self.lock().asked.remove(&key);
+        if let Some((_, reply)) = asked {
+            let _ = reply.send(result);
+        }
+        Ok(())
     }
 
     /// End a prompt whose handler has failed.
@@ -614,6 +625,11 @@ impl Script {
         let name = name.context("`emit` takes the name of an event and its data.")?;
         if events::OWN.contains(&name) {
             bail!("Only the server sends `{name}`: take another name.");
+        }
+        let bytes = data.to_string().len();
+        if bytes > events::MAX_BYTES {
+            let most = events::MAX_BYTES / 1_000_000;
+            bail!("The data of `{name}` is too large: {bytes} bytes, {most} MB are the most.");
         }
         agents.events().send(name, || {
             Map::from_iter([("script".into(), json!(script.id)), ("data".into(), data)])
@@ -890,7 +906,11 @@ impl Script {
             tokio::select! {
                 // The sender is ours.
                 _ = changed.changed() => {}
-                Some((id, Some(answer))) = asking.next() => {
+                Some((id, answer)) = asking.next() => {
+                    // Without one, this client can't answer it, but another might.
+                    let Some(answer) = answer else {
+                        continue;
+                    };
                     let open = self.lock().questions.remove(&id);
                     if let Some(open) = open {
                         let _ = open.answer.send(answer);
@@ -1083,5 +1103,69 @@ impl User for ScriptUser<'_> {
 
     fn progress(&self, message: &str) {
         self.script.tell(message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Can't answer the first agent, and takes a moment for the others.
+    struct Half;
+
+    impl User for Half {
+        async fn ask(&self, asker: &Asker, _: &Question) -> Option<Value> {
+            if asker.agent == "first" {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some(json!({ "action": "decline" }))
+        }
+
+        fn progress(&self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn a_client_answers_one_question_if_it_cannot_answer_another() {
+        let script = Script::new(String::new(), None, None);
+        let ask = |agent: &str| {
+            let (answer, answered) = oneshot::channel();
+            let asker = Asker {
+                name: agent.into(),
+                agent: agent.into(),
+                session: "s".into(),
+            };
+            let question = crate::questions::tests::permission();
+            let mut state = script.lock();
+            state.count += 1;
+            let id = state.count;
+            let open = Open {
+                asker,
+                question,
+                answer,
+            };
+            state.questions.insert(id, open);
+            answered
+        };
+        let (_first, second) = (ask("first"), ask("second"));
+        let limit = Duration::from_secs(5);
+        let answer = tokio::select! {
+            () = script.follow(&Half) => panic!("it has not ended"),
+            answer = tokio::time::timeout(limit, second) => answer,
+        };
+        assert_eq!(answer.unwrap().unwrap()["action"], "decline");
+        assert_eq!(script.lock().questions.len(), 1);
+    }
+
+    #[test]
+    fn a_wrong_answer_leaves_the_question_to_the_program() {
+        let script = Script::new(String::new(), None, None);
+        let (reply, mut answer) = oneshot::channel();
+        let question = crate::questions::tests::permission();
+        script.lock().asked.insert(1, (question, reply));
+        assert!(script.reply(1, &json!("maybe")).is_err());
+        assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        script.reply(1, &json!(true)).unwrap();
+        assert_eq!(answer.try_recv().unwrap().unwrap()["action"], "accept");
     }
 }

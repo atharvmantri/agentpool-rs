@@ -491,12 +491,12 @@ fn field_value(kind: &ElicitationFieldKind, value: &Value) -> Option<Elicitation
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use agentpool_core::services::agent::PermissionOptionUi;
 
     use super::*;
 
-    fn permission() -> Question {
+    pub fn permission() -> Question {
         let option = |id: &str, is_allow| PermissionOptionUi {
             option_id: id.into(),
             name: id.to_uppercase(),

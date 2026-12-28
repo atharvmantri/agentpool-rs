@@ -24,7 +24,7 @@ pub const OWN: [&str; 5] = [
 
 /// So much waits for a script at most; then the oldest go.
 const MAX_EVENTS: usize = 1000;
-const MAX_BYTES: usize = 8_000_000;
+pub const MAX_BYTES: usize = 8_000_000;
 /// A longer text in the data of an event is cut, so that one file an agent reads does not push
 /// everything else out.
 const MAX_TEXT: usize = 100_000;

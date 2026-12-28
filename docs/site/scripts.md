@@ -83,7 +83,7 @@ prompt it is, and the `script` if one has asked.
   fits. After the `timeout` (milliseconds) `event` gives `null`; without one it waits as long as it takes.
 - Events from the start of the program on wait until they are taken, oldest first. So none is missed between two calls, and
   one that did not fit is still there for the next call. At most 1,000 events or 8 MB wait; the log says if older ones were
-  dropped. Texts are cut at 100 KB.
+  dropped. Texts are cut at 100 KB, and `emit` takes 8 MB at most.
 - A script also gets the events it has caused itself. `it.script !== script` leaves them out.
 - They come from the agents that `agentpool-mcp` runs, not from those of the app, and with `agentpool-mcp serve` from all clients.
   Text that is still being written is no event.

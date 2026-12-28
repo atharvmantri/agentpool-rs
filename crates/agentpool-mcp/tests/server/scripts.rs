@@ -635,6 +635,10 @@ fn scripts_tell_each_other_what_they_like() {
             "`emit` takes the name of an event and its data.",
         ),
         (
+            "\nemit('a', Array(100).fill('x'.repeat(100000)))",
+            "The data of `a` is too large: 10000301 bytes, 8 MB are the most.",
+        ),
+        (
             "\nawait event('a', 5)",
             "The filter of `event` has to be a function.",
         ),
