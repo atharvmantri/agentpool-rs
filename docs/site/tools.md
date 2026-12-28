@@ -45,4 +45,4 @@ Registry. They are passed to agents that support it when a session starts.
 
 `agentpool-mcp` is a separate MCP server that offers the agents you set up here to other coding agents, for
 example Claude Code: `agent_info` and `ask_agent`, in the background if the client supports MCP tasks.
-Agents that only speak ACP v1, such as Gemini (`agy acp`) and `opencode acp`, work too. See [its README](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp).
+Agents that only speak ACP v1, such as Gemini (`agy acp`) and `opencode acp`, work too. It is in each [release](https://github.com/phil65/agentpool-rs/releases/latest), see [its README](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp).

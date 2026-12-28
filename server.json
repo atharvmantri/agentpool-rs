@@ -1,0 +1,13 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.phil65/agentpool-mcp",
+  "title": "agentpool-mcp",
+  "description": "Ask other coding agents (Codex, Gemini, Claude Code, opencode) over ACP, as background tasks.",
+  "version": "0.3.3",
+  "websiteUrl": "https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp",
+  "repository": {
+    "url": "https://github.com/phil65/agentpool-rs",
+    "source": "github",
+    "subfolder": "crates/agentpool-mcp"
+  }
+}

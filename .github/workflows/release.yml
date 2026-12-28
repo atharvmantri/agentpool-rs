@@ -128,8 +128,8 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p agentpool-rs -p agentpool-mcp
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
@@ -142,6 +142,11 @@ jobs:
           cp LICENSE README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
 
+          MCP="agentpool-mcp-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${MCP}"
+          cp "target/${{ matrix.target }}/release/agentpool-mcp" LICENSE crates/agentpool-mcp/README.md "dist/${MCP}/"
+          tar -C dist -czf "dist/${MCP}.tar.gz" "${MCP}"
+
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -152,6 +157,11 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$stage/"
           Copy-Item "LICENSE", "README.md" "dist/$stage/"
           Compress-Archive -Path "dist/$stage/*" -DestinationPath "dist/$stage.zip"
+
+          $mcp = "agentpool-mcp-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$mcp" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/agentpool-mcp.exe", "LICENSE", "crates/agentpool-mcp/README.md" "dist/$mcp/"
+          Compress-Archive -Path "dist/$mcp/*" -DestinationPath "dist/$mcp.zip"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v7
@@ -190,5 +200,5 @@ jobs:
             artifacts/SHA256SUMS.txt
 
 # Note: `agentpool-rs` currently depends on `rune*` via git revisions and is distributed as
-# prebuilt GitHub Release binaries above. Standalone library crates (`mcp-registry`,
-# `excalidraw-core`, `agentpool-core`) are published independently via `publish-crates.yml`.
+# prebuilt GitHub Release binaries above, as is `agentpool-mcp` (always with the app's version).
+# Standalone library crates (`mcp-registry`, `models-dev`, `excalidraw-core`, `agentpool-core`) are published independently via `publish-crates.yml`.

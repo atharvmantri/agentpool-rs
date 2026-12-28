@@ -32,8 +32,17 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 
 ## Install
 
+Take `agentpool-mcp` for your system from the
+[latest release](https://github.com/phil65/agentpool-rs/releases/latest) and put it on your `PATH`, or
+build it:
+
 ```bash
 cargo install --git https://github.com/phil65/agentpool-rs agentpool-mcp
+```
+
+Then tell your client, here Claude Code:
+
+```bash
 claude mcp add --scope user agentpool -- agentpool-mcp
 ```
 
