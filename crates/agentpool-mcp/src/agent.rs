@@ -503,13 +503,15 @@ impl Agent {
                 Some(resume) => matches!(resume, Resume::Open),
                 None => state.thread(session).is_some(),
             };
+            // Another call may be opening it right now, with its own `meta` or none.
+            let is_opening = matches!(state.resumed.get(session), Some(Resume::Waiting));
+            if meta.is_some() && (is_open || is_opening) {
+                bail!(
+                    "`meta` only counts when a session is opened, and `{session}` is open: \
+                     leave it out, or start a new session."
+                );
+            }
             if is_open {
-                if meta.is_some() {
-                    bail!(
-                        "`meta` only counts when a session is opened, and `{session}` is open: \
-                         leave it out, or start a new session."
-                    );
-                }
                 return Ok(());
             }
             match state.resumed.get(session) {

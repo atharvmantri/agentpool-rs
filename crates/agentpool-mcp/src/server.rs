@@ -201,6 +201,9 @@ impl Agents {
 
     /// Turn an agent on or off in the profile file. Off, it also ends here.
     async fn set_enabled(&self, request: SetEnabled) -> Result<String> {
+        // Held while the file changes: two calls at once would undo each other's change, and an
+        // agent must not start in between.
+        let mut running = self.running.lock().await;
         let mut store = self.store();
         let AgentProfile { id, disabled, .. } = find_profile(&store, &request.agent)?;
         if disabled == request.enabled {
@@ -210,7 +213,8 @@ impl Agents {
         if request.enabled {
             return Ok(format!("`{id}` is on."));
         }
-        let agent = self.running.lock().await.remove(&id);
+        let agent = running.remove(&id);
+        drop(running);
         if let Some(agent) = agent {
             agent.shut_down().await;
         }
@@ -220,6 +224,8 @@ impl Agents {
     /// The running agent of `profile`; started (again) if there is none or its profile changed.
     async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<Arc<Agent>> {
         let mut running = self.running.lock().await;
+        // It may have been turned off since `profile` was read.
+        self.find(&profile.id)?;
         if let Some(agent) = running.get(&profile.id)
             && !agent.is_over()
             && *agent.profile() == profile
@@ -302,14 +308,14 @@ impl Agents {
         let only = request.agent.as_deref();
         let search = request.search.unwrap_or_default().to_lowercase();
         let detailed = only.is_some() || !search.trim().is_empty();
+        let store = self.store();
         let profiles = match only {
             Some(agent) => vec![self.find(agent)?],
-            None => self.profiles(),
+            None => store.enabled().cloned().collect(),
         };
         let off: Vec<String> = if detailed {
             Vec::new()
         } else {
-            let store = self.store();
             let off = store.profiles().iter().filter(|p| p.disabled);
             off.map(|p| p.id.clone()).collect()
         };
@@ -512,10 +518,11 @@ impl Agents {
     }
 }
 
-/// By ID, or else by name, also if it is turned off.
+/// By ID, or else by name, also if it is turned off. Of two with the same name, the one that is
+/// on.
 fn find_profile(store: &AgentProfileStore, agent: &str) -> Result<AgentProfile> {
     let wanted = agent.trim();
-    let mut profiles = store.profiles().iter();
+    let mut profiles = store.enabled().chain(store.profiles());
     let found = store
         .find(wanted)
         .or_else(|| profiles.find(|profile| profile.name.eq_ignore_ascii_case(wanted)));

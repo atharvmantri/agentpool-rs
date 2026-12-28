@@ -363,6 +363,10 @@ impl AppState {
     }
 
     pub fn connect_profile_by_id(&mut self, id: &str) {
+        let profile = self.agent_profiles.find(id).filter(|p| !p.disabled);
+        let Some(profile) = profile.cloned() else {
+            return;
+        };
         if let Some(conn_id) = self
             .connections
             .iter()
@@ -382,10 +386,6 @@ impl AppState {
             }
             return;
         }
-        let profile = self.agent_profiles.find(id).filter(|p| !p.disabled);
-        let Some(profile) = profile.cloned() else {
-            return;
-        };
         let mut setup = self.connect_setup_for_profile(Some(&profile.id));
         setup.defer_initial_session = self.active_modal == Some(ActiveModal::AgentPicker);
         match profile.to_launch_target() {
@@ -428,7 +428,8 @@ impl AppState {
                 .filter(|conn| conn.active_profile_id.as_deref() == Some(id) && !conn.delegated)
                 .map(|conn| conn.id);
             for conn_id in own.collect::<Vec<_>>() {
-                if self.connections.len() > 1 {
+                // The user keeps one connection of their own.
+                if self.connections.iter().filter(|c| !c.delegated).count() > 1 {
                     self.close_connection(conn_id);
                 } else {
                     self.stop_connection(conn_id);

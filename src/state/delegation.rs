@@ -98,7 +98,7 @@ impl AppState {
             }
         }
 
-        let default_id = self.agent_profiles.default_agent_id().map(str::to_string);
+        let default_id = self.agent_profiles.default_profile().map(|p| p.id.clone());
         let agent_profiles = self
             .agent_profiles
             .enabled()

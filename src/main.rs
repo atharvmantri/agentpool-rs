@@ -224,6 +224,10 @@ mod tests {
         state.toggle_agent_profile("codex");
         assert_eq!(state.connections.len(), 1);
         assert_eq!(state.selected_profile_id, None);
+        state.connections[0].status = ConnectionStatus::Disconnected;
+        state.connect_profile_by_id("codex");
+        let log = state.connections[0].debug_log.entries();
+        assert!(!log.iter().any(|entry| entry.kind == "reconnect"));
 
         state.toggle_agent_profile("claude");
         state.start_agent_profile("claude");
