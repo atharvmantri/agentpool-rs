@@ -1,6 +1,6 @@
 # Idea: scripts in `agentpool-mcp`
 
-Status: idea (2026-12-28), nothing decided or built. The owner likes it but is not sure; step 1 is there to find out.
+Status: to be built after `past_sessions` (owner, 2026-12-28): step 1 together with the server's own events. MCP events follow later.
 
 An agent writes a small program that runs on the server: it prompts agents, waits, decides, and goes on, without
 a model that spends tokens on waiting. A [hook](hooks-plan.md) is "when this happens, run that"; a script is "do
@@ -70,7 +70,11 @@ Each one only if the one before has proved useful.
    Cancelling the task cancels what the script has started. Nothing is saved. To find out if it is worth it: three real tasks
    (several models and a vote; build, review, fix until the review is clean; the same prompt over many folders),
    each once with a script and once without: tokens, time, and whether agents write it right at the first try.
-2. **Events**, when they are in the MCP libraries: `event(source, filter)` waits for one, `emit(name, data)` sends one. An
+   With it come the **server's own events**: `event(name, filter)` waits for one, `emit(name, data)` sends one to other
+   scripts. A short list of names for what somebody would wait for: a turn has ended, an agent asks something, a tool
+   call is over, an agent has started or ended, and what scripts emit. No chunks of streamed text: whoever wants every message has
+   the hooks. The names and data are made so that they can go out as MCP events unchanged; if each of them should, is open.
+2. **MCP events**, when they are in the MCP libraries: `event(source, filter)` waits for one, `emit(name, data)` sends one. An
    event that a client does not understand wakes nobody, so the result of the task stays the way back. A script can
    then also be what a hook starts, and be saved while it waits.
 3. **Tools of other MCP servers** as functions. This is where it becomes a framework; only with a real need.
