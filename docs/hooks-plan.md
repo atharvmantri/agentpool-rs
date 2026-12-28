@@ -1,6 +1,7 @@
 # Plan: hooks on ACP messages
 
-Status: planned (2026-12-28), nothing built yet. Follows the shared `agentpool-mcp` server.
+Status: planned (2026-12-28), nothing built yet. Follows the shared `agentpool-mcp` server and
+1. to 3. of the [delegation plan](delegation-plan.md).
 
 A hook has one trigger: a jq filter that sees every ACP message, in both directions. No list of event
 names, no condition classes. The people who write hooks here are mostly agents, so the filters may be
