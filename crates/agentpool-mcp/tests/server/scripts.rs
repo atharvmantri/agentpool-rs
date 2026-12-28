@@ -1,5 +1,7 @@
 //! Programs that run on the server.
 
+use agentpool_core::shared_server::{Overview, ScriptState};
+
 use super::*;
 
 impl Client {
@@ -412,6 +414,37 @@ fn a_script_goes_on_without_its_client() {
     assert_eq!(four.overview()["scripts"][0]["state"], "finished");
     let task = four.start_script_with(wait);
     assert_eq!(texts(&four.wait(&task)["result"]).0, expected);
+}
+
+#[test]
+fn the_app_sees_scripts_and_can_cancel_them() {
+    let shared = Shared::start(&folder());
+    let app: SharedServer = serde_json::from_value(file_of_server(&shared.folder).1).unwrap();
+    let mut one = shared.client("one");
+    one.script_error("throw new Error('no')");
+    let code = "console.log('asks'); return await ask({ agent: 'fake', prompt: 'permission' })";
+    one.start_script(code);
+    one.overview_when(|overview| overview["scripts"][1]["open_questions"].is_array());
+
+    let Overview {
+        prompts, scripts, ..
+    } = app.overview().unwrap();
+    let [failed, asks] = &scripts[..] else {
+        panic!("{scripts:?}");
+    };
+    assert_eq!(failed.state, ScriptState::Failed);
+    assert!(failed.error.as_ref().unwrap().contains("no"), "{failed:?}");
+    assert!(failed.ended >= Some(failed.since));
+    assert_eq!((asks.state, &*asks.code), (ScriptState::Running, code));
+    assert_eq!(asks.client.as_deref(), Some("one"));
+    assert_eq!(asks.last_log.as_deref(), Some("asks"));
+    assert_eq!((asks.waits_for.len(), asks.open_questions.len()), (1, 1));
+    assert_eq!(prompts[0].script.as_ref(), Some(&asks.id));
+
+    assert!(app.cancel_script(&failed.id).is_err());
+    app.cancel_script(&asks.id).unwrap();
+    one.overview_when(|overview| overview["scripts"][1]["state"] == "cancelled");
+    assert_eq!(app.overview().unwrap().prompts, []);
 }
 
 #[test]

@@ -10,7 +10,7 @@
 mod jq;
 mod recent;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -225,6 +225,7 @@ impl Hook {
             agent: text(&input["agent"]["id"]),
             session: text(&input["session"]["id"]),
             outcome: outcome.to_owned(),
+            went_wrong,
         };
         let mut runs = RUNS.lock().unwrap_or_else(PoisonError::into_inner);
         let runs = runs.entry((self.file.clone(), id.clone())).or_default();
@@ -438,6 +439,8 @@ impl HookFile {
 /// An entry of the file.
 pub struct Entry {
     pub id: String,
+    /// How many before it have the same ID. Only the first of them is used, but they are told apart.
+    pub nth: usize,
     pub written: Value,
     /// Or what is wrong with it.
     pub hook: Result<Hook, String>,
@@ -448,17 +451,30 @@ pub struct Entry {
 /// # Errors
 /// If it can't be read or isn't a list.
 pub fn read(path: &Path) -> Result<Vec<Entry>> {
-    let mut ids = HashSet::new();
+    let mut ids: HashMap<String, usize> = HashMap::new();
     let entry = |written: Value| {
-        let id = written["id"].as_str().unwrap_or_default().to_owned();
+        let id = id_of(&written).to_owned();
         let config = serde_json::from_value(written.clone()).map_err(|error| error.to_string());
-        let hook = match ids.insert(id.clone()) {
-            true => config.and_then(|config| Hook::new(config, path)),
-            false => Err("there is another one with this `id` before it".into()),
+        let count = ids.entry(id.clone()).or_default();
+        let nth = *count;
+        *count += 1;
+        let hook = match nth {
+            0 => config.and_then(|config| Hook::new(config, path)),
+            _ => Err("there is another one with this `id` before it".into()),
         };
-        Entry { id, written, hook }
+        Entry {
+            id,
+            nth,
+            written,
+            hook,
+        }
     };
     Ok(written(path)?.into_iter().map(entry).collect())
+}
+
+/// Empty if it has none.
+fn id_of(entry: &Value) -> &str {
+    entry["id"].as_str().unwrap_or_default()
 }
 
 fn written(path: &Path) -> Result<Vec<Value>> {
@@ -513,6 +529,50 @@ pub fn remove(path: &Path, id: &str) -> Result<bool> {
     Ok(removed)
 }
 
+/// Turn an entry on or off and leave all else in the file as it is. It need not be one that can be used.
+///
+/// # Errors
+/// If there is no such entry, or the file can't be read or written.
+pub fn set_disabled(path: &Path, id: &str, nth: usize, disabled: bool) -> Result<()> {
+    change(path, id, nth, |entries, at| {
+        let fields = entries[at].as_object_mut().context("it is no object")?;
+        if disabled {
+            fields.insert("disabled".into(), true.into());
+        } else {
+            // `remove` would move the last field to its place.
+            fields.retain(|field, _| field != "disabled");
+        }
+        Ok(())
+    })
+}
+
+/// Take one entry out of the file, unlike [`remove`] none of the others with its ID.
+///
+/// # Errors
+/// If there is no such entry, or the file can't be read or written.
+pub fn remove_nth(path: &Path, id: &str, nth: usize) -> Result<()> {
+    change(path, id, nth, |entries, at| {
+        entries.remove(at);
+        Ok(())
+    })
+}
+
+/// Read the file and write it again with a change of the entry that has `id` and `nth` in [`read`].
+fn change(
+    path: &Path,
+    id: &str,
+    nth: usize,
+    change: impl FnOnce(&mut Vec<Value>, usize) -> Result<()>,
+) -> Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut entries = written(path)?;
+    let mut same = (0..entries.len()).filter(|at| id_of(&entries[*at]) == id);
+    let at = same.nth(nth);
+    let at = at.with_context(|| format!("There is no hook `{id}` any more"))?;
+    change(&mut entries, at)?;
+    write_json_pretty_atomic(path, &entries)
+}
+
 /// One time that a hook fired in this process.
 #[derive(Debug, Clone)]
 pub struct Run {
@@ -520,6 +580,7 @@ pub struct Run {
     pub agent: Option<String>,
     pub session: Option<String>,
     pub outcome: String,
+    pub went_wrong: bool,
 }
 
 /// By file and hook.
@@ -607,9 +668,30 @@ mod tests {
         assert!(!remove(&path, "odd").unwrap());
         assert_eq!(read(&path).unwrap().len(), 1);
 
+        // One entry, with its fields in their order, and no other
+        let text = r#"[{"id": "a", "disabled": true, "note": 1, "run": "x"}, {"when": "."}, {"id": "a"}, 5]"#;
+        std::fs::write(&path, text).unwrap();
+        let now = || -> Value {
+            let text = std::fs::read_to_string(&path).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let nth: Vec<_> = read(&path).unwrap().iter().map(|it| it.nth).collect();
+        assert_eq!(nth, [0, 0, 1, 1]);
+        set_disabled(&path, "a", 0, false).unwrap();
+        set_disabled(&path, "a", 1, true).unwrap();
+        let first = json!({ "id": "a", "note": 1, "run": "x" });
+        let last = json!({ "id": "a", "disabled": true });
+        assert_eq!(now(), json!([first, { "when": "." }, last, 5]));
+        assert!(set_disabled(&path, "", 1, true).is_err());
+        remove_nth(&path, "a", 1).unwrap();
+        remove_nth(&path, "", 1).unwrap();
+        assert!(remove_nth(&path, "a", 1).is_err());
+        assert_eq!(now(), json!([first, { "when": "." }]));
+
         // Not over a file that is broken: it may only have a typo
         std::fs::write(&path, "[{").unwrap();
         assert!(save(&path, &hook).is_err());
+        assert!(set_disabled(&path, "a", 0, true).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[{");
     }
 

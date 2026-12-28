@@ -7,6 +7,7 @@
 mod connections;
 mod delegation;
 mod events;
+mod hooks;
 mod modals;
 mod session_state;
 mod sessions;
@@ -40,6 +41,9 @@ use rune_kit::{ImageZoom, math};
 use crate::speech::{AudioPlayer, MicRecorder};
 use crate::worker::{SpeechOutcome, UI_INBOX_CAPACITY, UiInboxEvent, WorkerRuntime};
 
+pub use hooks::{
+    HookAction, HookPlace, HookView, HooksState, HooksView, act_on_hook, look_at_hooks,
+};
 pub use modals::{
     AgentFormMode, AgentsModalState, AgentsTab, McpAddMode, ProvidersModalState, SettingsFormState,
     SetupModalState, SetupTab, find_registry_preset,
@@ -410,6 +414,8 @@ impl AppState {
                 UiInboxEvent::SharedServerActed(result, view) => {
                     state.shared_server_acted(result, view);
                 }
+                UiInboxEvent::HooksSeen(view) => state.hooks_seen(view),
+                UiInboxEvent::HookChanged(result, view) => state.hook_changed(result, view),
                 UiInboxEvent::McpRegistryLoaded {
                     generation,
                     append,

@@ -15,8 +15,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use agentpool_core::{
+    hooks::Run,
     services::agent::{
         AgentEvent, AgentProfile, AgentProfileStore, AgentSource, AuthAccountUi, AuthStateUi,
         AuthStatusInfo, BackgroundWorkUi, ConfigCategoryUi, ConfigOptionKindUi, ConfigOptionUi,
@@ -29,13 +31,16 @@ use agentpool_core::{
         TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
-    shared_server::{Overview, RunningAgent, RunningPrompt},
+    shared_server::{Overview, RunningAgent, RunningPrompt, Script, ScriptState},
 };
 use async_channel::unbounded;
+use chrono::{Local, TimeDelta};
 use rune::TextEdit;
+use serde_json::json;
 
 use crate::state::{
-    ActiveModal, AgentsTab, AppState, ConnectionState, InspectorTab, SharedServerView,
+    ActiveModal, AgentsTab, AppState, ConnectionState, HookPlace, HookView, HooksView,
+    InspectorTab, SharedServerView,
 };
 
 pub type SceneEntry = (&'static str, fn(&mut AppState));
@@ -76,6 +81,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("agents-edit", scene_agents_edit),
     ("shared-server", scene_shared_server),
     ("shared-server-none", scene_shared_server_none),
+    ("hooks", scene_hooks),
+    ("hooks-none", scene_hooks_none),
     ("setup", scene_setup),
     ("settings", scene_settings),
     ("disconnected", scene_disconnected),
@@ -1264,6 +1271,7 @@ pub fn scene_shared_server(s: &mut AppState) {
         seconds,
         waits_for_answer: false,
         prompt: prompt.into(),
+        script: None,
     };
     let mut waiting = prompt(
         "claude-acp",
@@ -1279,6 +1287,53 @@ pub fn scene_shared_server(s: &mut AppState) {
         "Compare the two parsers",
     );
     starting.session = None;
+    starting.script = Some("script-5b1f09c2".into());
+    let now = Local::now();
+    let script = |id: &str, state, minutes: i64, code: &str| Script {
+        id: format!("script-{id}"),
+        state,
+        client: Some("claude-code".into()),
+        cwd: Some("/home/me/projects/agentpool-rs".into()),
+        since: now - TimeDelta::minutes(minutes),
+        ended: (state != ScriptState::Running).then(|| now - TimeDelta::minutes(minutes / 2)),
+        code: code.into(),
+        waits_for: Vec::new(),
+        open_questions: Vec::new(),
+        last_log: None,
+        error: None,
+    };
+    let mut review = script(
+        "5b1f09c2",
+        ScriptState::Running,
+        7,
+        "const schema = { type: \"object\", properties: { ok: { type: \"boolean\" }, problems: { type: \"string\" } } } let work = await…",
+    );
+    review.waits_for = vec![
+        "answer of remote-opencode".into(),
+        "event turn_ended".into(),
+    ];
+    review.last_log = Some("round 2 {\"ok\":false,\"problems\":\"a race in the queue\"}".into());
+    let mut asks = script(
+        "c07ae414",
+        ScriptState::Running,
+        2,
+        "return (await ask({ agent: \"codex\", prompt: \"Fix the failing tests.\" })).text",
+    );
+    asks.waits_for = vec!["answer of codex".into()];
+    asks.open_questions = vec!["Codex asks: Run `cargo test --workspace`?".into()];
+    let mut failed = script(
+        "91d3e6f0",
+        ScriptState::Failed,
+        50,
+        "const both = await Promise.all([\"codex\", \"claude\"].map(agent => ask({ agent, prompt })))",
+    );
+    failed.error = Some("Error: out of quota\n    at <program>:4:22".into());
+    let done = script(
+        "2fe8aa01",
+        ScriptState::Finished,
+        300,
+        "return await event(\"ci_done\")",
+    );
     let agent = |id: &str, idle_seconds| RunningAgent {
         id: id.into(),
         idle_seconds,
@@ -1300,6 +1355,7 @@ pub fn scene_shared_server(s: &mut AppState) {
             agent("gemini", Some(245)),
             agent("remote-opencode", None),
         ],
+        scripts: vec![done, failed, review, asks],
     });
 }
 
@@ -1308,6 +1364,77 @@ pub fn scene_shared_server_none(s: &mut AppState) {
     scene_agents(s);
     s.agents_modal.tab = AgentsTab::SharedServer;
     s.agents_modal.shared_server.view = SharedServerView::None(Some("agentpool-mcp".into()));
+}
+
+/// The agents dialog's tab about the user's hooks.
+pub fn scene_hooks(s: &mut AppState) {
+    scene_agents(s);
+    let hook = |written: serde_json::Value, problem: Option<&str>, runs: &[(u64, &str, bool)]| {
+        let runs = runs.iter().map(|(seconds, outcome, went_wrong)| Run {
+            at: SystemTime::now() - Duration::from_secs(*seconds),
+            agent: Some("claude-acp".into()),
+            session: Some("sess-arch".into()),
+            outcome: (*outcome).into(),
+            went_wrong: *went_wrong,
+        });
+        HookView {
+            place: HookPlace {
+                id: written["id"].as_str().unwrap_or_default().into(),
+                nth: 0,
+            },
+            problem: problem.map(Into::into),
+            runs: runs.collect(),
+            written,
+        }
+    };
+    s.agents_modal.tab = AgentsTab::Hooks;
+    s.agents_modal.hooks.view = HooksView::Hooks(vec![
+        hook(
+            json!({
+                "id": "no-force-push",
+                "when": ".message.method == \"session/request_permission\" and (.tool.rawInput | tostring | test(\"push.*--force\"))",
+                "run": "echo 'No force pushes.' >&2; exit 2",
+                "wait": true,
+                "timeout": 5,
+            }),
+            None,
+            &[
+                (42, "denied it", false),
+                (4000, "was killed after 5s", true),
+            ],
+        ),
+        hook(
+            json!({
+                "id": "short",
+                "when": ".message.method == \"session/prompt\"",
+                "set": ".message | .params.prompt += [{type: \"text\", text: \"Answer in at most five sentences.\"}]",
+            }),
+            None,
+            &[],
+        ),
+        hook(
+            json!({ "id": "format", "when": ".tool.kind = = \"edit\"", "run": "cargo fmt" }),
+            Some("`when` is not a jq filter: unexpected `=`"),
+            &[],
+        ),
+        hook(
+            json!({
+                "id": "done",
+                "when": ".text",
+                "run": "jq -j '.agent.name, \"\\u0000\", .text[:200]' | xargs -0 notify-send",
+                "disabled": true,
+            }),
+            None,
+            &[],
+        ),
+    ]);
+}
+
+/// The same without any.
+pub fn scene_hooks_none(s: &mut AppState) {
+    scene_agents(s);
+    s.agents_modal.tab = AgentsTab::Hooks;
+    s.agents_modal.hooks.view = HooksView::Hooks(Vec::new());
 }
 
 pub fn scene_setup(s: &mut AppState) {

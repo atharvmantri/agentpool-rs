@@ -33,6 +33,7 @@ pub enum SharedServerAction {
     Start(PathBuf),
     Stop,
     Cancel { agent: String, session: String },
+    CancelScript(String),
 }
 
 #[derive(Default)]
@@ -80,6 +81,9 @@ pub fn act(agents: &Path, action: SharedServerAction) -> Result<(), String> {
         SharedServerAction::Start(program) => start(&program, agents),
         SharedServerAction::Cancel { agent, session } => server()?
             .cancel(&agent, &session)
+            .map_err(|error| error.to_string()),
+        SharedServerAction::CancelScript(id) => server()?
+            .cancel_script(&id)
             .map_err(|error| error.to_string()),
         SharedServerAction::Stop => {
             server()?.stop().map_err(|error| error.to_string())?;

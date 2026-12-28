@@ -1,7 +1,8 @@
-//! Modal dialogs: Command Palette, Agent Picker, Agents Manager (+ ACP Registry, shared server),
+//! Modal dialogs: Command Palette, Agent Picker, Agents Manager (+ ACP Registry, shared server, hooks),
 //! Session Setup (+ MCP Registry), Application Settings, LLM Providers, and Skills Inspector.
 
 mod agents;
+mod hooks;
 mod palette;
 mod picker;
 mod providers;
@@ -10,7 +11,8 @@ mod setup;
 mod shared_server;
 mod skills;
 
-use rune::{El, col, text};
+use agentpool_core::activity::format_duration;
+use rune::{El, col, row, text};
 use rune_kit::{Kit, TextArea};
 
 use crate::state::{ActiveModal, AppState};
@@ -28,6 +30,58 @@ pub fn mount_active_modal(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         ActiveModal::Providers => providers::render_providers_modal(s, k, layer),
         ActiveModal::SkillsInspector => skills::render_skills_modal(s, k, layer),
     }
+}
+
+/// An entry of a list in a dialog.
+fn card(k: &Kit) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .center_y()
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_muted)
+}
+
+fn note(note: &str, k: &Kit) -> El {
+    text(note.to_owned())
+        .key("modal-note")
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .w_full()
+        .px(8.0)
+        .wrap()
+}
+
+/// Why something here did not work.
+fn error(error: &str, k: &Kit) -> El {
+    note(error, k).key("modal-error").color(k.c.danger.fg)
+}
+
+fn duration(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format_duration(seconds * 1000)
+    }
+}
+
+/// How long ago something was, which need not be exact.
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s ago"),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
+
+/// Its name in the app, if it still has it.
+fn agent_name(s: &AppState, id: &str) -> String {
+    let profile = s.agent_profiles.find(id);
+    profile.map_or_else(|| id.to_owned(), |profile| profile.name.clone())
 }
 
 /// The env var lines of the agent profile form (`KEY=VALUE`, one per line); values in the

@@ -447,17 +447,23 @@ mod tests {
     #[test]
     fn the_shared_server_tab_shows_what_runs_or_how_to_start_one() {
         let rt = make_runtime(demo::scene_shared_server);
-        for key in ["shared-prompt-0", "shared-prompt-2", "shared-agent-gemini"] {
+        for key in [
+            "shared-prompt-0",
+            "shared-prompt-2",
+            "shared-script-5b1f09c2",
+            "shared-script-2fe8aa01",
+            "shared-agent-gemini",
+        ] {
             assert!(rt.presented(key).is_some(), "{key}");
         }
         let mut rt = make_runtime(demo::scene_shared_server_none);
-        assert!(rt.presented("shared-server-note").is_some());
-        assert!(rt.presented("shared-server-error").is_none());
+        assert!(rt.presented("modal-note").is_some());
+        assert!(rt.presented("modal-error").is_none());
         rt.update(|s, _| {
             s.shared_server_acted(Err("no".into()), state::SharedServerView::Loading);
         });
         rt.frame(1.0 / 60.0);
-        assert!(rt.presented("shared-server-error").is_some());
+        assert!(rt.presented("modal-error").is_some());
     }
 
     #[test]

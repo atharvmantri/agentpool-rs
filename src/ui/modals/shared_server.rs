@@ -1,27 +1,24 @@
 //! The agents dialog's tab about the shared `agentpool-mcp serve`: what runs there, and for whom.
 
+use std::cmp::Reverse;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use agentpool_core::activity::format_duration;
-use agentpool_core::shared_server::{Overview, RunningAgent, RunningPrompt};
+use agentpool_core::shared_server::{Overview, RunningAgent, RunningPrompt, Script, ScriptState};
+use chrono::{DateTime, Local};
 use rune::{El, col, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
+use super::{agent_name, ago, card, duration, note};
 use crate::state::{AppState, SharedServerAction, SharedServerView};
+
+/// Of the scripts that have ended. A server keeps 200.
+const SHOWN_ENDED: usize = 20;
 
 pub(super) fn render(s: &AppState, k: &Kit) -> El {
     let shared = &s.agents_modal.shared_server;
     let mut body = col().key("shared-server").w_full().gap(8.0);
     if let Some(error) = &shared.error {
-        body = body.child(
-            text(error.clone())
-                .key("shared-server-error")
-                .font(k.ty.small)
-                .color(k.c.danger.fg)
-                .w_full()
-                .px(8.0)
-                .wrap(),
-        );
+        body = body.child(super::error(error, k));
     }
     let action = |label: &str, action: SharedServerAction| {
         Button::new(label)
@@ -62,13 +59,29 @@ pub(super) fn render(s: &AppState, k: &Kit) -> El {
                     k,
                 ))
         }
-        SharedServerView::Running(Overview { prompts, agents }) => {
-            let count = match prompts.len() {
-                0 => "Nothing runs right now.".to_owned(),
-                1 => "1 running prompt".to_owned(),
-                many => format!("{many} running prompts"),
+        SharedServerView::Running(Overview {
+            prompts,
+            agents,
+            scripts,
+        }) => {
+            let is_running = |script: &&Script| script.state == ScriptState::Running;
+            let (running, mut ended): (Vec<_>, Vec<_>) = scripts.iter().partition(is_running);
+            ended.sort_by_key(|script| Reverse(script.ended));
+            let count = |count: usize, what: &str| match count {
+                0 => None,
+                1 => Some(format!("1 running {what}")),
+                many => Some(format!("{many} running {what}s")),
             };
-            body = body.child(head(&count, k).child(stop()));
+            let counts = [
+                count(prompts.len(), "prompt"),
+                count(running.len(), "script"),
+            ];
+            let counts: Vec<_> = counts.into_iter().flatten().collect();
+            let title = match counts.is_empty() {
+                true => "Nothing runs right now.".to_owned(),
+                false => counts.join(", "),
+            };
+            body = body.child(head(&title, k).child(stop()));
             for (ix, prompt) in prompts.iter().enumerate() {
                 let mut card = card(k)
                     .key(format!("shared-prompt-{ix}"))
@@ -87,15 +100,25 @@ pub(super) fn render(s: &AppState, k: &Kit) -> El {
                 }
                 body = body.child(card);
             }
+            if !scripts.is_empty() {
+                body = body.child(label("Scripts", k));
+            }
+            for script in running {
+                let cancel = SharedServerAction::CancelScript(script.id.clone());
+                let cancel = action("Cancel", cancel)
+                    .variant(ButtonVariant::GhostMuted)
+                    .help("Cancel this script and its prompts");
+                body = body.child(about_script(script, k).child(cancel.build(k)));
+            }
+            for script in ended.iter().take(SHOWN_ENDED) {
+                body = body.child(about_script(script, k));
+            }
+            if ended.len() > SHOWN_ENDED {
+                let more = ended.len() - SHOWN_ENDED;
+                body = body.child(note(&format!("{more} more have ended before."), k));
+            }
             if !agents.is_empty() {
-                body = body.child(
-                    text("Agent processes")
-                        .key("shared-agents-label")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted)
-                        .px(8.0)
-                        .pt(8.0),
-                );
+                body = body.child(label("Agent processes", k));
             }
             for agent in agents {
                 body = body.child(about_agent(s, agent, k));
@@ -125,51 +148,44 @@ fn head(title: &str, k: &Kit) -> El {
         .child(spacer())
 }
 
-fn note(note: &str, k: &Kit) -> El {
-    text(note.to_owned())
-        .key("shared-server-note")
-        .font(k.ty.small)
+fn label(label: &str, k: &Kit) -> El {
+    text(label.to_owned())
+        .key(format!("shared-label-{label}"))
+        .font(k.ty.small_medium)
         .color(k.c.text_muted)
-        .w_full()
         .px(8.0)
-        .wrap()
+        .pt(8.0)
 }
 
-fn card(k: &Kit) -> El {
-    row()
-        .w_full()
+fn small(content: String, k: &Kit) -> El {
+    text(content)
+        .font(k.ty.small)
+        .color(k.c.text_muted)
         .min_w(0.0)
-        .padding(8.0)
-        .center_y()
-        .gap(8.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
+        .truncate()
+}
+
+fn waits_for_an_answer(k: &Kit) -> El {
+    Badge::new("Waits for an answer")
+        .variant(BadgeVariant::Warning)
+        .build(k)
 }
 
 fn about_prompt(s: &AppState, prompt: &RunningPrompt, k: &Kit) -> El {
-    let small = |content: String| {
-        text(content)
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .min_w(0.0)
-            .truncate()
-    };
     let client = prompt.client.as_deref().unwrap_or("unknown client");
-    let since = duration(prompt.seconds);
+    let mut about = format!("for {client}, {}", duration(prompt.seconds));
+    if let Some(script) = &prompt.script {
+        about += &format!(", from {script}");
+    }
     let mut title = row()
         .w_full()
         .min_w(0.0)
         .center_y()
         .gap(6.0)
         .child(name(s, &prompt.agent, k))
-        .child(small(format!("for {client}, {since}")).shrink());
+        .child(small(about, k).shrink());
     if prompt.waits_for_answer {
-        title = title.child(
-            Badge::new("Waits for an answer")
-                .variant(BadgeVariant::Warning)
-                .build(k),
-        );
+        title = title.child(waits_for_an_answer(k));
     }
     let session = prompt.session.as_deref().unwrap_or("starting…");
     col()
@@ -177,15 +193,87 @@ fn about_prompt(s: &AppState, prompt: &RunningPrompt, k: &Kit) -> El {
         .min_w(0.0)
         .gap(2.0)
         .child(title)
-        .child(small(prompt.prompt.clone()).w_full())
+        .child(small(prompt.prompt.clone(), k).w_full())
+        .child(faint(format!("{} · {session}", folder(&prompt.cwd)), k))
+}
+
+fn faint(content: String, k: &Kit) -> El {
+    text(content)
+        .font(k.ty.mono)
+        .color(k.c.text_faint)
+        .w_full()
+        .min_w(0.0)
+        .truncate()
+}
+
+/// Without its button.
+fn about_script(script: &Script, k: &Kit) -> El {
+    let seconds = |from: DateTime<Local>, to: DateTime<Local>| {
+        (to - from).num_seconds().max(0).unsigned_abs()
+    };
+    let now = Local::now();
+    let how = match script.state {
+        ScriptState::Running => None,
+        ScriptState::Finished => Some("finished"),
+        ScriptState::Failed => Some("failed"),
+        ScriptState::Cancelled => Some("cancelled"),
+    };
+    let time = match (how, script.ended) {
+        (Some(how), Some(ended)) => {
+            let ran = duration(seconds(script.since, ended));
+            format!("{how} {} after {ran}", ago(seconds(ended, now)))
+        }
+        _ => duration(seconds(script.since, now)),
+    };
+    let client = script.client.as_deref().unwrap_or("unknown client");
+    let mut title = row().w_full().min_w(0.0).center_y().gap(6.0);
+    title = title
         .child(
-            text(format!("{} · {session}", folder(&prompt.cwd)))
-                .font(k.ty.mono)
-                .color(k.c.text_faint)
+            text(script.id.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(small(format!("for {client}, {time}"), k).shrink());
+    if !script.open_questions.is_empty() {
+        title = title.child(waits_for_an_answer(k));
+    }
+    let mut about = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(title)
+        .child(faint(script.code.clone(), k).color(k.c.text_muted));
+    for question in &script.open_questions {
+        about = about.child(
+            text(question.clone())
+                .font(k.ty.small)
+                .color(k.c.text_base)
                 .w_full()
                 .min_w(0.0)
-                .truncate(),
-        )
+                .max_lines(3),
+        );
+    }
+    if !script.waits_for.is_empty() {
+        let waits_for = format!("Waits for: {}", script.waits_for.join(", "));
+        about = about.child(small(waits_for, k).w_full());
+    }
+    if let Some(line) = &script.last_log {
+        about = about.child(small(format!("Log: {line}"), k).w_full());
+    }
+    if let Some(error) = &script.error {
+        about = about.child(
+            text(error.clone())
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .w_full()
+                .min_w(0.0)
+                .max_lines(3),
+        );
+    }
+    if let Some(cwd) = &script.cwd {
+        about = about.child(faint(folder(cwd), k));
+    }
+    card(k).key(format!("shared-{}", script.id)).child(about)
 }
 
 fn about_agent(s: &AppState, agent: &RunningAgent, k: &Kit) -> El {
@@ -200,18 +288,8 @@ fn about_agent(s: &AppState, agent: &RunningAgent, k: &Kit) -> El {
         .child(text(state).font(k.ty.small).color(k.c.text_muted))
 }
 
-fn duration(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format_duration(seconds * 1000)
-    }
-}
-
-/// The agent's name in the app, if it still has it.
 fn name(s: &AppState, id: &str, k: &Kit) -> El {
-    let profile = s.agent_profiles.find(id);
-    text(profile.map_or_else(|| id.to_owned(), |profile| profile.name.clone()))
+    text(agent_name(s, id))
         .font(k.ty.small_medium)
         .color(k.c.text_base)
         .shrink()

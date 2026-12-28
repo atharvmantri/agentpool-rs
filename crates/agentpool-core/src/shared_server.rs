@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -67,6 +68,9 @@ pub struct Overview {
     pub prompts: Vec<RunningPrompt>,
     /// The agents that have a process.
     pub agents: Vec<RunningAgent>,
+    /// Oldest first, also those that ended in the last day.
+    #[serde(default)]
+    pub scripts: Vec<Script>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -83,6 +87,38 @@ pub struct RunningPrompt {
     pub waits_for_answer: bool,
     /// Its first words.
     pub prompt: String,
+    /// The script that has asked it.
+    pub script: Option<String>,
+}
+
+/// A program of the tool `run_script`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Script {
+    pub id: String,
+    pub state: ScriptState,
+    pub client: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub since: DateTime<Local>,
+    pub ended: Option<DateTime<Local>>,
+    /// Its first words.
+    pub code: String,
+    #[serde(default)]
+    pub waits_for: Vec<String>,
+    /// Of its agents, which nobody has answered yet.
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    /// The last line of its log.
+    pub last_log: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScriptState {
+    Running,
+    Finished,
+    Failed,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -181,6 +217,12 @@ impl SharedServer {
     pub fn cancel(&self, agent: &str, session: &str) -> Result<()> {
         let prompt = json!({ "agent": agent, "session": session });
         self.call("cancel_prompt", prompt).map(drop)
+    }
+
+    /// Cancel a script, and with it its prompts.
+    pub fn cancel_script(&self, script: &str) -> Result<()> {
+        self.call("cancel_prompt", json!({ "script": script }))
+            .map(drop)
     }
 
     /// Call one of the server's MCP tools and return the text it answers.

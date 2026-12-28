@@ -40,7 +40,10 @@ use mcp_registry::{ListServersParams, McpRegistryClient, ServerResponse};
 use rune::Waker;
 
 use crate::speech::MicRecorder;
-use crate::state::{SharedServerAction, SharedServerView, act, look};
+use crate::state::{
+    HookAction, HooksView, SharedServerAction, SharedServerView, act, act_on_hook, look,
+    look_at_hooks,
+};
 
 /// Outcome of a completed voice dictation / audio clip recording.
 pub enum SpeechOutcome {
@@ -48,7 +51,8 @@ pub enum SpeechOutcome {
     AudioClip(PathBuf),
 }
 
-const SHARED_SERVER_REFRESH: Duration = Duration::from_secs(2);
+/// How often an open tab of the agents dialog looks at what it shows.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// Maximum number of queued ACP events coalesced into a single Rune frame wake.
 const MAX_EVENT_BATCH: usize = 64;
@@ -78,6 +82,9 @@ pub enum UiInboxEvent {
     SharedServerSeen(SharedServerView),
     /// What came of an action, and the server after it.
     SharedServerActed(Result<(), String>, SharedServerView),
+    HooksSeen(HooksView),
+    /// What came of a change, and the hooks after it.
+    HookChanged(Result<(), String>, HooksView),
     GitChangesLoaded {
         cwd: PathBuf,
         snapshot: GitChangesSnapshot,
@@ -356,30 +363,49 @@ impl WorkerRuntime {
 
     /// Look at the shared server for the profile file `agents` until `watch` is dropped.
     pub fn watch_shared_server(&self, agents: PathBuf, watch: Weak<()>) {
+        self.watch(watch, move || UiInboxEvent::SharedServerSeen(look(&agents)));
+    }
+
+    pub fn act_on_shared_server(&self, agents: PathBuf, action: SharedServerAction) {
+        self.unblock(move || UiInboxEvent::SharedServerActed(act(&agents, action), look(&agents)));
+    }
+
+    /// Look at the hooks of `file` until `watch` is dropped.
+    pub fn watch_hooks(&self, file: PathBuf, watch: Weak<()>) {
+        self.watch(watch, move || UiInboxEvent::HooksSeen(look_at_hooks(&file)));
+    }
+
+    pub fn act_on_hook(&self, file: PathBuf, action: HookAction) {
+        self.unblock(move || {
+            UiInboxEvent::HookChanged(act_on_hook(&file, action), look_at_hooks(&file))
+        });
+    }
+
+    /// Send what `look` finds, again and again until `watch` is dropped.
+    fn watch(&self, watch: Weak<()>, look: impl Fn() -> UiInboxEvent + Send + Sync + 'static) {
         let inbox_tx = self.inbox_tx.clone();
         let waker = self.waker.clone();
+        let look = Arc::new(look);
         self.executor
             .spawn(async move {
                 while watch.strong_count() > 0 {
-                    let agents = agents.clone();
-                    let seen = smol::unblock(move || look(&agents)).await;
-                    let event = UiInboxEvent::SharedServerSeen(seen);
-                    Self::send_and_wake(&inbox_tx, &waker, event).await;
-                    smol::Timer::after(SHARED_SERVER_REFRESH).await;
+                    let look = look.clone();
+                    let seen = smol::unblock(move || look()).await;
+                    Self::send_and_wake(&inbox_tx, &waker, seen).await;
+                    smol::Timer::after(LOOK_AGAIN).await;
                 }
             })
             .detach();
     }
 
-    pub fn act_on_shared_server(&self, agents: PathBuf, action: SharedServerAction) {
+    /// Do `work`, which may block, and send what came of it.
+    fn unblock(&self, work: impl FnOnce() -> UiInboxEvent + Send + 'static) {
         let inbox_tx = self.inbox_tx.clone();
         let waker = self.waker.clone();
         self.executor
             .spawn(async move {
-                let (result, view) =
-                    smol::unblock(move || (act(&agents, action), look(&agents))).await;
-                let event = UiInboxEvent::SharedServerActed(result, view);
-                Self::send_and_wake(&inbox_tx, &waker, event).await;
+                let done = smol::unblock(work).await;
+                Self::send_and_wake(&inbox_tx, &waker, done).await;
             })
             .detach();
     }
