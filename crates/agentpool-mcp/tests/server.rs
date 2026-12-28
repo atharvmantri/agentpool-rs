@@ -266,6 +266,22 @@ fn models_are_described_with_what_the_catalog_knows() {
 }
 
 #[test]
+fn files_are_attached_as_the_agent_takes_them() {
+    let mut client = Client::with_tasks();
+    let folder = client.folder.path().to_owned();
+    for name in ["a.png", "b.wav", "c.mp4"] {
+        std::fs::write(folder.join(name), "x").unwrap();
+    }
+    // One absolute, the others in the folder the agent works in.
+    let files = json!({ "files": [folder.join("a.png"), "b.wav", "c.mp4"] });
+    let sent = "image image/png, resource_link audio/wav, resource_link video/mp4";
+    assert_eq!(client.finish("files", files).0, sent);
+
+    let missing = client.finish("files", json!({ "files": ["d.png"] })).0;
+    assert!(missing.contains("d.png"), "{missing}");
+}
+
+#[test]
 fn a_session_keeps_its_context_and_options() {
     let mut client = Client::with_tasks();
     let options = json!({ "options": { "mode": "read-only", "model": "large" } });

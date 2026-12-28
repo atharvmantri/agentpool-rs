@@ -2,7 +2,7 @@
 //!
 //! The prompt says what it does: `permission` asks for one, `hang` waits to be cancelled,
 //! `fail` ends with an error, `short` is over before it was told that it runs, `form` asks
-//! something that belongs to no session, anything else is echoed with the session's options.
+//! something that belongs to no session, `files` tells what is attached, anything else is echoed with the session's options.
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
@@ -207,6 +207,18 @@ fn main() {
                             "error": { "code": -32603, "message": "out of quota" },
                         }),
                     ),
+                    "files" => {
+                        let blocks = params["prompt"].as_array().unwrap().iter().skip(1);
+                        let kinds: Vec<_> = blocks
+                            .map(|block| {
+                                let kind = block["type"].as_str().unwrap();
+                                let mime = block["mimeType"].as_str().unwrap_or_default();
+                                format!("{kind} {mime}")
+                            })
+                            .collect();
+                        say(&session, prompt, &kinds.join(", "));
+                        idle(&session, "end_turn");
+                    }
                     "hang" => hanging = Some(session),
                     _ => {
                         let about =

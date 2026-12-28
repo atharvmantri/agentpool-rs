@@ -13,6 +13,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 
 - **In the background.** For clients with MCP tasks (Claude Code 2.1.304 or later) `ask_agent`
   returns at once, and the client gets the answer when it is there. Other clients wait for it.
+- **Files.** `files` attaches images, audio and short texts as the agent accepts them (up to 10 MB,
+  20 MB and 256 KB), and everything else as a link, which a remote agent can't open.
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
@@ -67,7 +69,8 @@ still running then ends too.
 - On MCP 2026-07-28, only clients with tasks can be asked. Without them the agent's permission
   requests are refused.
 - An agent's `accepts` is what it says of itself. A model's is what the model can do: the agent may
-  still not pass it on, and ACP has no content type for video. `ask_agent` only sends text so far.
+  still not pass it on, and ACP has no content type for video. A video is
+  attached as a link to the file.
 - Agents say little about their models. The rest comes from [models.dev](https://models.dev), asked
   for at most once a day (without a network it is missing), and is not known for every model. Its
   prices are those of the API, not of a subscription.

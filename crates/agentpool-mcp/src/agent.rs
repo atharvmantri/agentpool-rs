@@ -40,6 +40,7 @@ pub trait User: Sync {
 /// One prompt for an agent.
 pub struct Prompt {
     pub text: String,
+    pub files: Vec<PathBuf>,
     pub cwd: PathBuf,
     /// Go on with this session instead of a new one.
     pub session: Option<String>,
@@ -338,7 +339,7 @@ impl Agent {
             }
             state
                 .conn
-                .prompt(Some(session.clone()), prompt.text, Vec::new(), Vec::new());
+                .prompt(Some(session.clone()), prompt.text, prompt.files, Vec::new());
             before
         };
 

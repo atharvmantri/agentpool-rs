@@ -105,6 +105,11 @@ struct AskAgent {
     prompt: String,
     /// The folder the agent works in, as an absolute path.
     cwd: PathBuf,
+    /// Files to attach, as absolute paths or relative to `cwd`. Images, audio and short texts go
+    /// into the prompt itself if the agent accepts them (`agent_info`), others as a link to the
+    /// file, which the agent can open.
+    #[serde(default)]
+    files: Vec<PathBuf>,
     /// The session of an earlier answer of this agent, to go on in the same context.
     session: Option<String>,
     /// Session options to set first, e.g. {"model": "...", "mode": "..."}: IDs and values as in
@@ -263,9 +268,18 @@ impl Agents {
         if !remote && !request.cwd.is_dir() {
             bail!("`cwd` is no folder: {}", request.cwd.display());
         }
+        let mut files = request.files;
+        for file in &mut files {
+            // An absolute path stays as it is.
+            *file = request.cwd.join(&*file);
+            if !file.is_file() {
+                bail!("There is no file `{}` to attach.", file.display());
+            }
+        }
         let agent = self.running(profile, &request.cwd).await?;
         let prompt = Prompt {
             text: request.prompt,
+            files,
             cwd: request.cwd,
             session: request.session,
             options: request.options,

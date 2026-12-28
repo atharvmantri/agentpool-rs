@@ -133,7 +133,10 @@ pub fn guess_mime_type(path: &Path) -> &'static str {
         Some("ogg") => "audio/ogg",
         Some("flac") => "audio/flac",
         Some("m4a") => "audio/mp4",
-        Some("webm") => "audio/webm",
+        Some("webm") => "video/webm",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
         _ => "application/octet-stream",
     }
 }
