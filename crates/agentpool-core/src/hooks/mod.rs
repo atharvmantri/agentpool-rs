@@ -8,6 +8,7 @@
 //! What a hook gets can have secrets: neither the logs nor [`runs`] have any of it.
 
 mod jq;
+mod recent;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use serde_json::Value;
 use crate::persistence::write_json_pretty_atomic;
 use crate::process;
 use jq::{Filter, Input, on_big_stack};
+pub use recent::Recent;
 
 /// In the folder of `agents.json`.
 pub const FILE_NAME: &str = "hooks.json";
@@ -33,6 +35,8 @@ const FILTER_LIMIT: Duration = Duration::from_secs(2);
 /// After so many messages that a filter took too long for, it is not asked again: each of them had to
 /// wait.
 const TOO_LONG: u32 = 3;
+/// For all messages that a filter is tried on.
+const TRIAL_LIMIT: Duration = Duration::from_secs(20);
 /// Of a command's output, which can have a whole message in it.
 const MAX_OUTPUT: usize = 32 << 20;
 /// How many of the last runs of each hook are kept.
@@ -305,6 +309,73 @@ pub async fn first_match(
 
 fn fires(output: &Value) -> bool {
     !matches!(output, Value::Null | Value::Bool(false))
+}
+
+/// What a hook would do with a message.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trial {
+    DoesNotFire,
+    Fires {
+        #[serde(rename = "match")]
+        matched: Value,
+        /// What `set` makes of the message.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set_error: Option<String>,
+    },
+    /// The filter failed, which is the same as not to fire.
+    Error(String),
+}
+
+/// See what the filters `when` and `set` do with each of `inputs`, without running anything.
+///
+/// # Errors
+/// If one of them is no filter.
+pub async fn try_filters(
+    when: String,
+    set: Option<String>,
+    inputs: Vec<Value>,
+) -> Result<Vec<Trial>, String> {
+    let config = HookConfig {
+        id: "try".into(),
+        when,
+        run: Some(String::new()),
+        set,
+        ..HookConfig::default()
+    };
+    let trials = on_big_stack(move || {
+        let hook = Hook::new(config, Path::new(""))?;
+        let until = Instant::now() + TRIAL_LIMIT;
+        let limit = || {
+            let left = until.saturating_duration_since(Instant::now());
+            left.min(FILTER_LIMIT)
+        };
+        let trial = |mut input: Value| match hook.when.first(&Input::new(&input), limit()) {
+            Err(error) => Trial::Error(error),
+            Ok(output) => match output.filter(fires) {
+                None => Trial::DoesNotFire,
+                Some(matched) => {
+                    input["match"] = matched.clone();
+                    let set = hook.set.as_ref();
+                    let set = set.map(|set| set.first(&Input::new(&input), limit()));
+                    let (message, set_error) = match set {
+                        None => (None, None),
+                        Some(Ok(message)) => (message, None),
+                        Some(Err(error)) => (None, Some(error)),
+                    };
+                    Trial::Fires {
+                        matched,
+                        message,
+                        set_error,
+                    }
+                }
+            },
+        };
+        Ok(inputs.into_iter().map(trial).collect())
+    });
+    trials.await.unwrap_or_else(|| Err("jq failed".into()))
 }
 
 /// The hooks of a file, read again when it has changed.

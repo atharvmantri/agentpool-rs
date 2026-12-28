@@ -25,7 +25,7 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::{Value, json};
 
 use super::between::{Side, between};
-use crate::hooks::{Answer, Hook, HookFile, first_match};
+use crate::hooks::{Answer, Hook, HookFile, Recent, first_match};
 use crate::services::agent::messages::HookSetup;
 use state::State;
 
@@ -185,6 +185,7 @@ enum Done {
 
 struct Relay {
     hooks: HookFile,
+    recent: Option<Recent>,
     state: State,
     lanes: HashMap<Lane, Busy>,
     /// What waits behind the command that runs.
@@ -201,6 +202,7 @@ impl Relay {
         let agent = json!({ "id": setup.agent_id, "name": setup.agent_name });
         Self {
             hooks: HookFile::new(setup.file),
+            recent: setup.recent,
             state: State::new(agent),
             lanes: HashMap::new(),
             asides: HashMap::new(),
@@ -221,9 +223,11 @@ impl Relay {
     fn message(&mut self, from: Side, message: RawJsonRpcMessage) {
         let hooks = Arc::clone(self.hooks.hooks());
         let about = self.state.about(from, &message);
-        let input = self
-            .state
-            .arrived(from, &message, &about, !hooks.is_empty());
+        let is_wanted = !hooks.is_empty() || self.recent.is_some();
+        let input = self.state.arrived(from, &message, &about, is_wanted);
+        if let (Some(recent), Some(input)) = (&self.recent, &input) {
+            recent.add(input, chunk_of(input));
+        }
         let session = about.session.as_deref();
         let turn = session.and_then(|session| self.state.turn_of(session, &message));
         let mut item = Item {
@@ -527,6 +531,15 @@ impl Relay {
 
 fn frame(to: Side, message: RawJsonRpcMessage) -> (Side, TransportFrame) {
     (to, TransportFrame::Single(message))
+}
+
+/// What the message in `input` is one of many chunks of.
+fn chunk_of(input: &Value) -> Option<String> {
+    let update = &input["message"]["params"]["update"];
+    let kind = update["sessionUpdate"].as_str()?;
+    let ids = [&update["messageId"], &update["toolCallId"]];
+    kind.ends_with("_chunk")
+        .then(|| format!("{kind} {} {}", ids[0], ids[1]))
 }
 
 /// Where the hooks are with a message.

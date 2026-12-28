@@ -134,6 +134,8 @@ pub struct HookSetup {
     pub agent_id: Option<String>,
     /// Without: the command.
     pub agent_name: Option<String>,
+    /// Where the last messages are kept, to try filters on.
+    pub recent: Option<crate::hooks::Recent>,
 }
 
 impl HookSetup {
@@ -143,6 +145,7 @@ impl HookSetup {
             file: agents.with_file_name(crate::hooks::FILE_NAME),
             agent_id: profile.map(|profile| profile.id.clone()),
             agent_name: profile.map(|profile| profile.name.clone()),
+            recent: None,
         }
     }
 

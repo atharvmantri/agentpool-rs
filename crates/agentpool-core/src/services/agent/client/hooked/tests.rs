@@ -23,16 +23,23 @@ fn setup(folder: &Path) -> HookSetup {
         file: folder.join("hooks.json"),
         agent_id: Some("codex".into()),
         agent_name: Some("Codex".into()),
+        recent: None,
     }
 }
 
 impl Wire {
     /// With these hooks and the open sessions `a` and `b`, in the folder of the hooks.
     async fn new(hooks: Value) -> Self {
+        Self::with(hooks, None).await
+    }
+
+    async fn with(hooks: Value, recent: Option<Recent>) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let (client, outside) = Channel::duplex();
         let (agent, inside) = Channel::duplex();
-        let relay = Relay::new(setup(folder.path()));
+        let mut setup = setup(folder.path());
+        setup.recent = recent;
+        let relay = Relay::new(setup);
         let mut wire = Self {
             client,
             agent,
@@ -683,4 +690,84 @@ fn what_runs_ends_with_the_connection() {
         wait_for_end(shell);
         wait_for_end(child);
     });
+}
+
+#[test]
+fn the_last_messages_are_kept() {
+    smol::block_on(async {
+        let recent = Recent::default();
+        let mut wire = Wire::with(json!([]), Some(recent.clone())).await;
+        wire.prompt(3, "a", "hi");
+        wire.at_agent().await;
+        for text in ["1", "2", "3"] {
+            wire.say("a", text);
+            wire.say("b", text);
+        }
+        wire.state("a", "idle");
+        for _ in 0..7 {
+            wire.at_client().await;
+        }
+        let of_a = recent.messages(Some("a"));
+        // The session itself, the prompt, the last chunk and the end
+        assert_eq!(of_a.len(), 4);
+        assert_eq!(of_a[1]["message"]["method"], "session/prompt");
+        assert_eq!(
+            of_a[2]["message"]["params"]["update"]["content"]["text"],
+            "3"
+        );
+        assert_eq!(of_a[3]["text"], "123");
+        // Also the two requests for sessions
+        assert_eq!(recent.messages(None).len(), 8);
+    });
+}
+
+/// What the hooks cost for each chunk of a text: `cargo test -p agentpool-core cost_of -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "only measures"]
+fn cost_of_a_chunk() {
+    const CHUNKS: u32 = 10_000;
+    let hook = |id: usize| {
+        let command = "(.tool.rawInput.command | tostring | test(\"rm -rf\"))";
+        let when = format!("{PERMISSION} and {command}");
+        json!({ "id": format!("h{id}"), "when": when, "run": "true", "wait": true })
+    };
+    let hooks = |count: usize| Value::Array((0..count).map(hook).collect());
+    for (name, hooks, recent) in [
+        ("only passed on", Value::Null, None),
+        ("no hooks", hooks(0), None),
+        ("last messages kept", hooks(0), Some(Recent::default())),
+        ("1 hook", hooks(1), None),
+        ("10 hooks", hooks(10), None),
+    ] {
+        smol::block_on(async {
+            let is_plain = hooks.is_null();
+            let mut wire = Wire::with(hooks, recent).await;
+            if is_plain {
+                // What the test itself takes
+                let (client, outside) = Channel::duplex();
+                let (agent, mut inside) = Channel::duplex();
+                (wire.client, wire.agent) = (client, agent);
+                wire.connection = smol::spawn(async move {
+                    while let Some(frame) = inside.rx.next().await {
+                        let _ = outside.tx.unbounded_send(frame);
+                    }
+                });
+            }
+            // One at a time is how they come, all at once is the most there can be
+            for at_once in [1, CHUNKS] {
+                let start = Instant::now();
+                for _ in 0..CHUNKS / at_once {
+                    for _ in 0..at_once {
+                        wire.say("a", "a few words ");
+                    }
+                    for _ in 0..at_once {
+                        wire.at_client().await;
+                    }
+                }
+                let each = start.elapsed() / CHUNKS;
+                println!("{name}, {at_once} at once: {each:?} for each");
+            }
+        });
+    }
 }
