@@ -466,11 +466,40 @@ fn long_lists_come_in_pages_and_can_be_searched() {
     );
     assert!(last.get("next_page").is_none() && last.get("initialize").is_none());
 
+    // Past the end, which is not an agent without options.
+    let past = info(json!({ "agent": "fake", "page": 4 }));
+    assert_eq!((&past["options"], &past["pages"]), (&json!([]), &json!(3)));
+
+    // An option says how many values it has without the search, also when none is left.
     let found = info(json!({ "search": "Number 12" }));
-    let values = found["options"][0]["values"].as_array().unwrap();
+    assert_eq!(
+        found["options"][0],
+        json!({ "id": "model", "default": "small", "values": [], "of": 2 })
+    );
+    let voice = &found["options"][2];
+    let values = voice["values"].as_array().unwrap();
     let values: Vec<_> = values.iter().map(|found| &found["value"]).collect();
     assert_eq!(values, ["voice-12", "voice-112", "voice-120"]);
-    assert_eq!(info(json!({ "search": "nothing" }))["options"], json!([]));
+    assert_eq!(voice["of"], 120);
+    let nothing = info(json!({ "agent": "fake", "search": "nothing" }));
+    let left: Vec<_> = nothing["options"].as_array().unwrap().iter().collect();
+    let left: Vec<_> = left.iter().map(|o| (&o["values"], &o["of"])).collect();
+    let none = json!([]);
+    assert_eq!(
+        left,
+        [(&none, &json!(2)), (&none, &json!(2)), (&none, &json!(120))]
+    );
+
+    // Among all agents, those where nothing is found are only named.
+    let (text, _) = texts(&client.call("agent_info", json!({ "search": "Number 12" })));
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let listed: Vec<_> = list["agents"].as_array().unwrap().iter().collect();
+    let listed: Vec<_> = listed.iter().map(|agent| &agent["id"]).collect();
+    let named = list["no_match"].as_array().unwrap();
+    // One that does not answer is still listed with its error.
+    assert!(listed.contains(&&json!("fake")) && listed.contains(&&json!("broken")));
+    assert!(named.contains(&json!("v1")) && !named.contains(&json!("fake")));
+    assert!(named.iter().all(|id| !listed.contains(&id)), "{list}");
 }
 
 #[test]

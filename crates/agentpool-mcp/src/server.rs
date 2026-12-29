@@ -80,11 +80,13 @@ pub struct AgentInfo {
     /// capabilities and extensions (`_meta`).
     agent: Option<String>,
     /// Only the option values that have all these words in their ID, name, description or the
-    /// content they accept, e.g. "deepseek free" or "gemini video". Also without `agent`, to see
-    /// who has a model. Up to 10 models of an agent are shown with all their scores, not only the
-    /// main ones.
+    /// content they accept, e.g. "deepseek free" or "gemini video". Each option says `of` how many
+    /// values these are, also when none is left. Also without `agent`, to see who has a model:
+    /// agents where nothing is found are only named, as `no_match`. Up to 10 models of an agent are
+    /// shown with all their scores, not only the main ones.
     search: Option<String>,
-    /// Long lists come in pages, from 1. An agent with more values says its `next_page`.
+    /// Long lists come in pages, from 1. An agent with more values says its `next_page`, one asked
+    /// past its last page how many `pages` it has.
     page: Option<usize>,
     /// Instead of the above: a short list of the best models of all agents, as `ask_agent` would
     /// pick them.
@@ -519,11 +521,22 @@ impl Agents {
         };
         // A search or a further page shows no quota.
         let asked = self.offers(profiles, cwd, selection.is_all()).await?;
-        let agents: Vec<Value> = asked
+        // A search over all agents only names those where it finds nothing.
+        let named = only.is_none() && !selection.words.is_empty() && selection.page == 0;
+        let nothing = |a: &Asked| {
+            let options = a.offer.as_ref().map(|offer| offer.options.iter());
+            named && options.is_ok_and(|mut options| options.all(|o| matching(o, &selection) == 0))
+        };
+        let (no_match, found): (Vec<&Asked>, Vec<&Asked>) = asked.iter().partition(|a| nothing(a));
+        let agents: Vec<Value> = found
             .iter()
             .map(|a| describe_agent(a, &selection))
             .collect();
         let mut list = json!({ "agents": agents });
+        if !no_match.is_empty() {
+            let ids: Vec<&str> = no_match.iter().map(|a| a.profile.id.as_str()).collect();
+            list["no_match"] = json!(ids);
+        }
         if !off.is_empty() {
             list["turned_off"] = json!(off);
         }
@@ -991,6 +1004,11 @@ fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
             if options.iter().any(|o| o.get("more_values").is_some()) {
                 entry["next_page"] = json!(selection.page + 2);
             }
+            if options.is_empty() && selection.page > 0 {
+                // Asked past the end, which must not look like an agent without options.
+                let longest = offer.options.iter().map(|o| matching(o, selection)).max();
+                entry["pages"] = json!(longest.unwrap_or(0).div_ceil(PAGE_SIZE).max(1));
+            }
             entry["options"] = json!(options);
             if let Some(quota) = offer.quota.as_ref().filter(|_| selection.is_all()) {
                 entry["quota"] = quota.iter().map(describe_quota).collect();
@@ -1016,6 +1034,16 @@ fn accepts(prompt: &PromptCapabilitiesInfo) -> Value {
         .filter(|(_, taken)| *taken)
         .map(|(kind, _)| *kind)
         .collect()
+}
+
+/// How many values of `option` the search leaves.
+fn matching(option: &ConfigOptionUi, selection: &Selection) -> usize {
+    let ConfigOptionKindUi::Select { options, .. } = &option.kind else {
+        return 0;
+    };
+    let found = options.iter();
+    let found = found.filter(|o| selection.has(o, selection.model(option, o)));
+    found.count()
 }
 
 fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
@@ -1053,13 +1081,18 @@ fn describe(option: &ConfigOptionUi, selection: &Selection) -> Option<Value> {
                     describe_choice(choice, *model, abilities, selection.detailed)
                 })
                 .collect();
-            if page.is_empty() && !selection.is_all() {
+            // A further page has only the lists that go on.
+            if page.is_empty() && selection.page > 0 {
                 return None;
             }
             let more = found.len().saturating_sub(start + page.len());
             entry["values"] = json!(page);
             if more > 0 {
                 entry["more_values"] = json!(more);
+            }
+            if !selection.words.is_empty() {
+                // So that a search that finds nothing does not look like an option without values.
+                entry["of"] = json!(options.len());
             }
         }
     }
