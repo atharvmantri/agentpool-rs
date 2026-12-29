@@ -13,7 +13,7 @@ repository = "https://github.com/phil65/agentpool-rs"
 readme = "README.md"
 keywords = ["acp", "ai", "agent", "rune", "chat"]
 categories = ["gui", "development-tools"]
-exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md", "crates/"]
+exclude = [".github/", "scripts/", "docs/", "target/", "assets/screenshots/", "AGENTS.md", "crates/", "packaging/"]
 
 [dependencies]
 agentpool-core = { path = "crates/agentpool-core", version = "0.10.0" }
@@ -40,6 +40,41 @@ mimalloc = { version = "3.7", default-features = false }
 [[example]]
 name = "app_fake_agent"
 path = "crates/agentpool-mcp/examples/fake_agent.rs"
+
+# Linux packages of the release (`release.yml`): `cargo deb` and `cargo generate-rpm` pack the built binary.
+# Only libasound is linked; the other libraries are opened at runtime, so they are listed by hand.
+[package.metadata.deb]
+maintainer = "Philipp Temminghoff <philipptemminghoff@googlemail.com>"
+section = "devel"
+depends = "$auto, libfontconfig1, libvulkan1, libwayland-client0, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0"
+recommends = "mesa-vulkan-drivers"
+suggests = "agentpool-mcp"
+extended-description = "Desktop chat client for coding agents that speak the Agent Client Protocol (ACP v2, v1 through an adapter): several agents and sessions side by side, with the ACP and MCP registries built in."
+assets = [
+    ["target/release/agentpool-rs", "usr/bin/", "755"],
+    ["packaging/linux/agentpool-rs.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/agentpool-rs.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["README.md", "usr/share/doc/agentpool-rs/", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/agentpool-rs", dest = "/usr/bin/agentpool-rs", mode = "755" },
+    { source = "packaging/linux/agentpool-rs.desktop", dest = "/usr/share/applications/agentpool-rs.desktop", mode = "644" },
+    { source = "packaging/linux/agentpool-rs.svg", dest = "/usr/share/icons/hicolor/scalable/apps/agentpool-rs.svg", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/agentpool-rs/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/agentpool-rs/README.md", mode = "644", doc = true },
+]
+
+# By library name, not package name: these hold on Fedora and openSUSE alike.
+[package.metadata.generate-rpm.requires]
+"libfontconfig.so.1()(64bit)" = "*"
+"libvulkan.so.1()(64bit)" = "*"
+"libwayland-client.so.0()(64bit)" = "*"
+"libX11.so.6()(64bit)" = "*"
+"libxcb.so.1()(64bit)" = "*"
+"libxkbcommon.so.0()(64bit)" = "*"
+"libxkbcommon-x11.so.0()(64bit)" = "*"
 
 [profile.dev]
 debug = "line-tables-only"

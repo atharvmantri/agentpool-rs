@@ -184,8 +184,9 @@ The uncommitted changes in /home/me/project were not in it.
 ## Install
 
 Take `agentpool-mcp` for your system from the
-[latest release](https://github.com/phil65/agentpool-rs/releases/latest) and put it on your `PATH`, or
-build it:
+[latest release](https://github.com/phil65/agentpool-rs/releases/latest) and put it on your `PATH`
+(on Linux there is also `agentpool-mcp_*_amd64.deb` and `agentpool-mcp-*.x86_64.rpm`, in releases
+after 0.10.0), or build it:
 
 ```bash
 cargo install --git https://github.com/phil65/agentpool-rs agentpool-mcp

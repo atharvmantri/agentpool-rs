@@ -10,6 +10,10 @@ on:
         description: "Release tag to build (e.g. v0.2.0)"
         required: true
         type: string
+      publish:
+        description: "Create the GitHub release (off: a trial run, the files stay workflow artifacts)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -83,8 +87,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Not `ubuntu-latest`: the binary needs the glibc it was built with or a newer one. 24.04 has
+          # 2.39 (Debian 13, Ubuntu 24.04, Fedora 40 and later); built on 26.04 the app wanted 2.43.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-24.04
             archive: tar.gz
             bin: agentpool-rs
           - target: aarch64-apple-darwin
@@ -147,6 +153,35 @@ jobs:
           cp "target/${{ matrix.target }}/release/agentpool-mcp" LICENSE crates/agentpool-mcp/README.md "dist/${MCP}/"
           tar -C dist -czf "dist/${MCP}.tar.gz" "${MCP}"
 
+      - name: Install cargo-deb and cargo-generate-rpm
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      # After the archives: their binaries keep the symbols, the packages get stripped ones.
+      # What goes into a package: `[package.metadata.deb]` / `[package.metadata.generate-rpm]`.
+      - name: Build Linux packages (deb, rpm)
+        if: runner.os == 'Linux'
+        run: |
+          T="${{ matrix.target }}"
+          strip "target/$T/release/agentpool-rs" "target/$T/release/agentpool-mcp"
+          for pkg in agentpool-rs agentpool-mcp; do
+            cargo deb -p "$pkg" --no-build --no-strip --target "$T" --output dist/
+          done
+          cargo generate-rpm --target "$T" -o dist/
+          cargo generate-rpm -p crates/agentpool-mcp --target "$T" -o dist/
+          ls -l dist/*.deb dist/*.rpm
+
+      # The app itself is not started: it has no flag that ends without a window.
+      - name: Install the deb packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          agentpool-mcp --version
+          test -x /usr/bin/agentpool-rs
+          ! ldd /usr/bin/agentpool-rs | grep "not found"
+
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
@@ -170,10 +205,13 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.deb
+            dist/*.rpm
 
   github-release:
     name: Publish GitHub Release
     needs: [verify, build]
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
     steps:
       - name: Download build artifacts
@@ -185,7 +223,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          sha256sum *.tar.gz *.zip *.deb *.rpm > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -197,8 +235,11 @@ jobs:
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
+            artifacts/*.deb
+            artifacts/*.rpm
             artifacts/SHA256SUMS.txt
 
 # Note: `agentpool-rs` currently depends on `rune*` via git revisions and is distributed as
-# prebuilt GitHub Release binaries above, as is `agentpool-mcp` (always with the app's version).
+# prebuilt GitHub Release binaries above (archives, and deb / rpm packages for Linux), as is `agentpool-mcp`
+# (always with the app's version).
 # Standalone library crates (`mcp-registry`, `model-scores`, `models-dev`, `excalidraw-core`, `agentpool-core`) are published independently via `publish-crates.yml`.

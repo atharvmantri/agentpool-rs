@@ -29,5 +29,23 @@ smol = "2.0.2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracestore = { version = "0.4.0", features = ["jq"] }
 
+# Linux packages of the release (`release.yml`), see the root `Cargo.toml`.
+[package.metadata.deb]
+maintainer = "Philipp Temminghoff <philipptemminghoff@googlemail.com>"
+section = "devel"
+depends = "$auto"
+extended-description = "MCP server (stdio, or one shared `serve` process) with which one coding agent asks others over the Agent Client Protocol: reviews, second opinions, pieces of work, as background tasks."
+assets = [
+    ["target/release/agentpool-mcp", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/agentpool-mcp/", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/agentpool-mcp", dest = "/usr/bin/agentpool-mcp", mode = "755" },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/agentpool-mcp/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/agentpool-mcp/README.md", mode = "644", doc = true },
+]
+
 [dev-dependencies]
 tempfile = "3"

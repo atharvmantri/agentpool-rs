@@ -54,6 +54,9 @@ fn main() {
     init_logging();
     rune::text::set_pretty_wrap(true);
     rune::text::prewarm_system_fonts();
+    // The windows' id on Linux (Wayland `app_id`, X11 `WM_CLASS`): by it a desktop finds
+    // `agentpool-rs.desktop` of the deb / rpm, and so the icon (`packaging/linux/`).
+    rune::set_app_id("agentpool-rs");
     rune::App::new(AppSpec::<AppState> {
         scenes: demo::SCENES,
         fonts: app_fonts(),

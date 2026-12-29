@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=AgentPool
+GenericName=AI Agent Chat Client
+Comment=Chat with coding agents over the Agent Client Protocol
+Exec=agentpool-rs
+Icon=agentpool-rs
+Terminal=false
+Categories=Development;
+Keywords=acp;ai;agent;chat;
+StartupWMClass=agentpool-rs

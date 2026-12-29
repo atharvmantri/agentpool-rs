@@ -15,6 +15,15 @@ Registry, and remote servers over WebSocket or HTTP. Agents that only speak ACP 
     Download the archive for Linux (x86_64), macOS (arm64) or Windows (x86_64) from the
     [latest release](https://github.com/phil65/agentpool-rs/releases/latest).
 
+    For Linux there are packages as well (releases after 0.10.0). They bring the libraries the app
+    needs and an entry in the applications menu:
+
+    ```bash
+    sudo apt install ./agentpool-rs_*_amd64.deb      # Debian 13, Ubuntu 24.04 and later
+    sudo dnf install ./agentpool-rs-*.x86_64.rpm     # Fedora
+    sudo zypper install --allow-unsigned-rpm ./agentpool-rs-*.x86_64.rpm    # openSUSE
+    ```
+
 === "Cargo"
 
     ```bash

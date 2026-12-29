@@ -38,6 +38,16 @@ Connect to any compliant ACP v2 agent (`agentpool serve-acp`, `claude-agent-acp`
 
 ## Quick Start
 
+### Install a release
+
+Archives for Linux (x86_64), macOS (arm64) and Windows (x86_64) are on the
+[latest release](https://github.com/phil65/agentpool-rs/releases/latest), for Linux also packages
+(releases after 0.10.0; Debian 13, Ubuntu 24.04, Fedora and later):
+
+```bash
+sudo apt install ./agentpool-rs_*_amd64.deb      # or: sudo dnf install ./agentpool-rs-*.x86_64.rpm
+```
+
 ### Install from crates.io
 
 ```bash
