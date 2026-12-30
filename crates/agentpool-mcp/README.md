@@ -411,10 +411,10 @@ If there are [scripts](#scripts), `scripts` lists them, also those that ended in
 - An agent's `accepts` is what it says of itself. A model's is what the model can do: the agent may
   still not pass it on, and ACP has no content type for video. A video is
   attached as a link to the file.
-- Not every agent tells its quota over ACP. Antigravity is asked with `agy -p /usage`, if the agent's command is `agy`.
-  Claude Code does with a subscription, not with an API key, and
-  only while it has a session: one is opened for it and closed again. If an agent does not answer
-  in 6 seconds, what it told before is shown, with `quota_is_old`.
+- Not every agent tells its quota over ACP. Antigravity is asked with `agy -p /usage`, if the agent's command is
+  `agy`. Claude Code tells it with a subscription, not with an API key, and only while it has a session: one is
+  opened for it and closed again. If an agent does not answer in 6 seconds (Antigravity: 10), what it told
+  before is shown, with `quota_is_old`.
 - Agents say little about their models. The rest comes from [models.dev](https://models.dev), asked
   for at most once a day (without a network it is missing), and is not known for every model. Its
   prices are those of the API, not of a subscription.

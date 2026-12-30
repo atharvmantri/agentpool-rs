@@ -4,9 +4,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use agentpool_core::services::agent::{AgentProfile, AgentSource, QuotaMeterUi, QuotaPoolUi};
+use agentpool_core::services::agent::{
+    AgentLaunchTarget, AgentProfile, AgentSource, QuotaMeterUi, QuotaPoolUi,
+};
 use serde::Deserialize;
 use tokio::process::Command;
+
+use crate::agent::launch_target;
 
 /// It takes about 3 seconds, and starts no turn.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,11 +62,14 @@ pub fn is_it(profile: &AgentProfile) -> bool {
 
 /// What is left now. `None` if it does not say, as without a login.
 pub async fn quota(profile: &AgentProfile) -> Option<Vec<QuotaPoolUi>> {
-    let mut command = Command::new(program(profile)?);
-    if let AgentSource::Custom { env, .. } = &profile.source {
-        command.envs(env);
-    }
+    program(profile)?;
+    let target = launch_target(profile).await.ok()?;
+    let AgentLaunchTarget::Profile { command, env, .. } = target else {
+        return None;
+    };
+    let mut command = Command::new(command);
     command
+        .envs(env)
         .args(["-p", "/usage", "--output-format", "json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

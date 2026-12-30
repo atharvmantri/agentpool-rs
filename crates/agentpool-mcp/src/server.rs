@@ -796,25 +796,24 @@ impl Agents {
             name: order.found.as_ref().filter(|_| is_one_of_many),
         };
         let asking = self.ask_one(order.profile, order.agent, prompt, &one);
-        let (answer, has_acted) = asking.await;
+        let (answer, trace) = asking.await;
         let has_failed = answer.as_ref().map_or(true, Answer::is_failure);
         Attempt {
-            can_be_made_up_for: has_failed && !has_acted,
+            can_be_made_up_for: has_failed && !trace.is_final,
             found: order.found,
             answer,
+            trace,
         }
     }
 
-    /// `agent` is that of `profile`, if it is needed already. Also says whether somebody has to look
-    /// at what was done before another agent can get the prompt: it was cancelled, or the agent may
-    /// have changed something outside of a worktree of its own.
+    /// `agent` is that of `profile`, if it is needed already.
     async fn ask_one(
         &self,
         profile: AgentProfile,
         agent: Option<InUse>,
         prompt: Prompt,
         user: &impl User,
-    ) -> (Result<Answer>, bool) {
+    ) -> (Result<Answer>, Trace) {
         let id = profile.id.clone();
         let caller = prompt.caller.clone();
         let is_apart = prompt.worktree.is_some();
@@ -825,13 +824,19 @@ impl Agents {
                 Some(agent) => agent,
                 None => match self.running(profile, &prompt.cwd).await {
                     Ok(agent) => agent,
-                    Err(error) => return (Err(error), false),
+                    Err(error) => return (Err(error), Trace::default()),
                 },
             };
             let answer = agent.ask(prompt, &user).await;
             let session = user.session();
-            let has_acted = session.is_some_and(|session| agent.has_acted(&session));
-            (answer, has_acted && !is_apart)
+            let has_acted = session.as_ref().is_some_and(|s| agent.has_acted(s));
+            let worktree = session.as_ref().and_then(|s| self.worktree(&id, s));
+            let trace = Trace {
+                is_final: has_acted && !is_apart,
+                worktree: worktree.filter(Worktree::exists),
+                session,
+            };
+            (answer, trace)
         };
         tokio::select! {
             biased;
@@ -846,7 +851,11 @@ impl Agents {
                     "The prompt was cancelled with `{CANCEL_PROMPT}`. Its session `{session}` can \
                      still be asked.{worktree}"
                 );
-                (Err(error), true)
+                let trace = Trace {
+                    is_final: true,
+                    ..Trace::default()
+                };
+                (Err(error), trace)
             }
             answer = asking => answer,
         }
@@ -898,12 +907,24 @@ impl Task {
     }
 }
 
+/// What is left of a prompt besides its answer.
+#[derive(Default)]
+struct Trace {
+    /// Somebody has to look at what was done before another agent can get the prompt: it was
+    /// cancelled, or the agent may have changed something outside of a worktree of its own.
+    is_final: bool,
+    session: Option<String>,
+    /// Its worktree, if that was not removed.
+    worktree: Option<Worktree>,
+}
+
 /// What came of an [`Order`].
 struct Attempt {
     found: Option<Match>,
     answer: Result<Answer>,
     /// It has failed, and another agent can get the prompt as if nothing had been.
     can_be_made_up_for: bool,
+    trace: Trace,
 }
 
 impl Attempt {
@@ -911,17 +932,15 @@ impl Attempt {
     fn describe(&self) -> String {
         let found = self.found.as_ref().map(Match::to_string);
         let found = found.unwrap_or_default();
-        let (error, session) = match &self.answer {
-            Ok(answer) => (
-                answer.error().to_owned(),
-                format!(", session {}", answer.session),
-            ),
-            Err(error) => (format!("{error:#}"), String::new()),
+        let error = match &self.answer {
+            Ok(answer) => answer.error().to_owned(),
+            Err(error) => format!("{error:#}"),
         };
-        let worktree = self.answer.as_ref().ok();
-        let worktree = worktree.and_then(|answer| answer.worktree.as_ref()?.changed());
+        let session = self.trace.session.as_ref();
+        let session = session.map_or(String::new(), |session| format!(", session {session}"));
+        let worktree = self.trace.worktree.as_ref().map(Worktree::folder);
         let worktree = worktree.map_or(String::new(), |folder| {
-            format!(", its changes are in {}", folder.display())
+            format!(", its worktree is {}", folder.display())
         });
         format!("{found}: {}{session}{worktree}", pick::short(&error))
     }

@@ -8,7 +8,7 @@
 //! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
 //! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
 //! permission first as Claude Code does, `call` makes a tool call, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent and
-//! `others fail` for all but that (`act and others fail` after a tool call), anything else is echoed with
+//! `others fail` for all but that (`act and others fail` after a tool call, `edit and others crash`), anything else is echoed with
 //! the session's options.
 //!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
@@ -390,9 +390,15 @@ fn main() {
                         say(&session, prompt, "done");
                         idle(&session, "end_turn");
                     }
-                    "others fail" | "act and others fail" if is("other") => {
+                    "others fail" | "act and others fail" | "edit and others crash"
+                        if is("other") =>
+                    {
                         say(&session, prompt, "done");
                         idle(&session, "end_turn");
+                    }
+                    "edit and others crash" => {
+                        edit(&open.folder);
+                        return;
                     }
                     "act and others fail" => {
                         update(

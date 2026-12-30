@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use agentpool_core::delegation::extract_turn_outcome;
 use agentpool_core::secrets;
 use agentpool_core::services::agent::{
-    AgentEvent, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
-    ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch, HookSetup, McpServerConfig,
-    PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity, SessionSetupOptions, ToolCallBlock,
-    run_acp_worker,
+    AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
+    ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
+    HookSetup, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
+    SessionSetupOptions, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -262,6 +262,8 @@ struct State {
     turns: HashMap<String, Turn>,
     /// Sessions whose turn was cancelled before the agent had its prompt.
     doomed: HashSet<String>,
+    /// Sessions that had subagents, which the core forgets when the agent ends.
+    with_subagents: HashSet<String>,
     /// The last error of a session outside its turn, e.g. of an option that could not be set.
     errors: HashMap<String, String>,
     /// Why the agent can't be used any more.
@@ -328,6 +330,37 @@ impl Drop for Ending {
     }
 }
 
+/// `request` with its values from the keyring.
+async fn with_secrets(mut request: AgentRequest) -> Result<AgentRequest> {
+    if !secrets::has_secret_refs(&request) {
+        return Ok(request);
+    }
+    let resolving = tokio::task::spawn_blocking(move || {
+        let store = secrets::store();
+        secrets::resolve_request(&mut request, |location| {
+            store.get(&location.account()).ok().flatten()
+        });
+        request
+    });
+    Ok(resolving.await?)
+}
+
+/// How the agent of `profile` is started, with its secrets.
+pub async fn launch_target(profile: &AgentProfile) -> Result<AgentLaunchTarget> {
+    let request = AgentRequest::Connect {
+        target: profile.to_launch_target()?,
+        cwd: PathBuf::new(),
+        setup: SessionSetupOptions {
+            secret_refs: profile.secret_refs(),
+            ..Default::default()
+        },
+    };
+    match with_secrets(request).await? {
+        AgentRequest::Connect { target, .. } => Ok(target),
+        _ => unreachable!("built above"),
+    }
+}
+
 impl Agent {
     /// Start the agent of `profile`. Returns at once; its answers wait until it is up.
     /// `known` are the sessions of its earlier processes.
@@ -338,7 +371,7 @@ impl Agent {
         hooks: HookSetup,
         events: Arc<Events>,
     ) -> Result<Self> {
-        let mut request = AgentRequest::Connect {
+        let request = AgentRequest::Connect {
             target: profile.to_launch_target()?,
             cwd: cwd.to_path_buf(),
             setup: SessionSetupOptions {
@@ -348,16 +381,7 @@ impl Agent {
                 ..Default::default()
             },
         };
-        if secrets::has_secret_refs(&request) {
-            request = tokio::task::spawn_blocking(move || {
-                let store = secrets::store();
-                secrets::resolve_request(&mut request, |location| {
-                    store.get(&location.account()).ok().flatten()
-                });
-                request
-            })
-            .await?;
-        }
+        let request = with_secrets(request).await?;
         let AgentRequest::Connect { target, setup, .. } = request else {
             unreachable!("built above");
         };
@@ -384,6 +408,7 @@ impl Agent {
             tools: HashMap::new(),
             turns: HashMap::new(),
             doomed: HashSet::new(),
+            with_subagents: HashSet::new(),
             errors: HashMap::new(),
             over: None,
         }));
@@ -614,16 +639,17 @@ impl Agent {
     }
 
     /// Whether something in `session` may have been changed by the agent: it has done more than to
-    /// read and to think.
+    /// read, to think and to hand in its answer, or had a subagent.
     pub fn has_acted(&self, session: &str) -> bool {
         let state = self.lock();
         let entries = state.thread(session).map_or(&[][..], |t| t.entries());
-        entries.iter().any(|entry| match entry {
-            ThreadEntry::ToolCall(call) => {
-                !matches!(call.kind.as_deref(), Some("read" | "search" | "think"))
-            }
-            _ => false,
-        })
+        let changes = |call: &ToolCallEntry| {
+            !matches!(call.kind.as_deref(), Some("read" | "search" | "think")) && !is_the_tool(call)
+        };
+        state.with_subagents.contains(session)
+            || entries
+                .iter()
+                .any(|entry| matches!(entry, ThreadEntry::ToolCall(call) if changes(call)))
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.
@@ -1536,6 +1562,12 @@ impl State {
                 }
             }
             AgentEvent::SessionEvent { session_id, event } => {
+                if matches!(
+                    **event,
+                    AgentEvent::SubagentEvent { .. } | AgentEvent::SubagentUpdated { .. }
+                ) {
+                    self.with_subagents.insert(session_id.clone());
+                }
                 unasked = self.note(session_id, event);
             }
             _ => {}

@@ -672,9 +672,17 @@ fn nobody_goes_on_where_an_agent_may_have_changed_something() {
     let mut apart = best_of_two();
     apart["worktree"] = json!(true);
     apart["cwd"] = json!(client.folder.path().join("project"));
-    let (answer, about) = client.finish("act and others fail", apart);
+    let (answer, about) = client.finish("act and others fail", apart.clone());
     assert_eq!(answer, "done");
     assert!(about.contains("failed before: fake with"), "{about}");
+    assert!(!about.contains("its worktree is"), "{about}");
+
+    // What a crashed one has left there is not forgotten.
+    let (answer, about) = client.finish("edit and others crash", apart);
+    assert_eq!(answer, "done");
+    let (_, folder) = about.split_once(", its worktree is ").expect(&about);
+    let folder = Path::new(folder.lines().next().unwrap());
+    assert!(folder.join("new.txt").exists(), "{about}");
 }
 
 #[test]

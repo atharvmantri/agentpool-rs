@@ -503,6 +503,11 @@ fn quota_left(candidate: &Candidate, model: &Offered) -> Option<f64> {
     let agent = words(candidate.agent);
     let is_for = |pool: &QuotaPoolUi, model: &Offered| is_named_after(pool, model, &agent);
     let counts = |pool: &&QuotaPoolUi| {
+        if let Some(listed) = listed_models(pool) {
+            return listed
+                .iter()
+                .any(|listed| listed.is_subset(&words_of(model)));
+        }
         let mut all = candidate.models.iter();
         is_for(pool, model) || !all.any(|other| is_for(pool, other))
     };
@@ -555,8 +560,8 @@ fn is_extra(pool: &QuotaPoolUi) -> bool {
     units.any(is_money) || ["extra", "credit", "credits"].iter().any(is_named)
 }
 
-/// Whether a pool is for this model: it has the model's ID (Codex), lists it (Antigravity), or has a
-/// label like "Opus weekly" (Claude Code). The pool of a whole plan names none, or only the agent, like "Codex usage".
+/// Whether a pool is for this model: it has the model's ID (Codex), or a label like "Opus weekly"
+/// (Claude Code). The pool of a whole plan names none, or only the agent, like "Codex usage".
 fn is_named_after(pool: &QuotaPoolUi, model: &Offered, agent: &BTreeSet<String>) -> bool {
     const NO_MODEL: [&str; 7] = [
         "hourly", "daily", "weekly", "monthly", "limit", "usage", "quota",
@@ -566,20 +571,27 @@ fn is_named_after(pool: &QuotaPoolUi, model: &Offered, agent: &BTreeSet<String>)
     if same(&pool.id, model.value) || same(&pool.id, model_id) {
         return true;
     }
-    // Antigravity lists them: "Models within this group: Gemini Neon, Gemini Carbon".
-    let listed = pool.description.as_deref().and_then(|d| d.split_once(':'));
-    if let Some((_, listed)) = listed {
-        let mut listed = listed.split(',');
-        if listed.any(|listed| same(listed, model.name) || same(listed, model.value)) {
-            return true;
-        }
-    }
     let mut label = words(pool.label.as_deref().unwrap_or_default());
     label.retain(|word| !NO_MODEL.contains(&word.as_str()));
-    let mut of_model = words(model.value);
-    of_model.extend(words(model.name));
+    let of_model = words_of(model);
     let has_name = label.iter().any(|word| word.contains(char::is_alphabetic));
     has_name && !label.contains("plan") && !label.is_subset(agent) && label.is_subset(&of_model)
+}
+
+/// The words of each model that a pool names as its own, as Antigravity's do: "Models within this
+/// group: Gemini Neon, Gemini Carbon". Such a pool is for no other model, also if the agent offers
+/// none of them.
+fn listed_models(pool: &QuotaPoolUi) -> Option<Vec<BTreeSet<String>>> {
+    let listed = pool.description.as_deref()?;
+    let listed = listed.strip_prefix("Models within this group:")?;
+    let listed = listed.split(',').map(words);
+    Some(listed.filter(|words| !words.is_empty()).collect())
+}
+
+fn words_of(model: &Offered) -> BTreeSet<String> {
+    let mut words = words(model.value);
+    words.extend(self::words(model.name));
+    words
 }
 
 fn words(text: &str) -> BTreeSet<String> {
@@ -793,6 +805,29 @@ mod tests {
         assert_eq!(found[0], "all sonnet-5.6");
         let (found, _) = ranked(json!({ "best": "agents/3d" }), &models);
         assert_eq!(found[0], "all opus-5.6");
+    }
+
+    #[test]
+    fn a_pool_that_lists_its_models_counts_for_no_other() {
+        let scores = scores();
+        let listing = |id: &str, models: &str, used: f64| QuotaPoolUi {
+            description: Some(format!("Models within this group: {models}")),
+            ..pool(id, Some(id), vec![meter(used)])
+        };
+        // The agent offers no model of the second, and one of the first in a variant.
+        let quota = [
+            listing("ours", "GPT 6.3, Sonnet 5.6", 30.0),
+            listing("theirs", "Grok 9", 100.0),
+        ];
+        let models = [
+            "openai/gpt-6.3",
+            "anthropic/sonnet-5.6",
+            "anthropic/opus-5.6",
+        ];
+        let agents = [agent(&scores, "agy", &quota, &models)];
+        let wanted = json!({ "best": "coding_agent", "min": { "quota": 60 } });
+        let (found, _) = ranked(wanted, &agents);
+        assert_eq!(found, ["agy anthropic/sonnet-5.6", "agy openai/gpt-6.3"]);
     }
 
     #[test]
