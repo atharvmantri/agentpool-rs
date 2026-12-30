@@ -77,6 +77,11 @@ flowchart LR
 2. On connect, the client sends `InitializeRequest(ProtocolVersion::V2)` advertising terminal auth, form/URL elicitation, skills, and MCP-over-ACP, then queries `session/options`, `auth/status`, `quota/status`, and `providers/list` when advertised.
 3. If the agent requires sign-in (`ErrorCode::AuthRequired`), the UI offers `AuthMethod::Agent` (`auth/login`) or `AuthMethod::Terminal` (spawning a terminal launcher with copy-command fallback).
 
+### One agent, several clients
+`agentpool-mcp serve` puts a `Hub` around the transport of each agent (outside of the hooks and the v1 translation), so that
+the app can watch and take part in its sessions over the socket of the shared server, as another ACP client. Design and choices:
+[shared-sessions.md](shared-sessions.md).
+
 ### Prompting, Streaming Coalescing & Backpressure
 - Submitting while idle optimistically pushes a `ThreadEntry::User` and sends `session/prompt`; `PromptAccepted { message_id }` and live `user_message` echoes reconcile without duplication.
 - Submitting while busy enqueues in `MessageQueue` (auto-dispatch on `Idle`, or cancel-then-steer immediately).
@@ -106,5 +111,6 @@ flowchart LR
 ## 5. Further Documentation
 
 - [ACP v2 Protocol Coverage Matrix](acp-v2-status.md)
+- [The server's sessions in the app](shared-sessions.md)
 - [Roadmap & Planned Features](roadmap.md)
 - User documentation site (`docs/site/`): <https://phil65.github.io/agentpool-rs/>

@@ -430,6 +430,13 @@ pub enum AgentLaunchTarget {
         bearer_token: Option<String>,
         headers: BTreeMap<String, String>,
     },
+    /// An agent of the shared `agentpool-mcp serve` for the profile file `agents`.
+    Shared {
+        name: String,
+        agents: PathBuf,
+        /// The ID of its profile.
+        agent: String,
+    },
 }
 
 impl AgentLaunchTarget {
@@ -447,7 +454,7 @@ impl AgentLaunchTarget {
                     cmd.push_str(&arg);
                 }
             }
-            Self::Remote { .. } => {}
+            Self::Remote { .. } | Self::Shared { .. } => {}
         }
         self
     }
@@ -496,6 +503,9 @@ impl AgentLaunchTarget {
                     "Remote ACP endpoint `{url}` connects over HTTP/WebSocket rather than a local subprocess"
                 )
             }
+            Self::Shared { agent, .. } => {
+                anyhow::bail!("`{agent}` is a process of the shared server")
+            }
         }
     }
 
@@ -505,7 +515,8 @@ impl AgentLaunchTarget {
             Self::CommandLine(cmd) => cmd.clone(),
             Self::Profile { name, .. }
             | Self::Registry { name, .. }
-            | Self::Remote { name, .. } => name.clone(),
+            | Self::Remote { name, .. }
+            | Self::Shared { name, .. } => name.clone(),
         }
     }
 
@@ -516,13 +527,14 @@ impl AgentLaunchTarget {
             Self::Profile { command, args, .. } => format_command_preview(command, args),
             Self::Registry { registry_id, .. } => format!("registry:{registry_id}"),
             Self::Remote { url, .. } => url.clone(),
+            Self::Shared { agent, .. } => format!("shared:{agent}"),
         }
     }
 
     /// Extra environment variables configured on this launch target.
     pub fn env_pairs(&self) -> Vec<(String, String)> {
         match self {
-            Self::CommandLine(_) | Self::Remote { .. } => Vec::new(),
+            Self::CommandLine(_) | Self::Remote { .. } | Self::Shared { .. } => Vec::new(),
             Self::Profile { env, .. } | Self::Registry { env, .. } => {
                 env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
             }

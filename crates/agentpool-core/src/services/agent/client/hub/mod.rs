@@ -1,0 +1,1309 @@
+//! One agent, several ACP clients: `docs/shared-sessions.md`.
+//!
+//! [`Hubbed`] wraps a transport, around the hooks and the translation of v1. The client behind it is the
+//! **host**: its messages pass unchanged, and only it opens sessions. [`Hub::serve`] lets others look and
+//! take part, the **viewers**. They get what a session has shown so far and all that comes, and its
+//! questions, where the first answer counts. What they want done is handed to the host's program as a
+//! [`Demand`]. A hub outlives the agent's processes, and what was shown stays readable.
+//!
+//! All is decided under one lock and only queued, never waited for: so a client gets an update either
+//! in the replay or live, and a slow one holds up nobody.
+
+mod lobby;
+mod replay;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+
+use agent_client_protocol::{
+    Agent, Channel, Client, ConnectTo, ConnectionDriver, Error, ErrorCode, RawJsonRpcId,
+    RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcRequest, RawJsonRpcResponse, TransportFrame,
+};
+use async_channel::{Receiver, Sender};
+use chrono::{DateTime, Utc};
+use futures_util::StreamExt as _;
+use serde_json::{Map, Value, json};
+
+use super::between::between;
+use super::generate_idempotency_key;
+use crate::shared_server::{SharedSession, SharedState};
+pub use lobby::Lobby;
+use lobby::Watchers;
+use replay::{Replay, Update};
+
+/// What an agent's sessions may take together, and how many are kept. The oldest go first, but none that
+/// runs or is looked at.
+const MAX_BYTES: usize = 64_000_000;
+const MAX_SESSIONS: usize = 100;
+
+/// Its messages for one side. Dropped, that is closed.
+type Out = Box<dyn Fn(RawJsonRpcMessage) + Send>;
+
+macro_rules! out {
+    ($sender:expr) => {{
+        let sender = $sender;
+        // A side that is gone also closes its queue to us.
+        let send = move |message| drop(sender.unbounded_send(TransportFrame::Single(message)));
+        Box::new(send) as Out
+    }};
+}
+
+/// What several clients share of one agent.
+#[derive(Clone)]
+pub struct Hub(Arc<Inner>);
+
+struct Inner {
+    agent: String,
+    name: String,
+    state: Mutex<State>,
+    demands: Sender<Demand>,
+}
+
+/// Something a viewer wants done in a session.
+pub struct Demand {
+    /// The ID of its agent.
+    pub agent: String,
+    pub session: String,
+    pub what: Wanted,
+    /// Who wants it, by its name.
+    pub client: String,
+    hub: Hub,
+    viewer: u64,
+    /// That of the request. A cancel has none.
+    request: Option<RawJsonRpcId>,
+    /// How many prompts the session had before.
+    prompts: usize,
+    /// Closed once the viewer takes it back.
+    withdrawn: Receiver<()>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wanted {
+    /// The content blocks of a prompt, steered into the turn if there is one.
+    Prompt(Vec<Value>),
+    Cancel,
+    SetOption {
+        id: String,
+        value: Value,
+    },
+}
+
+/// Who has begun a session, and with what.
+#[derive(Debug, Clone, Default)]
+pub struct Start {
+    pub client: Option<String>,
+    pub script: Option<String>,
+    /// The first words of its prompt.
+    pub title: String,
+}
+
+impl Demand {
+    /// Ready when the viewer does not want it any more. It still gets an answer.
+    pub async fn withdrawn(&self) {
+        while self.withdrawn.recv().await.is_ok() {}
+    }
+
+    /// It is done. For a prompt: the agent has it, with this ID of its message, if that is known.
+    pub fn done(self, message: Option<String>) {
+        self.hub.lock().demand_done(&self, message);
+    }
+
+    pub fn refuse(self, why: &str) {
+        let error = failed(why);
+        self.hub
+            .lock()
+            .answer_viewer(self.viewer, self.request.as_ref(), Err(error));
+    }
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Hub").field(&self.0.agent).finish()
+    }
+}
+
+impl PartialEq for Hub {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Hub {}
+
+impl Hub {
+    fn new(agent: &str, name: &str, watchers: Watchers, demands: Sender<Demand>) -> Self {
+        Self(Arc::new(Inner {
+            agent: agent.to_owned(),
+            name: name.to_owned(),
+            state: Mutex::new(State::new(watchers)),
+            demands,
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The host has given `session` a prompt. From the first on, it is in the list.
+    pub fn started(&self, session: &str, start: Start) {
+        let mut state = self.lock();
+        if let Some(session) = state.sessions.get_mut(session) {
+            session.start.get_or_insert(start);
+            state.watchers.changed();
+        }
+    }
+
+    pub fn cwd(&self, session: &str) -> Option<PathBuf> {
+        Some(self.lock().sessions.get(session)?.cwd.clone())
+    }
+
+    /// Those with a prompt.
+    fn list(&self) -> Vec<SharedSession> {
+        self.list_in(&self.lock())
+    }
+
+    fn list_in(&self, state: &State) -> Vec<SharedSession> {
+        let sessions = state.sessions.iter().filter_map(|(id, session)| {
+            let start = session.start.as_ref()?;
+            Some(SharedSession {
+                agent: self.0.agent.clone(),
+                agent_name: self.0.name.clone(),
+                session: id.clone(),
+                cwd: session.cwd.clone(),
+                title: session.title.clone().unwrap_or(start.title.clone()),
+                updated_at: session.updated,
+                client: start.client.clone(),
+                script: start.script.clone(),
+                state: state.state_of(id, session),
+            })
+        });
+        sessions.collect()
+    }
+
+    /// Have the client at the other end of `client` look at the sessions and take part in them, until it
+    /// is gone. Dropped, the client is out too.
+    pub async fn serve(&self, mut client: Channel) {
+        struct Joined<'a>(&'a Hub, u64);
+        impl Drop for Joined<'_> {
+            fn drop(&mut self) {
+                self.0.lock().leave(self.1);
+            }
+        }
+        let viewer = self.lock().join(out!(client.tx));
+        let joined = Joined(self, viewer);
+        while let Some(frame) = client.rx.next().await {
+            if let TransportFrame::Single(message) = frame {
+                self.viewer_says(joined.1, message);
+            }
+        }
+    }
+
+    fn viewer_says(&self, viewer: u64, message: RawJsonRpcMessage) {
+        let mut state = self.lock();
+        match message {
+            RawJsonRpcMessage::Request(request) => {
+                let result = self.viewer_asks(&mut state, viewer, &request);
+                if let Some(result) = result.transpose() {
+                    let has_opened = &*request.method == "session/resume" && result.is_ok();
+                    state.answer_viewer(viewer, Some(&request.id), result);
+                    if has_opened {
+                        let session = text(object(&request.params), "sessionId");
+                        state.ask_newcomer(viewer, session);
+                    }
+                }
+            }
+            RawJsonRpcMessage::Response(response) => {
+                let asked = state
+                    .asks
+                    .iter()
+                    .find(|(_, ask)| ask.open.get(&viewer) == Some(response.id()));
+                if let Some(ask) = asked.map(|(ask, _)| ask.clone()) {
+                    state.answered(&ask, viewer, response);
+                }
+            }
+            RawJsonRpcMessage::Notification(notification) => {
+                let params = object(&notification.params);
+                match &*notification.method {
+                    "session/cancel" => {
+                        let id = text(params, "sessionId");
+                        let Some(root) = state.attached(viewer, id) else {
+                            return;
+                        };
+                        if root == id {
+                            self.demand(&mut state, viewer, None, id, Wanted::Cancel);
+                        } else if let Some(link) = state.link_of(&root) {
+                            // Only this subagent.
+                            (link.to_agent)(notification.into());
+                        }
+                    }
+                    "$/cancel_request" => state.take_back(viewer, params.get("requestId")),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The answer to a viewer's request, or `None` if it comes later.
+    fn viewer_asks(
+        &self,
+        state: &mut State,
+        viewer: u64,
+        request: &RawJsonRpcRequest,
+    ) -> Result<Option<Value>, Error> {
+        let params = object(&request.params);
+        let id = text(params, "sessionId");
+        match &*request.method {
+            "initialize" => return state.initialize(viewer, params).map(Some),
+            "session/list" => {
+                let sessions = self.list_in(state);
+                let infos: Vec<Value> = sessions.iter().map(SharedSession::info).collect();
+                return Ok(Some(json!({ "sessions": infos })));
+            }
+            "session/resume" => return state.attach(viewer, id, params).map(Some),
+            "session/close" => {
+                state.detach(viewer, id);
+                return Ok(Some(json!({})));
+            }
+            _ => {}
+        }
+        let wanted = match &*request.method {
+            "session/prompt" => {
+                let prompt = params.get("prompt").and_then(Value::as_array);
+                let prompt = prompt.filter(|blocks| !blocks.is_empty());
+                let prompt = prompt.ok_or_else(|| invalid("no prompt"))?;
+                Some(Wanted::Prompt(prompt.clone()))
+            }
+            "session/set_config_option" => Some(Wanted::SetOption {
+                id: text(params, "configId").to_owned(),
+                value: params.get("value").cloned().unwrap_or_default(),
+            }),
+            "tool_call/cancel" | "terminal/cancel" => None,
+            _ => return Err(Error::method_not_found()),
+        };
+        let root = state
+            .attached(viewer, id)
+            .ok_or_else(|| invalid("This session is not open on this connection."))?;
+        match wanted {
+            Some(wanted) => self.demand(state, viewer, Some(&request.id), &root, wanted),
+            None => state.forward(viewer, &root, request)?,
+        }
+        Ok(None)
+    }
+
+    fn demand(
+        &self,
+        state: &mut State,
+        viewer: u64,
+        request: Option<&RawJsonRpcId>,
+        session: &str,
+        what: Wanted,
+    ) {
+        let (kept, withdrawn) = async_channel::bounded(1);
+        if let (Some(id), Some(viewer)) = (request, state.viewers.get_mut(&viewer)) {
+            viewer.demands.insert(id.clone(), kept);
+        }
+        let known = state.sessions.get(session);
+        let known_viewer = state.viewers.get(&viewer);
+        let demand = Demand {
+            agent: self.0.agent.clone(),
+            session: session.to_owned(),
+            what,
+            client: known_viewer.map_or(String::new(), |viewer| viewer.name.clone()),
+            hub: self.clone(),
+            viewer,
+            request: request.cloned(),
+            prompts: known.map_or(0, |session| session.replay.prompts()),
+            withdrawn,
+        };
+        if let Err(error) = self.0.demands.try_send(demand) {
+            let demand = error.into_inner();
+            let gone = failed("The server is ending.");
+            state.answer_viewer(viewer, demand.request.as_ref(), Err(gone));
+        }
+    }
+}
+
+/// A transport to an ACP v2 agent, shared through a hub.
+pub(super) struct Hubbed<T> {
+    pub(super) transport: T,
+    pub(super) hub: Option<Hub>,
+}
+
+impl<T: ConnectTo<Client>> ConnectTo<Client> for Hubbed<T> {
+    async fn connect_to(self, client: impl ConnectTo<Agent>) -> Result<(), Error> {
+        let (channel, driver) = ConnectTo::<Client>::into_channel_and_future(self);
+        match driver {
+            Some(driver) => smol::future::race(client.connect_to(channel), driver).await,
+            None => client.connect_to(channel).await,
+        }
+    }
+
+    fn into_channel_and_future(self) -> (Channel, Option<ConnectionDriver>) {
+        match self.hub {
+            None => self.transport.into_channel_and_future(),
+            Some(hub) => between(self.transport, |host, agent| carry(hub, host, agent)),
+        }
+    }
+}
+
+/// Carry the messages between host and agent until both have closed.
+async fn carry(hub: Hub, host: Channel, agent: Channel) {
+    struct Linked(Hub, u64);
+    impl Drop for Linked {
+        fn drop(&mut self) {
+            self.0.lock().unlink(self.1);
+        }
+    }
+    let link = Link {
+        to_host: out!(host.tx),
+        to_agent: out!(agent.tx),
+    };
+    let link = hub.lock().link(link);
+    let linked = Linked(hub, link);
+    let (hub, link) = (&linked.0, linked.1);
+    let (mut from_host, mut from_agent) = (host.rx.fuse(), agent.rx.fuse());
+    let mut open = 2;
+    while open > 0 {
+        let (is_host, frame) = futures_util::select_biased! {
+            frame = from_host.next() => (true, frame),
+            frame = from_agent.next() => (false, frame),
+        };
+        let mut state = hub.lock();
+        match frame {
+            Some(TransportFrame::Single(message)) if is_host => state.host_says(link, message),
+            Some(TransportFrame::Single(message)) => state.agent_says(link, message),
+            // Nobody could make sense of it.
+            Some(_) => {}
+            None => {
+                open -= 1;
+                if let Some(link) = state.links.get_mut(&link) {
+                    let side = if is_host {
+                        &mut link.to_agent
+                    } else {
+                        &mut link.to_host
+                    };
+                    *side = Box::new(drop);
+                }
+            }
+        }
+    }
+}
+
+/// The host and one process of the agent.
+struct Link {
+    to_host: Out,
+    to_agent: Out,
+}
+
+struct Viewer {
+    to: Out,
+    name: String,
+    can_fill_forms: bool,
+    can_open_links: bool,
+    /// Its requests that are not answered yet. Without its sender, one is taken back.
+    demands: HashMap<RawJsonRpcId, Sender<()>>,
+}
+
+struct Session {
+    cwd: PathBuf,
+    title: Option<String>,
+    start: Option<Start>,
+    /// The process that has it open.
+    link: Option<u64>,
+    /// The host opens it again: what the agent repeats is here already.
+    is_repeated: bool,
+    /// The host's last prompt, which a question can belong to.
+    prompt: Option<RawJsonRpcId>,
+    config_options: Value,
+    commands: Value,
+    /// Its last `state_update`.
+    state: Update,
+    updated: DateTime<Utc>,
+    replay: Replay,
+    viewers: BTreeSet<u64>,
+    /// Prompts of viewers that the agent has and has not repeated yet.
+    unheard: Vec<Unheard>,
+}
+
+struct Unheard {
+    viewer: u64,
+    request: RawJsonRpcId,
+    text: String,
+}
+
+/// A question of the agent, by its process and ID.
+type AskId = (u64, RawJsonRpcId);
+
+struct Ask {
+    /// Its own session, or that of the subagent that asks. Empty if it is not known.
+    session: String,
+    request: RawJsonRpcRequest,
+    /// Who can still answer, with the ID it has there.
+    open: BTreeMap<u64, RawJsonRpcId>,
+}
+
+/// Among those who are asked.
+const HOST: u64 = 0;
+
+struct State {
+    watchers: Watchers,
+    /// The agent's answer to `initialize`.
+    about: Option<Value>,
+    links: HashMap<u64, Link>,
+    viewers: HashMap<u64, Viewer>,
+    /// For all kinds of numbers and IDs made here.
+    count: u64,
+    /// Those of the host that have no answer yet, as far as that is of interest.
+    requests: HashMap<AskId, (Arc<str>, Map<String, Value>)>,
+    /// Those of viewers that the agent answers, with who gets that.
+    forwarded: HashMap<RawJsonRpcId, (u64, u64, RawJsonRpcId)>,
+    asks: HashMap<AskId, Ask>,
+    /// Questions that the host still answers though they are settled.
+    settled: HashSet<AskId>,
+    sessions: HashMap<String, Session>,
+    /// The sessions of subagents, with the one that each belongs to.
+    parents: HashMap<String, String>,
+}
+
+impl State {
+    fn new(watchers: Watchers) -> Self {
+        Self {
+            watchers,
+            about: None,
+            links: HashMap::new(),
+            viewers: HashMap::new(),
+            count: HOST,
+            requests: HashMap::new(),
+            forwarded: HashMap::new(),
+            asks: HashMap::new(),
+            settled: HashSet::new(),
+            sessions: HashMap::new(),
+            parents: HashMap::new(),
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
+    fn root<'a>(&'a self, mut session: &'a str) -> &'a str {
+        while let Some(parent) = self.parents.get(session) {
+            session = parent;
+        }
+        session
+    }
+
+    fn link_of(&self, session: &str) -> Option<&Link> {
+        self.links.get(&self.sessions.get(session)?.link?)
+    }
+
+    fn state_of(&self, id: &str, session: &Session) -> SharedState {
+        if self.asks.values().any(|ask| ask.session == id) {
+            SharedState::Waiting
+        } else if session.is_running() {
+            SharedState::Running
+        } else {
+            SharedState::Idle
+        }
+    }
+
+    // The host and the agent.
+
+    fn link(&mut self, link: Link) -> u64 {
+        let number = self.next();
+        self.links.insert(number, link);
+        number
+    }
+
+    /// The process has ended.
+    fn unlink(&mut self, link: u64) {
+        self.links.remove(&link);
+        self.requests.retain(|(of, _), _| *of != link);
+        self.settled.retain(|(of, _)| *of != link);
+        let asks = self.asks.keys().filter(|(of, _)| *of == link);
+        for ask in asks.cloned().collect::<Vec<_>>() {
+            self.withdraw(&ask);
+        }
+        let forwarded = self.forwarded.extract_if(|_, (_, of, _)| *of == link);
+        for (viewer, _, id) in forwarded.map(|(_, to)| to).collect::<Vec<_>>() {
+            let gone = failed("The agent has ended.");
+            self.answer_viewer(viewer, Some(&id), Err(gone));
+        }
+        let sessions = self.sessions.iter().filter(|(_, it)| it.link == Some(link));
+        for id in sessions.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            self.close(&id, "The agent has ended.");
+        }
+    }
+
+    /// `id` is not open in the agent any more.
+    fn close(&mut self, id: &str, why: &str) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        session.link = None;
+        session.is_repeated = false;
+        if session.is_running() {
+            let end = json!({
+                "sessionUpdate": "state_update", "state": "idle", "stopReason": "error",
+                "error": { "code": -32603, "message": why },
+            });
+            self.new_state(id, end.as_object().cloned().unwrap_or_default());
+        }
+        // Opened to learn something, and never used.
+        if self
+            .sessions
+            .get(id)
+            .is_some_and(|session| session.start.is_none())
+        {
+            self.sessions.remove(id);
+        }
+    }
+
+    fn host_says(&mut self, link: u64, message: RawJsonRpcMessage) {
+        match &message {
+            RawJsonRpcMessage::Request(request) => {
+                self.host_asks(link, request);
+            }
+            RawJsonRpcMessage::Response(response) => {
+                let ask = (link, response.id().clone());
+                if self.settled.remove(&ask) {
+                    return;
+                }
+                if self.asks.contains_key(&ask) {
+                    return self.answered(&ask, HOST, response.clone());
+                }
+            }
+            RawJsonRpcMessage::Notification(notification) => {
+                if &*notification.method == "session/cancel" {
+                    let id = text(object(&notification.params), "sessionId").to_owned();
+                    self.end_asks(link, &id);
+                }
+            }
+        }
+        if let Some(link) = self.links.get(&link) {
+            (link.to_agent)(message);
+        }
+    }
+
+    fn host_asks(&mut self, link: u64, request: &RawJsonRpcRequest) {
+        let params = object(&request.params);
+        let id = text(params, "sessionId").to_owned();
+        match &*request.method {
+            "initialize" | "session/new" | "session/set_config_option" | "session/close" => {}
+            "session/resume" => {
+                let session = self
+                    .sessions
+                    .entry(id)
+                    .or_insert_with(|| Session::new(params));
+                session.link = Some(link);
+                session.is_repeated = !session.replay.is_empty();
+            }
+            "session/prompt" => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.prompt = Some(request.id.clone());
+                }
+                return;
+            }
+            _ => return,
+        }
+        let key = (link, request.id.clone());
+        let mut about = Map::new();
+        for field in ["sessionId", "cwd"] {
+            if let Some(value) = params.get(field) {
+                about.insert(field.into(), value.clone());
+            }
+        }
+        self.requests
+            .insert(key, (Arc::clone(&request.method), about));
+    }
+
+    fn agent_says(&mut self, link: u64, message: RawJsonRpcMessage) {
+        match &message {
+            RawJsonRpcMessage::Response(response) => {
+                if let Some((viewer, _, id)) = self.forwarded.remove(response.id()) {
+                    return self.pass_answer(viewer, id, response.clone());
+                }
+                // Its viewer is gone.
+                if matches!(response.id(), RawJsonRpcId::Str(id) if id.starts_with(OWN)) {
+                    return;
+                }
+                let request = self.requests.remove(&(link, response.id().clone()));
+                if let Some((method, params)) = request {
+                    self.host_learns(link, &method, &params, response);
+                }
+            }
+            RawJsonRpcMessage::Request(request) => match &*request.method {
+                "session/request_permission" | "elicitation/create" => {
+                    return self.ask(link, request);
+                }
+                _ => {}
+            },
+            RawJsonRpcMessage::Notification(notification) => {
+                let params = object(&notification.params);
+                match &*notification.method {
+                    "session/update" => self.update(link, params),
+                    "elicitation/complete" => {
+                        for viewer in self.viewers.values() {
+                            (viewer.to)(message.clone());
+                        }
+                    }
+                    "$/cancel_request" => {
+                        let id = params.get("requestId").cloned().unwrap_or_default();
+                        let id = serde_json::from_value(id).unwrap_or(RawJsonRpcId::Null);
+                        let ask = (link, id);
+                        if self.asks.contains_key(&ask) {
+                            self.withdraw(&ask);
+                            let refused = Err(Error::request_cancelled());
+                            self.answer_agent(
+                                &ask,
+                                RawJsonRpcMessage::response(ask.1.clone(), refused),
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.pass_to_host(link, message);
+    }
+
+    fn pass_to_host(&self, link: u64, message: RawJsonRpcMessage) {
+        if let Some(link) = self.links.get(&link) {
+            (link.to_host)(message);
+        }
+    }
+
+    /// The agent has answered a request of the host.
+    fn host_learns(
+        &mut self,
+        link: u64,
+        method: &str,
+        params: &Map<String, Value>,
+        response: &RawJsonRpcResponse,
+    ) {
+        let result = match response {
+            RawJsonRpcResponse::Result { result, .. } => Some(result),
+            RawJsonRpcResponse::Error { .. } => None,
+        };
+        let id = text(params, "sessionId");
+        match (method, result) {
+            ("initialize", Some(result)) => self.about = Some(result.clone()),
+            ("session/new", Some(result)) => {
+                let Some(id) = result["sessionId"].as_str() else {
+                    return;
+                };
+                let mut session = Session::new(params);
+                session.link = Some(link);
+                session.learn(result);
+                self.sessions.insert(id.to_owned(), session);
+                self.make_room();
+            }
+            ("session/resume", result) => {
+                let Some(session) = self.sessions.get_mut(id) else {
+                    return;
+                };
+                session.is_repeated = false;
+                match result {
+                    Some(result) => {
+                        session.learn(result);
+                        self.tell_options(id);
+                    }
+                    None => self.close(id, "The agent could not open the session again."),
+                }
+            }
+            ("session/set_config_option", Some(result)) => {
+                if let Some(session) = self.sessions.get_mut(id) {
+                    session.learn(result);
+                    self.tell_options(id);
+                }
+            }
+            ("session/close", Some(_)) => self.close(id, "The session was closed."),
+            _ => {}
+        }
+    }
+
+    // What a session shows.
+
+    fn update(&mut self, link: u64, params: &Map<String, Value>) {
+        let id = text(params, "sessionId");
+        let Some(Value::Object(update)) = params.get("update") else {
+            return;
+        };
+        let kind = text(update, "sessionUpdate");
+        let child = text(update, "sessionId");
+        // Neither known already nor one that this one itself belongs to: that would be a circle.
+        if kind == "subagent_update"
+            && !child.is_empty()
+            && !self.parents.contains_key(child)
+            && self.root(id) != child
+        {
+            self.parents.insert(child.to_owned(), id.to_owned());
+        }
+        let root = self.root(id).to_owned();
+        let Some(session) = self.sessions.get_mut(&root) else {
+            return;
+        };
+        if session.link != Some(link) || session.is_repeated {
+            return;
+        }
+        let is_own = root == id;
+        match kind {
+            "state_update" if is_own => return self.new_state(&root, update.clone()),
+            "replay_complete" => return,
+            // Not part of the history.
+            "notice" => return self.show(&root, id, update),
+            "config_option_update" if is_own => {
+                session.config_options = update.get("configOptions").cloned().unwrap_or_default();
+                return self.show(&root, id, update);
+            }
+            "available_commands_update" if is_own => {
+                session.commands = update.get("availableCommands").cloned().unwrap_or_default();
+                return self.show(&root, id, update);
+            }
+            "session_info_update" if is_own => {
+                if let Some(title) = update.get("title") {
+                    session.title = title.as_str().map(str::to_owned);
+                    self.watchers.changed();
+                }
+            }
+            _ => {}
+        }
+        session.updated = Utc::now();
+        session.replay.add(id, update);
+        self.show(&root, id, update);
+        if is_own && ["user_message", "user_message_chunk"].contains(&kind) {
+            self.heard(&root, text(update, "messageId"), update);
+        }
+    }
+
+    /// Send an update of `id`, a session or its subagent, to all who look at `root`.
+    fn show(&self, root: &str, id: &str, update: &Update) {
+        let Some(session) = self.sessions.get(root) else {
+            return;
+        };
+        let viewers = session.viewers.iter();
+        for viewer in viewers.filter_map(|viewer| self.viewers.get(viewer)) {
+            (viewer.to)(update_of(id, update));
+        }
+    }
+
+    fn new_state(&mut self, id: &str, state: Update) {
+        self.show(id, id, &state);
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        session.state = state;
+        session.updated = Utc::now();
+        if !session.is_running() {
+            // The agent does not repeat these.
+            for prompt in std::mem::take(&mut session.unheard) {
+                let made = json!({ "messageId": generate_idempotency_key() });
+                self.answer_viewer(prompt.viewer, Some(&prompt.request), Ok(made));
+            }
+            self.make_room();
+        }
+        self.watchers.changed();
+    }
+
+    fn tell_options(&self, id: &str) {
+        if let Some(session) = self.sessions.get(id) {
+            let update = json!({
+                "sessionUpdate": "config_option_update", "configOptions": session.config_options,
+            });
+            self.show(id, id, update.as_object().unwrap_or(&Map::new()));
+        }
+    }
+
+    fn make_room(&mut self) {
+        loop {
+            let bytes: usize = self.sessions.values().map(|it| it.replay.bytes()).sum();
+            if bytes <= MAX_BYTES && self.sessions.len() <= MAX_SESSIONS {
+                return;
+            }
+            let unused = self.sessions.iter().filter(|(_, session)| {
+                !session.is_running() && session.viewers.is_empty() && session.start.is_some()
+            });
+            let oldest = unused.min_by_key(|(_, session)| session.updated);
+            let Some(oldest) = oldest.map(|(id, _)| id.clone()) else {
+                return;
+            };
+            self.sessions.remove(&oldest);
+            self.parents.retain(|_, parent| *parent != oldest);
+        }
+    }
+
+    // Questions of the agent.
+
+    fn ask(&mut self, link: u64, request: &RawJsonRpcRequest) {
+        let params = object(&request.params);
+        let session = match text(params, "sessionId") {
+            "" => {
+                // It belongs to a request of the host.
+                let of: Option<RawJsonRpcId> = params
+                    .get("requestId")
+                    .and_then(|id| serde_json::from_value(id.clone()).ok());
+                let mut sessions = self.sessions.iter();
+                let asked = sessions.find(|(_, it)| {
+                    it.link == Some(link) && it.prompt.is_some() && it.prompt == of
+                });
+                asked.map(|(id, _)| id.clone()).unwrap_or_default()
+            }
+            id => self.root(id).to_owned(),
+        };
+        let ask = (link, request.id.clone());
+        let asked = Ask {
+            session: session.clone(),
+            request: request.clone(),
+            open: BTreeMap::from([(HOST, request.id.clone())]),
+        };
+        self.asks.insert(ask.clone(), asked);
+        let viewers = self
+            .sessions
+            .get(&session)
+            .map(|session| session.viewers.clone());
+        for viewer in viewers.unwrap_or_default() {
+            self.ask_viewer(&ask, viewer);
+        }
+        self.watchers.changed();
+        self.pass_to_host(link, request.clone().into());
+    }
+
+    fn ask_viewer(&mut self, ask: &AskId, viewer: u64) {
+        let id = RawJsonRpcId::Str(format!("{OWN}{}", self.next()));
+        let (Some(asked), Some(to)) = (self.asks.get_mut(ask), self.viewers.get(&viewer)) else {
+            return;
+        };
+        let mut request = asked.request.clone();
+        if &*request.method == "elicitation/create"
+            && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
+        {
+            let can = match text(params, "mode") {
+                "url" => to.can_open_links,
+                _ => to.can_fill_forms,
+            };
+            if !can {
+                return;
+            }
+            // A viewer does not know the host's requests.
+            if params.remove("requestId").is_some() {
+                params.insert("sessionId".into(), json!(asked.session));
+            }
+        }
+        if let std::collections::btree_map::Entry::Vacant(open) = asked.open.entry(viewer) {
+            open.insert(id.clone());
+            request.id = id;
+            (to.to)(request.into());
+        }
+    }
+
+    /// `who`, the host or a viewer, has answered.
+    fn answered(&mut self, ask: &AskId, who: u64, mut response: RawJsonRpcResponse) {
+        if matches!(response, RawJsonRpcResponse::Error { .. }) {
+            // It could not. That is no answer as long as somebody else can.
+            if let Some(asked) = self.asks.get_mut(ask) {
+                asked.open.remove(&who);
+            }
+            return self.refuse_if_alone(ask);
+        }
+        if let Some(asked) = self.asks.get_mut(ask) {
+            asked.open.remove(&who);
+        }
+        self.withdraw(ask);
+        if let RawJsonRpcResponse::Result { id, .. } = &mut response {
+            *id = ask.1.clone();
+        }
+        self.answer_agent(ask, response.into());
+    }
+
+    /// Settle a question that nobody is left to answer.
+    fn refuse_if_alone(&mut self, ask: &AskId) {
+        let is_open = |ask: &Ask| {
+            let is_seen = !ask.session.is_empty() && self.watchers.are_there();
+            !ask.open.is_empty() || is_seen
+        };
+        if let Some(asked) = self.asks.get(ask).filter(|ask| !is_open(ask)) {
+            let refusal = RawJsonRpcMessage::response(ask.1.clone(), Ok(refusal(&asked.request)));
+            self.withdraw(ask);
+            self.answer_agent(ask, refusal);
+        }
+    }
+
+    /// The host cancels what `session` does. It answers its questions itself, as ACP wants it, but not
+    /// those that it has left to others.
+    fn end_asks(&mut self, link: u64, session: &str) {
+        let asks = self.asks.iter().filter(|((of, _), ask)| {
+            *of == link && ask.session == session && !ask.open.contains_key(&HOST)
+        });
+        for ask in asks.map(|(ask, _)| ask.clone()).collect::<Vec<_>>() {
+            let method = self
+                .asks
+                .get(&ask)
+                .map(|ask| Arc::clone(&ask.request.method));
+            let end = match method.as_deref() {
+                Some("elicitation/create") => json!({ "action": "cancel" }),
+                _ => json!({ "outcome": { "outcome": "cancelled" } }),
+            };
+            self.withdraw(&ask);
+            self.answer_agent(&ask, RawJsonRpcMessage::response(ask.1.clone(), Ok(end)));
+        }
+    }
+
+    fn refuse_what_is_alone(&mut self) {
+        for ask in self.asks.keys().cloned().collect::<Vec<_>>() {
+            self.refuse_if_alone(&ask);
+        }
+    }
+
+    /// Nobody is to answer `ask` any more.
+    fn withdraw(&mut self, ask: &AskId) {
+        let Some(asked) = self.asks.remove(ask) else {
+            return;
+        };
+        for (who, id) in asked.open {
+            let params = json!({ "requestId": id });
+            let cancel = RawJsonRpcMessage::notification("$/cancel_request".into(), params);
+            let cancel = cancel.expect("an object is valid params");
+            if who == HOST {
+                self.settled.insert(ask.clone());
+                self.pass_to_host(ask.0, cancel);
+            } else if let Some(viewer) = self.viewers.get(&who) {
+                (viewer.to)(cancel);
+            }
+        }
+        self.watchers.changed();
+    }
+
+    fn answer_agent(&self, ask: &AskId, answer: RawJsonRpcMessage) {
+        if let Some(link) = self.links.get(&ask.0) {
+            (link.to_agent)(answer);
+        }
+    }
+
+    // Viewers.
+
+    fn join(&mut self, to: Out) -> u64 {
+        let number = self.next();
+        let viewer = Viewer {
+            to,
+            name: String::new(),
+            can_fill_forms: false,
+            can_open_links: false,
+            demands: HashMap::new(),
+        };
+        self.viewers.insert(number, viewer);
+        number
+    }
+
+    /// What it has asked for goes on, but nobody hears of it.
+    fn leave(&mut self, viewer: u64) {
+        self.viewers.remove(&viewer);
+        self.forwarded.retain(|_, (of, _, _)| *of != viewer);
+        for id in self.sessions.keys().cloned().collect::<Vec<_>>() {
+            self.detach(viewer, &id);
+        }
+    }
+
+    /// The answer to `initialize`: the agent's own, with what a viewer can do.
+    fn initialize(&mut self, viewer: u64, params: &Map<String, Value>) -> Result<Value, Error> {
+        let about = self
+            .about
+            .as_ref()
+            .ok_or_else(|| failed("This agent has not been started yet."))?;
+        let prompt = &about["capabilities"]["session"]["prompt"];
+        let mut answer = json!({
+            "protocolVersion": about["protocolVersion"],
+            "info": about["info"],
+            "capabilities": { "session": {} },
+        });
+        if !prompt.is_null() {
+            answer["capabilities"]["session"]["prompt"] = prompt.clone();
+        }
+        if let Some(viewer) = self.viewers.get_mut(&viewer) {
+            let can = params.get("capabilities").map(|can| &can["elicitation"]);
+            let can = can.unwrap_or(&Value::Null);
+            let info = params.get("info").and_then(|info| info["name"].as_str());
+            viewer.name = info.unwrap_or_default().to_owned();
+            viewer.can_fill_forms = !can["form"].is_null();
+            viewer.can_open_links = !can["url"].is_null();
+        }
+        Ok(answer)
+    }
+
+    /// The session that `id`, or its subagent `id`, is, if `viewer` looks at it.
+    fn attached(&self, viewer: u64, id: &str) -> Option<String> {
+        let root = self.root(id);
+        let is_attached = self.sessions.get(root)?.viewers.contains(&viewer);
+        is_attached.then(|| root.to_owned())
+    }
+
+    fn attach(
+        &mut self,
+        viewer: u64,
+        id: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, Error> {
+        let session = self.sessions.get_mut(id);
+        let session = session
+            .ok_or_else(|| Error::new(-32002, format!("There is no session `{id}` here.")))?;
+        let Some(to) = self.viewers.get(&viewer) else {
+            return Err(Error::internal_error());
+        };
+        let send = |of: &str, update: &Update| (to.to)(update_of(of, update));
+        match params.get("replayFrom").map(|from| &from["type"]) {
+            None | Some(Value::Null) => {}
+            Some(from) if from == "start" => {
+                for (of, update) in session.replay.updates() {
+                    send(of, update);
+                }
+                let end = Map::from_iter([("sessionUpdate".into(), json!("replay_complete"))]);
+                send(id, &end);
+            }
+            Some(_) => return Err(invalid("unknown `replayFrom`")),
+        }
+        send(id, &session.state);
+        session.viewers.insert(viewer);
+        let answer = json!({
+            "configOptions": list(&session.config_options),
+            "availableCommands": list(&session.commands),
+        });
+        Ok(answer)
+    }
+
+    /// Ask `viewer`, who has just come to `session`, what is still open there.
+    fn ask_newcomer(&mut self, viewer: u64, session: &str) {
+        let asks = self.asks.iter().filter(|(_, ask)| ask.session == session);
+        for ask in asks.map(|(ask, _)| ask.clone()).collect::<Vec<_>>() {
+            self.ask_viewer(&ask, viewer);
+        }
+    }
+
+    fn detach(&mut self, viewer: u64, id: &str) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        if !session.viewers.remove(&viewer) {
+            return;
+        }
+        let asks = self.asks.iter_mut().filter(|(_, ask)| ask.session == id);
+        let mut left = Vec::new();
+        for (key, ask) in asks {
+            if let Some(id) = ask.open.remove(&viewer) {
+                left.push((key.clone(), id));
+            }
+        }
+        for (ask, id) in left {
+            if let Some(viewer) = self.viewers.get(&viewer) {
+                let params = json!({ "requestId": id });
+                let cancel = RawJsonRpcMessage::notification("$/cancel_request".into(), params);
+                (viewer.to)(cancel.expect("an object is valid params"));
+            }
+            self.refuse_if_alone(&ask);
+        }
+    }
+
+    /// Pass a request about something in `session` on to the agent.
+    fn forward(
+        &mut self,
+        viewer: u64,
+        session: &str,
+        request: &RawJsonRpcRequest,
+    ) -> Result<(), Error> {
+        let id = RawJsonRpcId::Str(format!("{OWN}{}", self.next()));
+        let link = self.sessions.get(session).and_then(|session| session.link);
+        let link = link.and_then(|link| Some((link, self.links.get(&link)?)));
+        let Some((number, link)) = link else {
+            return Err(failed("The agent has ended."));
+        };
+        let mut forwarded = request.clone();
+        forwarded.id = id.clone();
+        (link.to_agent)(forwarded.into());
+        self.forwarded
+            .insert(id, (viewer, number, request.id.clone()));
+        Ok(())
+    }
+
+    fn take_back(&mut self, viewer: u64, id: Option<&Value>) {
+        let id = id.and_then(|id| serde_json::from_value::<RawJsonRpcId>(id.clone()).ok());
+        let viewer = self.viewers.get_mut(&viewer);
+        if let (Some(id), Some(viewer)) = (id, viewer) {
+            viewer.demands.remove(&id);
+        }
+    }
+
+    fn answer_viewer(
+        &mut self,
+        viewer: u64,
+        request: Option<&RawJsonRpcId>,
+        answer: Result<Value, Error>,
+    ) {
+        if let (Some(viewer), Some(id)) = (self.viewers.get_mut(&viewer), request) {
+            viewer.demands.remove(id);
+            (viewer.to)(RawJsonRpcMessage::response(id.clone(), answer));
+        }
+    }
+
+    fn pass_answer(&self, viewer: u64, to: RawJsonRpcId, mut answer: RawJsonRpcResponse) {
+        match &mut answer {
+            RawJsonRpcResponse::Result { id, .. } | RawJsonRpcResponse::Error { id, .. } => {
+                *id = to
+            }
+        }
+        if let Some(viewer) = self.viewers.get(&viewer) {
+            (viewer.to)(answer.into());
+        }
+    }
+
+    fn demand_done(&mut self, demand: &Demand, message: Option<String>) {
+        let session = self.sessions.get_mut(&demand.session);
+        let answer = match (&demand.what, message, session) {
+            (Wanted::Cancel, ..) | (_, _, None) => return,
+            (Wanted::SetOption { .. }, _, Some(session)) => {
+                json!({ "configOptions": list(&session.config_options) })
+            }
+            (Wanted::Prompt(_), Some(message), _) => json!({ "messageId": message }),
+            // ACP wants the ID that the message has in the session, which is not known before the agent
+            // repeats it there.
+            (Wanted::Prompt(prompt), None, Some(session)) => {
+                let text = text_of(prompt);
+                match session.replay.prompt_after(demand.prompts, &text) {
+                    Some(message) => json!({ "messageId": message }),
+                    None => {
+                        session
+                            .unheard
+                            .extend(demand.request.clone().map(|request| Unheard {
+                                viewer: demand.viewer,
+                                request,
+                                text,
+                            }));
+                        return;
+                    }
+                }
+            }
+        };
+        self.answer_viewer(demand.viewer, demand.request.as_ref(), Ok(answer));
+    }
+
+    /// The agent has repeated a prompt.
+    fn heard(&mut self, session: &str, message: &str, update: &Update) {
+        let Some(session) = self.sessions.get_mut(session) else {
+            return;
+        };
+        let content = match update.get("content") {
+            Some(Value::Array(blocks)) => text_of(blocks),
+            Some(block) => text_of(std::slice::from_ref(block)),
+            None => String::new(),
+        };
+        let at = session
+            .unheard
+            .iter()
+            .position(|prompt| prompt.text.starts_with(&content));
+        if let Some(at) = at {
+            let prompt = session.unheard.remove(at);
+            let answer = json!({ "messageId": message });
+            self.answer_viewer(prompt.viewer, Some(&prompt.request), Ok(answer));
+        }
+    }
+}
+
+/// What the IDs made here begin with.
+const OWN: &str = "hub-";
+
+impl Session {
+    /// One that a request with `params` opens.
+    fn new(params: &Map<String, Value>) -> Self {
+        let state = json!({ "sessionUpdate": "state_update", "state": "idle" });
+        Self {
+            cwd: text(params, "cwd").into(),
+            title: None,
+            start: None,
+            link: None,
+            is_repeated: false,
+            prompt: None,
+            config_options: Value::Null,
+            commands: Value::Null,
+            state: state.as_object().cloned().unwrap_or_default(),
+            updated: Utc::now(),
+            replay: Replay::default(),
+            viewers: BTreeSet::new(),
+            unheard: Vec::new(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        text(&self.state, "state") != "idle"
+    }
+
+    /// Take over what an answer says of the options and commands.
+    fn learn(&mut self, result: &Value) {
+        for (known, field) in [
+            (&mut self.config_options, "configOptions"),
+            (&mut self.commands, "availableCommands"),
+        ] {
+            if let Some(value) = result.get(field) {
+                *known = value.clone();
+            }
+        }
+    }
+}
+
+fn failed(why: &str) -> Error {
+    Error::new(ErrorCode::INTERNAL_ERROR, why)
+}
+
+fn invalid(why: &str) -> Error {
+    Error::new(ErrorCode::INVALID_PARAMS, why)
+}
+
+fn update_of(session: &str, update: &Update) -> RawJsonRpcMessage {
+    let params = json!({ "sessionId": session, "update": update });
+    RawJsonRpcMessage::notification("session/update".into(), params)
+        .expect("an object is valid params")
+}
+
+/// No, once: not a lasting rule, and never an option whose meaning is not known.
+fn refusal(request: &RawJsonRpcRequest) -> Value {
+    if &*request.method == "elicitation/create" {
+        return json!({ "action": "decline" });
+    }
+    let options = object(&request.params)
+        .get("options")
+        .and_then(Value::as_array);
+    let no = options.and_then(|options| {
+        let mut options = options.iter();
+        options.find(|option| option["kind"] == "reject_once")
+    });
+    match no {
+        Some(no) => json!({ "outcome": { "outcome": "selected", "optionId": no["optionId"] } }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
+fn text_of(blocks: &[Value]) -> String {
+    let texts = blocks.iter().filter_map(|block| block["text"].as_str());
+    texts.collect()
+}
+
+fn list(value: &Value) -> Value {
+    if value.is_array() {
+        value.clone()
+    } else {
+        json!([])
+    }
+}
+
+fn text<'a>(fields: &'a Map<String, Value>, key: &str) -> &'a str {
+    fields.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn object(params: &Option<RawJsonRpcParams>) -> &Map<String, Value> {
+    static NONE: LazyLock<Map<String, Value>> = LazyLock::new(Map::new);
+    match params {
+        Some(RawJsonRpcParams::Object(params)) => params,
+        _ => &NONE,
+    }
+}

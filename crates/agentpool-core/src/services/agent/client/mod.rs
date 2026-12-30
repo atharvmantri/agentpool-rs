@@ -6,6 +6,7 @@ mod convert;
 #[cfg(test)]
 mod fixture_tests;
 mod hooked;
+mod hub;
 #[cfg(feature = "remote")]
 mod remote;
 mod terminal_auth;
@@ -21,6 +22,8 @@ use convert::{
     handle_session_update, llm_protocol_to_wire, permission_subject, register_announced_subagents,
 };
 use hooked::Hooked;
+use hub::Hubbed;
+pub use hub::{Demand, Hub, Lobby, Start, Wanted};
 pub use terminal_auth::spawn_terminal_auth;
 use v1_compat::V1Compat;
 
@@ -53,7 +56,9 @@ use agent_client_protocol::v2::schema::{
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo, SentRequest, UntypedMessage, V2};
+use agent_client_protocol::{
+    Agent, ByteStreams, Client, ConnectTo, SentRequest, UntypedMessage, V2,
+};
 use async_channel::{Receiver, Sender};
 
 use super::config::file_to_content_block_async;
@@ -74,6 +79,7 @@ use crate::services::local_tools_mcp::{
     Approval, ApprovalKind, ApprovalRequest, Approver, LocalToolsMcpServer, McpNotifier,
 };
 use crate::services::workspace_mcp::WorkspaceMcpServer;
+use crate::shared_server::{SharedServer, Wants};
 
 type PendingPermissions = Arc<Mutex<HashMap<u64, Sender<PermissionDecision>>>>;
 type PendingElicitations = Arc<Mutex<HashMap<u64, Sender<ElicitationDecision>>>>;
@@ -637,6 +643,17 @@ fn blocks_to_json(blocks: &[ContentBlock]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn blocks_of_json(blocks: Vec<serde_json::Value>) -> Vec<ContentBlock> {
+    let blocks = blocks.into_iter();
+    blocks
+        .filter_map(|block| serde_json::from_value(block).ok())
+        .collect()
+}
+
+fn cannot_answer() -> agent_client_protocol::Error {
+    agent_client_protocol::Error::new(ErrorCode::InternalError, "Nobody can answer this here.")
+}
+
 /// Submit `blocks` with an ACP v2 `IdempotencyKey` (reusing `requested_key` on retry, or
 /// generating a fresh key) so transient failures can be retried safely without duplicating turns.
 async fn dispatch_prompt_blocks_with_idempotency(
@@ -900,7 +917,8 @@ async fn wait_for_connect(
             | AgentRequest::DeleteSession { .. }
             | AgentRequest::SetConfigOption { .. }
             | AgentRequest::RespondPermission { .. }
-            | AgentRequest::RespondElicitation { .. } => {}
+            | AgentRequest::RespondElicitation { .. }
+            | AgentRequest::CannotAnswer { .. } => {}
         }
     }
     None
@@ -931,6 +949,18 @@ fn explain_agent_exit(err: anyhow::Error, command: &str) -> anyhow::Error {
     )
 }
 
+/// The connection to an agent of the shared server for the profile file `agents`.
+fn shared_transport(
+    agents: &Path,
+    agent: String,
+) -> anyhow::Result<impl ConnectTo<Client> + use<>> {
+    let server = SharedServer::find(agents);
+    let server = server.ok_or_else(|| anyhow::anyhow!("The shared server is gone."))?;
+    let stream = smol::Async::new(server.connect_for(Wants::Agent(agent))?)?;
+    let (read, write) = smol::io::split(stream);
+    Ok(ByteStreams::new(write, read))
+}
+
 async fn run_single_connection(
     target: AgentLaunchTarget,
     cwd: PathBuf,
@@ -941,7 +971,26 @@ async fn run_single_connection(
 ) -> anyhow::Result<ConnectionExit> {
     #[allow(unused_mut)]
     let mut deferred_requests: VecDeque<AgentRequest> = VecDeque::new();
+    let mut setup = setup;
     let resolved_target = match target {
+        AgentLaunchTarget::Shared { agents, agent, .. } => {
+            let label = format!("{agent} on the shared server");
+            let transport = smol::unblock(move || shared_transport(&agents, agent)).await?;
+            setup.joins_only = true;
+            return run_connection_with_transport_and_bridge_with_options(
+                transport,
+                &label,
+                Vec::new(),
+                cwd,
+                setup,
+                McpAcpBridge::new(),
+                request_rx,
+                event_tx,
+                INITIALIZE_TIMEOUT,
+                deferred_requests,
+            )
+            .await;
+        }
         #[cfg(feature = "registry")]
         AgentLaunchTarget::Registry {
             name,
@@ -1215,9 +1264,12 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
     }
 
     let hooks = initial_setup.hooks.as_deref().cloned();
-    let transport = Hooked {
-        transport: V1Compat(transport),
-        hooks: hooks.map(|hooks| hooks.or_name(&base_command)),
+    let transport = Hubbed {
+        transport: Hooked {
+            transport: V1Compat(transport),
+            hooks: hooks.map(|hooks| hooks.or_name(&base_command)),
+        },
+        hub: initial_setup.hub.clone(),
     };
     let result = Client
         .v2()
@@ -1321,7 +1373,8 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                 ),
                             ))
                         }
-                        WaitOutcome::User(Ok(PermissionDecision::Cancelled) | Err(_)) => {
+                        WaitOutcome::User(Err(_)) => responder.respond_with_error(cannot_answer()),
+                        WaitOutcome::User(Ok(PermissionDecision::Cancelled)) => {
                             responder.respond(RequestPermissionResponse::new(
                                 RequestPermissionOutcome::Cancelled(
                                     CancelledPermissionOutcome::new(),
@@ -1400,11 +1453,10 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                 agent_client_protocol::Error::request_cancelled(),
                             )
                         }
-                        WaitOutcome::User(decision) => responder.respond(
-                            elicitation_decision_to_response(
-                                decision.unwrap_or(ElicitationDecision::Cancel),
-                            ),
-                        ),
+                        WaitOutcome::User(Err(_)) => responder.respond_with_error(cannot_answer()),
+                        WaitOutcome::User(Ok(decision)) => {
+                            responder.respond(elicitation_decision_to_response(decision))
+                        }
                     }
                 })
             },
@@ -1646,8 +1698,8 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
             // 2. Build shared worker context and spawn initial v2 session creation so
             //    even an elicitation/permission sent mid-`session/new` can be answered
             //    immediately via the non-blocking `cmd_rx` loop below.
-            let defer_initial_session = initial_setup.defer_initial_session
-                && capabilities.can_session_options;
+            let defer_initial_session = initial_setup.joins_only
+                || initial_setup.defer_initial_session && capabilities.can_session_options;
             let ctx = ConnectionCtx {
                 connection: connection.clone(),
                 abs_cwd,
@@ -1990,10 +2042,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
 
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
-                                let mut blocks: Vec<ContentBlock> = raw_blocks
-                                    .into_iter()
-                                    .filter_map(|val| serde_json::from_value(val).ok())
-                                    .collect();
+                                let mut blocks = blocks_of_json(raw_blocks);
                                 if blocks.is_empty() && !fallback_content.is_empty() {
                                     blocks.push(ContentBlock::Text(TextContent::new(
                                         fallback_content.clone(),
@@ -2030,6 +2079,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                             id,
                             content,
                             files,
+                            raw_blocks,
                         } => {
                             let handle = {
                                 let st = ctx.lock_state();
@@ -2038,8 +2088,11 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                             let task_ctx = ctx.clone();
                             let _ = connection.spawn(async move {
                                 let caps = &task_ctx.capabilities.prompt;
-                                let blocks =
-                                    prompt_content_blocks(&content, files, Vec::new(), caps).await;
+                                let blocks = if raw_blocks.is_empty() {
+                                    prompt_content_blocks(&content, files, Vec::new(), caps).await
+                                } else {
+                                    blocks_of_json(raw_blocks)
+                                };
                                 let result = match &handle {
                                     Some(active) => steer(&task_ctx, active, blocks).await,
                                     None => Err("This session is not open.".to_string()),
@@ -3003,6 +3056,15 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                 && let Some(tx) = guard.remove(&request_id)
                             {
                                 let _ = tx.try_send(decision);
+                            }
+                        }
+                        AgentRequest::CannotAnswer { request_id } => {
+                            // Without its sender, whoever waits gives up.
+                            if let Ok(mut guard) = cmd_perm_map.lock() {
+                                guard.remove(&request_id);
+                            }
+                            if let Ok(mut guard) = cmd_elicit_map.lock() {
+                                guard.remove(&request_id);
                             }
                         }
                     },

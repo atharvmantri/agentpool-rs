@@ -259,15 +259,51 @@ impl HeadlessConnection {
         });
     }
 
-    /// Bring a prompt into the turn that runs in `session`. What came of it is told as
+    /// Send a prompt that is content blocks already; `summary` is what they say.
+    pub fn prompt_blocks(&mut self, session: &str, summary: &str, blocks: Vec<serde_json::Value>) {
+        if let Some(thread) = self.sessions.get_mut(session) {
+            thread.push_user_message(summary, Vec::new());
+        }
+        self.record_outgoing("session/prompt", truncate_prompt_summary(summary));
+        self.send(AgentRequest::PromptBlocks {
+            session_id: Some(session.to_owned()),
+            fallback_content: summary.to_owned(),
+            raw_blocks: blocks,
+            idempotency_key: None,
+        });
+    }
+
+    /// Nobody here can answer a request. If other clients share the connection, they still can.
+    pub fn cannot_answer(&mut self, request_id: u64) {
+        for thread in self
+            .sessions
+            .values_mut()
+            .chain(std::iter::once(&mut self.fallback_thread))
+        {
+            thread.resolve_permission(request_id);
+            thread.resolve_elicitation(request_id);
+        }
+        self.record_outgoing("cannot answer", format!("#{request_id}"));
+        self.send(AgentRequest::CannotAnswer { request_id });
+    }
+
+    /// Bring a prompt into the turn that runs in `session`: its text and files, or else `blocks`. What came of it is told as
     /// [`AgentEvent::SteerAnswered`] with `id`. It is in the thread once the agent repeats it.
-    pub fn steer(&mut self, session: &str, id: u64, content: String, files: Vec<PathBuf>) {
+    pub fn steer(
+        &mut self,
+        session: &str,
+        id: u64,
+        content: String,
+        files: Vec<PathBuf>,
+        blocks: Vec<serde_json::Value>,
+    ) {
         self.record_outgoing("steer", truncate_prompt_summary(&content));
         self.send(AgentRequest::Steer {
             session_id: session.to_owned(),
             id,
             content,
             files,
+            raw_blocks: blocks,
         });
     }
 

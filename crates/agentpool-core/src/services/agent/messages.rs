@@ -123,6 +123,13 @@ pub struct SessionSetupOptions {
     /// The user's hooks on all messages of the connection. Read from `Connect` only.
     #[serde(skip)]
     pub hooks: Option<Box<HookSetup>>,
+    /// Where other clients can join this connection. Read from `Connect` only.
+    #[serde(skip)]
+    pub hub: Option<super::Hub>,
+    /// The agent is another client's, whose sessions are joined: never begin one unasked. Set for
+    /// [`AgentLaunchTarget::Shared`].
+    #[serde(skip)]
+    pub joins_only: bool,
 }
 
 /// Where the hooks of a connection are, and what they are told about its agent.
@@ -232,6 +239,8 @@ pub enum AgentRequest {
         id: u64,
         content: String,
         files: Vec<PathBuf>,
+        /// Instead of these, if there are any.
+        raw_blocks: Vec<serde_json::Value>,
     },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel { session_id: Option<String> },
@@ -316,6 +325,8 @@ pub enum AgentRequest {
         request_id: u64,
         decision: ElicitationDecision,
     },
+    /// Nobody here can answer a pending permission or elicitation request: that is an error, not a no.
+    CannotAnswer { request_id: u64 },
 }
 
 /// Typed value payload for `session/set_config_option`.

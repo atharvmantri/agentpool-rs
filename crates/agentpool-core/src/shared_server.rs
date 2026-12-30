@@ -3,15 +3,15 @@
 //! While the server runs, a file that only the user can read has its port and two secrets. A client
 //! connects to 127.0.0.1 and sends one line with the first secret, the server answers with one line
 //! that has the second. So the server serves nobody else, and a client does not talk to whatever
-//! has the port of a server that is gone. From then on the connection is MCP as on stdio: one
-//! JSON-RPC message per line.
+//! has the port of a server that is gone. From then on the connection is MCP as on stdio, or ACP if the
+//! client has said so: one JSON-RPC message per line.
 
 use std::io::{BufRead as _, BufReader, Error, ErrorKind, Read as _, Result, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -53,6 +53,90 @@ pub struct Hello {
     /// End the server.
     #[serde(default)]
     pub stop: bool,
+    #[serde(default)]
+    pub wants: Wants,
+}
+
+/// What a connection is for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wants {
+    /// The tools of the server, over MCP.
+    #[default]
+    Tools,
+    /// The list of the sessions, over ACP.
+    Sessions,
+    /// The agent with this ID, over ACP: its sessions here, to look at them and take part.
+    Agent(String),
+}
+
+/// A session of an agent of the server, from the first prompt on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedSession {
+    /// The ID of its profile.
+    pub agent: String,
+    pub agent_name: String,
+    pub session: String,
+    pub cwd: PathBuf,
+    pub title: String,
+    pub updated_at: DateTime<Utc>,
+    /// Who has begun it, and the script if it was one.
+    pub client: Option<String>,
+    pub script: Option<String>,
+    pub state: SharedState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharedState {
+    Running,
+    /// For an answer of a user.
+    Waiting,
+    Idle,
+}
+
+/// What ACP has no field for, in `_meta`.
+#[derive(Serialize, Deserialize)]
+struct Mark {
+    agent: String,
+    agent_name: String,
+    client: Option<String>,
+    script: Option<String>,
+    state: SharedState,
+}
+
+const MARK: &str = "agentpool";
+
+impl SharedSession {
+    /// ACP's `SessionInfo`.
+    pub fn info(&self) -> Value {
+        let mark = Mark {
+            agent: self.agent.clone(),
+            agent_name: self.agent_name.clone(),
+            client: self.client.clone(),
+            script: self.script.clone(),
+            state: self.state,
+        };
+        json!({
+            "sessionId": self.session, "cwd": self.cwd, "title": self.title,
+            "updatedAt": self.updated_at.to_rfc3339(), "_meta": { MARK: mark },
+        })
+    }
+
+    fn of(info: &Value) -> Option<Self> {
+        let mark = Mark::deserialize(&info["_meta"][MARK]).ok()?;
+        Some(Self {
+            agent: mark.agent,
+            agent_name: mark.agent_name,
+            session: info["sessionId"].as_str()?.to_owned(),
+            cwd: info["cwd"].as_str()?.into(),
+            title: info["title"].as_str().unwrap_or_default().to_owned(),
+            updated_at: info["updatedAt"].as_str()?.parse().ok()?,
+            client: mark.client,
+            script: mark.script,
+            state: mark.state,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,13 +267,17 @@ impl SharedServer {
         Ok(serde_json::to_string(&welcome)? + "\n")
     }
 
-    /// The client's side: a connection for MCP. An error, soon, if the server is gone or has another
+    /// The client's side: a connection for the tools. An error, soon, if the server is gone or has another
     /// version.
     pub fn connect(&self) -> Result<TcpStream> {
+        self.connect_for(Wants::Tools)
+    }
+
+    pub fn connect_for(&self, wants: Wants) -> Result<TcpStream> {
         if !self.is_same_version() {
             return Err(Error::other("another version"));
         }
-        let (stream, version) = self.greet(false)?;
+        let (stream, version) = self.greet(false, wants)?;
         if version != VERSION {
             return Err(Error::other("another version"));
         }
@@ -198,12 +286,45 @@ impl SharedServer {
 
     /// Whether the server runs, of whichever version.
     pub fn is_there(&self) -> bool {
-        self.greet(false).is_ok()
+        self.greet(false, Wants::Tools).is_ok()
     }
 
     /// Have the server end, with its agents. Also one of another version.
     pub fn stop(&self) -> Result<()> {
-        self.greet(true).map(drop)
+        self.greet(true, Wants::Tools).map(drop)
+    }
+
+    /// Follow the sessions of the server: `seen` gets all of them at once and after each change, the
+    /// last used first, until it returns `false` or the server is gone. Blocks.
+    pub fn follow_sessions(&self, mut seen: impl FnMut(Vec<SharedSession>) -> bool) -> Result<()> {
+        let mut stream = self.connect_for(Wants::Sessions)?;
+        let mut lines = BufReader::new(stream.try_clone()?).lines();
+        let mut ask = |id: u64, method: &str, params: Value| {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            stream.write_all(format!("{request}\n").as_bytes())
+        };
+        let info = json!({ "name": "agentpool-rs", "version": VERSION });
+        ask(
+            0,
+            "initialize",
+            json!({ "protocolVersion": 2, "info": info, "capabilities": {} }),
+        )?;
+        let mut asked = 1;
+        ask(asked, "session/list", json!({}))?;
+        while let Some(line) = lines.next().transpose()? {
+            let message: Value = serde_json::from_str(&line)?;
+            if message["method"] == "session/update" {
+                asked += 1;
+                ask(asked, "session/list", json!({}))?;
+            } else if message["id"] == asked {
+                let infos = message["result"]["sessions"].as_array();
+                let sessions = infos.into_iter().flatten().filter_map(SharedSession::of);
+                if !seen(sessions.collect()) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What the server is doing.
@@ -251,7 +372,7 @@ impl SharedServer {
     }
 
     /// The connection and the version of the server.
-    fn greet(&self, stop: bool) -> Result<(TcpStream, String)> {
+    fn greet(&self, stop: bool, wants: Wants) -> Result<(TcpStream, String)> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
         let mut stream = TcpStream::connect_timeout(&address, CONNECT_LIMIT)?;
         let _ = stream.set_nodelay(true);
@@ -260,6 +381,7 @@ impl SharedServer {
             version: VERSION.to_owned(),
             cwd: std::env::current_dir().ok(),
             stop,
+            wants,
         };
         let deadline = Instant::now() + WELCOME_LIMIT;
         stream.set_write_timeout(Some(WELCOME_LIMIT))?;

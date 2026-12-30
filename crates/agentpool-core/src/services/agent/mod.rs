@@ -10,8 +10,13 @@ mod profiles;
 #[cfg(feature = "registry")]
 mod registry;
 
+/// For the transport of a [`Hub`]'s clients.
+pub use agent_client_protocol::{Channel, TransportFrame};
 pub use auto_approve::auto_approve_args;
-pub use client::{run_acp_worker, run_acp_worker_with_workspace_mcp, spawn_terminal_auth};
+pub use client::{
+    Demand, Hub, Lobby, Start, Wanted, run_acp_worker, run_acp_worker_with_workspace_mcp,
+    spawn_terminal_auth,
+};
 pub use config::AcpLaunchConfig;
 pub use messages::{
     AgentEvent, AgentRequest, AuthMethodKindUi, AuthStateUi, AuthStatusInfo, BackgroundWorkUi,
