@@ -98,6 +98,20 @@ fn a_program_asks_agents_and_goes_on() {
 }
 
 #[test]
+fn a_program_gets_the_files_of_pictures() {
+    let mut client = Client::with_tasks();
+    let (found, _) = client.script(
+        r#"const { text, media } = await ask({ agent: "fake", prompt: "media a png" });
+        const ended = await event("turn_ended");
+        return { text, media, same: ended.media[0].file === media[0].file }"#,
+    );
+    let file = found["media"][0]["file"].as_str().unwrap();
+    assert_eq!(std::fs::read(file).unwrap().len(), 8);
+    let media = json!([{ "type": "image/png", "bytes": 8, "file": file }]);
+    assert_eq!(found, json!({ "text": "a", "media": media, "same": true }));
+}
+
+#[test]
 fn a_program_has_its_arguments_and_the_other_tools() {
     let mut client = Client::with_tasks();
     let task = client.start_script_with(json!({

@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, watch};
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
 use crate::events::{self, Events};
+use crate::media::{self, Medium};
 use crate::prompts::{Caller, start_of};
 use crate::questions::{Question, Reply};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
@@ -150,6 +151,8 @@ pub struct Answer {
     pub text: String,
     /// What was handed in with the prompt's tool.
     pub data: Option<Value>,
+    /// The pictures and sound in what it has said.
+    pub media: Vec<Medium>,
     /// Why the turn ended, unless it simply was done.
     pub stop_reason: Option<String>,
     pub failed: bool,
@@ -211,6 +214,12 @@ impl Answer {
         }
         if !self.added.is_empty() {
             fields.insert("user_added".into(), json!(self.added));
+        }
+        if !self.media.is_empty() {
+            fields.insert(
+                "media".into(),
+                self.media.iter().map(Medium::describe).collect(),
+            );
         }
         if let Some(worktree) = &self.worktree {
             fields.insert("worktree".into(), worktree.describe());
@@ -951,6 +960,7 @@ impl Agent {
                    of the prompt that has begun the turn."
                     .into(),
             data: None,
+            media: Vec::new(),
             stop_reason: None,
             failed: false,
             worktree: None,
@@ -1121,8 +1131,10 @@ impl Agent {
             let text = std::mem::take(&mut answer.text);
             let reminder = answers::REMINDER.to_owned();
             let added = std::mem::take(&mut answer.added);
+            let media = std::mem::take(&mut answer.media);
             answer = self.turn(session, reminder, Vec::new(), None, user).await?;
             answer.added.splice(..0, added);
+            answer.media.splice(..0, media);
             answer.text = format!("{text}\n\n{}", answer.text).trim().to_owned();
         }
         match waiting.end() {
@@ -1237,27 +1249,30 @@ impl Agent {
                 Step::Answer(question, reply) => self.lock().reply(session, question, reply),
             }
         };
-        let (text, _, error) = {
+        let ((text, _, error), media) = {
             let mut state = self.lock();
             let turn = state.turns.get_mut(session);
             added = turn.map(|turn| std::mem::take(&mut turn.added));
             let entries = state.thread(session).map_or(&[][..], |t| t.entries());
-            extract_turn_outcome(entries, before, None)
+            let media = media::of(entries.get(before..).unwrap_or_default());
+            (extract_turn_outcome(entries, before, None), media)
         };
+        let media = media::save(media).await;
 
         let (stop_reason, rejected) = match end {
             Ok(reason) => (reason.filter(|reason| reason != "end_turn"), None),
             Err(error) => (None, Some(error)),
         };
         let failed = rejected.is_some()
-            || (text.is_empty() && error.is_some())
+            || (text.is_empty() && media.is_empty() && error.is_some())
             || stop_reason.as_ref().is_some_and(|r| r.starts_with("error"));
         Ok(Answer {
             agent: self.profile.id.clone(),
             session: session.to_owned(),
             data: None,
+            media,
             text: match rejected.or(error) {
-                Some(error) if text.is_empty() => error,
+                Some(error) if failed && text.is_empty() => error,
                 Some(error) if failed => format!("{text}\n\n{error}"),
                 _ => text,
             },

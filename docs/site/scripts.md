@@ -59,6 +59,7 @@ There are no files, network or processes: agents have those.
 | `text` | the answer |
 | `value` | with a `schema`: the data |
 | `worktree` | with `worktree`: its `folder`, and the `commits` and `diff` in it, or `removed` if nothing was changed |
+| `media` | pictures and sound in the answer, a list of `{type, bytes, file}`. The [files](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pictures-and-sound) stay for a week; `files` of another `ask` takes them |
 | `picked` | with a `pick`: who was picked and why |
 | `stopped_early` | why, if the agent has stopped before it was done |
 | `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |

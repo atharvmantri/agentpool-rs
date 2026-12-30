@@ -114,9 +114,11 @@ Prioritized plan for evolving `agentpool-rs` from its current ACP v2 foundation 
 
 What is agreed or waits for something, for `agentpool-mcp`. Next first.
 
-- [ ] **Pictures and sound in an answer** *(agreed, after 0.13.0)*. The core reads them (`AgentImageChunk`, `AgentAudioChunk`), but
-  `ask_agent` gives back only the text. MCP has content for both, so a chart or a screenshot could go straight to the caller. To decide
-  while building: a limit on the size (a file with a link above it), and what `run_script` gets (a file rather than base64).
+- [x] **Pictures and sound in an answer** *(2026-12-30)*. They come as MCP content after the text, up to 3.5 MB each and 8 MB in all, and
+  each is a file for a week, which is all that `run_script` gets (`media.rs`).
+- [ ] **Pictures that tools return** *(proposal)*. On 2026-12-30 neither Codex nor Claude Code nor Antigravity put a picture into its answer.
+  Codex sends a generated one as content of the tool call (kind `other`, with the path of its own file as `uri`), Claude Code any image
+  file it reads (kind `read`), Antigravity nothing. The core makes `[image: image/png]` of both. So: take those of calls that aren't a `read`.
 - [ ] **What a running prompt has used** *(agreed 2026-12-30, together with pictures and sound)*. The core hears it from the agents (`UsageUpdated`: context used and its
   size, cost, running total; `TokenUsage`), the server drops it. `running_prompts` could tell for each session context used and size, tokens and
   cost so far, and `ask_agent` the same with its answer, so that a caller knows whether a session has room for a follow-up. An agent that

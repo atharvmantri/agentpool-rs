@@ -27,6 +27,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   tells what it has changed. See [below](#worktrees).
 - **Data instead of text.** With a `schema`, the answer matches that JSON Schema. See
   [below](#answers-after-a-schema).
+- **Pictures and sound** that an agent puts into its answer come after the text. See
+  [below](#pictures-and-sound).
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
 - **Something to say while it works.** With `delivery`, a prompt also gets to a session that is busy. See
@@ -160,6 +162,26 @@ The result has the data in its `structuredContent`, with what else there is to s
   user is asked if another agent does.
 - Agents start the tool's server themselves (`agentpool-mcp answer`, which only passes on to the
   running server). A remote agent has to support MCP over ACP for it.
+
+## Pictures and sound
+
+What an agent puts into its answer besides text comes as MCP image and audio content after the text, in the same order.
+Each is also in a file, as a model that sees a picture can't write it to disk:
+
+```text
+session: 01a2b3
+media: /home/me/.local/state/agentpool-rs/media/261230-154233120-1.png (image/png, 849 KB)
+media: /home/me/.local/state/agentpool-rs/media/261230-154233121-1.png (image/png, 5.2 MB, only in the file)
+```
+
+- **Only in the file** is what has more than 3.5 MB, or would bring the result above 8 MB in all, those of
+  [several](#several-at-once) agents together. The same goes for what isn't PNG, JPEG, GIF, WebP, WAV, MP3, Ogg or FLAC, such
+  as SVG, which models don't take as a picture. The type is read from the data, not taken from the agent.
+- With a `schema` the data stays the answer, and the files are in its `structuredContent` as
+  `"media": [{"type": "image/png", "bytes": 848388, "file": "/..."}]`. A script gets the same, and no content.
+- The server removes files after a week, when it starts or saves another one. Copy what you want to keep.
+- It is only what the agent says in its answer, not what its tools return. Codex, for example, returns generated pictures
+  as the result of a tool.
 
 ## Worktrees
 

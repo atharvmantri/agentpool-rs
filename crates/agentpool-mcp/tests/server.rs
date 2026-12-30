@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use agentpool_core::shared_server::SharedServer;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 #[path = "server/scripts.rs"]
@@ -2039,6 +2041,92 @@ fn an_answer_after_a_schema_can_come_from_a_worktree() {
 }
 
 /// To ask the best `count` of the agents `fake`, `many` and `other`.
+/// What content there is besides text: kind, type and first bytes.
+fn media(result: &Value) -> Vec<(String, String, Vec<u8>)> {
+    let content = result["content"].as_array().unwrap().iter();
+    let media = content.filter(|block| block.get("data").is_some());
+    let media = media.map(|block| {
+        let text = |name: &str| block[name].as_str().unwrap().to_owned();
+        let mut bytes = BASE64.decode(text("data")).unwrap();
+        bytes.truncate(4);
+        (text("type"), text("mimeType"), bytes)
+    });
+    media.collect()
+}
+
+/// The files that an answer names, with what is said of each.
+fn media_files(about: &str) -> Vec<(PathBuf, String)> {
+    let lines = about.lines().filter_map(|l| l.strip_prefix("media: "));
+    let files = lines.map(|line| {
+        let (file, what) = line.rsplit_once(" (").expect(line);
+        (PathBuf::from(file), what.trim_end_matches(')').to_owned())
+    });
+    files.collect()
+}
+
+#[test]
+fn pictures_and_sound_come_after_the_text_and_in_files() {
+    let mut client = Client::with_tasks();
+    let task = client.start(
+        "media one png two wav svg junk png:3500001 three",
+        json!({}),
+    );
+    let result = client.wait(&task)["result"].clone();
+    let (text, about) = texts(&result);
+    assert_eq!(text, "one two three");
+    let png = || ("image".into(), "image/png".into(), b"\x89PNG".to_vec());
+    let wav = ("audio".into(), "audio/wav".into(), b"RIFF".to_vec());
+    assert_eq!(media(&result), [png(), wav]);
+    let files = media_files(&about);
+    let said: Vec<&str> = files.iter().map(|(_, said)| &**said).collect();
+    let expected = [
+        "image/png, 1 KB",
+        "audio/wav, 1 KB",
+        "image/svg+xml, 1 KB, only in the file",
+        "application/octet-stream, 1 KB, only in the file",
+        "image/png, 3.5 MB, only in the file",
+    ];
+    assert_eq!(said, expected, "{about}");
+    let sizes = files.iter().map(|(file, _)| {
+        let folder = file.parent().unwrap();
+        assert!(folder.starts_with(client.folder.path()) && folder.ends_with("media"));
+        std::fs::metadata(file).unwrap().len()
+    });
+    assert_eq!(sizes.collect::<Vec<_>>(), [8, 16, 6, 4, 3_500_001]);
+
+    // Without a text there is none, and with a schema the data stays the answer.
+    let task = client.start("media png", json!({}));
+    let result = client.wait(&task)["result"].clone();
+    assert!(texts(&result).0.starts_with("session: "), "{result}");
+    assert_eq!(media(&result), [png()]);
+    let task = client.start("media png\n{\"count\": 2}", json!({ "schema": count() }));
+    let result = client.wait(&task)["result"].clone();
+    let fields = &result["structuredContent"];
+    assert_eq!(fields["answer"], json!({ "count": 2 }), "{result}");
+    assert_eq!(fields["media"][0]["type"], "image/png", "{result}");
+    assert_eq!(media(&result), [png()]);
+}
+
+#[test]
+fn all_media_of_several_answers_count_together() {
+    let mut client = Client::with_tasks();
+    let task = client.start("media a png:3000000 png:3000000 png", several(2, false));
+    let result = client.wait(&task)["result"].take();
+    let content = result["content"].as_array().unwrap().iter();
+    let kinds: Vec<&str> = content.map(|it| it["type"].as_str().unwrap()).collect();
+    // Of the second one only the last fits.
+    let expected = ["text", "image", "image", "image", "text", "image", "text"];
+    assert_eq!(kinds, expected);
+    let second = result["content"][4]["text"].as_str().unwrap();
+    assert!(second.starts_with("2. other "), "{second}");
+    assert!(second.ends_with("\n\na"), "{second}");
+    let files = media_files(second);
+    let shown = files
+        .iter()
+        .map(|(_, said)| !said.ends_with("only in the file"));
+    assert_eq!(shown.collect::<Vec<_>>(), [false, false, true], "{second}");
+}
+
 fn several(count: usize, same_vendor: bool) -> Value {
     let pick = json!({
         "best": "coding_agent", "agents": ["fake", "many", "other"], "count": count,

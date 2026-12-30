@@ -7,6 +7,7 @@ mod answers;
 mod antigravity;
 mod events;
 mod hooks;
+mod media;
 mod models;
 mod past;
 mod pick;

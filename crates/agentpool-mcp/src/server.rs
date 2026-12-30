@@ -33,6 +33,7 @@ use crate::agent::{
 use crate::answers::{Answers, Schema};
 use crate::events::Events;
 use crate::hooks::{self, HOOKS, SET_HOOK, TRY_HOOK};
+use crate::media;
 use crate::models::{self, Models};
 use crate::past::{self, PAST_SESSIONS, Past};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
@@ -259,6 +260,7 @@ impl Agents {
                 tokio::spawn(async move { agents.fulfil(demand).await });
             }
         });
+        tokio::task::spawn_blocking(media::tidy);
         if !idle.is_zero() {
             tokio::spawn(Self::end_idle(Arc::downgrade(&agents), idle));
         }
@@ -1711,8 +1713,14 @@ fn answer_result(asking: Result<Asking>) -> CallToolResult {
         let picked = format!("picked: {picked}\n{}", choice.unwrap_or_default());
         picked.trim_end().to_owned()
     });
-    let content = [answer.shown(), about(&answer, picked.as_deref())];
-    let content = content.map(ContentBlock::text).to_vec();
+    let (files, shown) = media::show(&answer.media, &mut { media::MAX_ALL });
+    let about = about(&answer, picked.as_deref()) + &files;
+    let mut content = vec![ContentBlock::text(about)];
+    let said = answer.shown();
+    if !said.is_empty() || answer.media.is_empty() {
+        content.insert(0, ContentBlock::text(said));
+    }
+    content.extend(shown);
     if answer.is_failure() {
         return CallToolResult::error(content);
     }
@@ -1734,13 +1742,17 @@ fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> Cal
     let mut content = Vec::new();
     let mut all_fields = Vec::new();
     let (mut has_answer, mut has_data) = (false, false);
+    let mut left = media::MAX_ALL;
     for (index, (found, answer)) in answers.iter().enumerate() {
         let picked = found.as_ref().map(Match::to_string).unwrap_or_default();
         let is_answer = matches!(answer, Ok(answer) if !answer.is_failure());
         has_answer |= is_answer;
-        let (about, text) = match answer {
-            Ok(answer) => (about(answer, None), answer.shown()),
-            Err(error) => (String::new(), format!("{error:#}")),
+        let (about, text, shown) = match answer {
+            Ok(answer) => {
+                let (files, shown) = media::show(&answer.media, &mut left);
+                (about(answer, None) + &files, answer.shown(), shown)
+            }
+            Err(error) => (String::new(), format!("{error:#}"), Vec::new()),
         };
         let mut fields = match answer {
             Ok(answer) if let Some(data) = &answer.data => {
@@ -1757,12 +1769,13 @@ fn several(answers: &[(Option<Match>, Result<Answer>)], together: String) -> Cal
         all_fields.push(fields);
         let failed = if is_answer { "" } else { " failed" };
         let block = format!("{}. {picked}{failed}\n{about}", index + 1);
-        content.push(format!("{}\n\n{text}", block.trim_end()));
+        let text = format!("{}\n\n{text}", block.trim_end());
+        content.push(ContentBlock::text(text.trim_end()));
+        content.extend(shown);
     }
     if !together.is_empty() {
-        content.push(together.clone());
+        content.push(ContentBlock::text(together.clone()));
     }
-    let content = content.into_iter().map(ContentBlock::text).collect();
     if !has_answer {
         return CallToolResult::error(content);
     }
@@ -1879,7 +1892,9 @@ impl ServerHandler for Server {
             ASK_AGENT,
             "Give an agent a prompt and get its answer and session ID. Name the `agent`, or have \
              it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
-             if the client supports tasks. The agent can change files in `cwd` as far as its \
+             if the client supports tasks. Pictures and sound in the answer come after its text, \
+             up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
+             the answer has. The agent can change files in `cwd` as far as its \
              mode allows; what it needs permission for goes to the user.",
             with_agents::<AskAgent>(&on),
         );

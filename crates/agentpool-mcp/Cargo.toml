@@ -14,6 +14,7 @@ categories = ["command-line-utilities", "development-tools"]
 agentpool-core = { path = "../agentpool-core", version = "0.13.0", default-features = false, features = ["remote", "keyring", "registry"] }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
+base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 jiff = "0.2"

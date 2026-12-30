@@ -36,6 +36,9 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 mimalloc = { version = "3.7", default-features = false }
 
+[dev-dependencies]
+base64 = "0.23.1" # `app_fake_agent`
+
 # The agent of the app's tests: that of `agentpool-mcp`, whose examples `-p agentpool-rs` does not build.
 [[example]]
 name = "app_fake_agent"

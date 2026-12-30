@@ -11,6 +11,9 @@
 //! `others fail` for all but that (`act and others fail` after a tool call, `edit and others crash`), anything else is echoed with
 //! the session's options.
 //!
+//! `media` says the words after it, of which `png`, `wav`, `svg` and `junk` are pictures and sound with a
+//! wrong type, `png:4000000` one of so many bytes. What is in a second line is handed in with the next prompt.
+//!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
 //! another process can go on with it. It keeps neither the options nor the `_meta`.
 //!
@@ -31,6 +34,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 struct Session {
@@ -65,6 +70,30 @@ fn say(session: &str, prompt: usize, text: &str) {
             "sessionUpdate": "agent_message_chunk",
             "messageId": format!("answer-{prompt}"),
             "content": { "type": "text", "text": text },
+        }),
+    );
+}
+
+/// One of the words after `media`.
+fn say_word(session: &str, prompt: usize, word: &str) {
+    let (kind, size) = word.split_once(':').unwrap_or((word, "0"));
+    let mut bytes = match kind {
+        "png" => b"\x89PNG\r\n\x1a\n".to_vec(),
+        "wav" => b"RIFF\0\0\0\0WAVEfmt ".to_vec(),
+        "svg" => b"<svg/>".to_vec(),
+        "junk" => b"junk".to_vec(),
+        text => return say(session, prompt, &format!("{text} ")),
+    };
+    bytes.resize(bytes.len().max(size.parse().unwrap()), 0);
+    let content = json!({
+        "type": if kind == "wav" { "audio" } else { "image" },
+        "mimeType": "../../it", "data": BASE64.encode(bytes),
+    });
+    update(
+        session,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "messageId": format!("answer-{prompt}"), "content": content,
         }),
     );
 }
@@ -510,6 +539,14 @@ fn main() {
                     "edit and hang" => {
                         edit(&open.folder);
                         hanging.insert(session);
+                    }
+                    _ if text.starts_with("media ") => {
+                        let (words, later) = text.split_once('\n').unzip();
+                        for word in words.unwrap_or(text).split(' ').skip(1) {
+                            say_word(&session, prompt, word);
+                        }
+                        open.later = later.map(|later| format!("answer\n{later}"));
+                        idle(&session, "end_turn");
                     }
                     _ if text.starts_with("answer later\n") => {
                         open.later = Some(text.replacen(" later", "", 1));
