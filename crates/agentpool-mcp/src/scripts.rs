@@ -1134,6 +1134,7 @@ mod tests {
                 name: agent.into(),
                 agent: agent.into(),
                 session: "s".into(),
+                works: String::new(),
             };
             let question = crate::questions::tests::permission();
             let mut state = script.lock();

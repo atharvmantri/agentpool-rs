@@ -1,10 +1,13 @@
 //! What an agent asks during a turn (a permission, a form, a link), as an MCP elicitation and back.
 
+use std::collections::HashSet;
+
 use agentpool_core::services::agent::{
     ElicitationDecision, ElicitationField, ElicitationFieldKind, ElicitationModeUi,
     ElicitationValue, PendingElicitation, PendingPermission, PermissionDecision, TextFormat,
     ToolCallBlock,
 };
+use agentpool_core::shell::command_from_raw_input;
 use agentpool_core::thread::ToolCallEntry;
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
@@ -99,7 +102,10 @@ impl Question {
 
     /// What it says, with who asks.
     pub fn message(&self, agent: &str) -> String {
-        format!("{agent}: {}", self.text())
+        match self {
+            Self::Permission(_) => format!("{agent} asks for permission: {}", self.text()),
+            Self::Elicitation(_) => format!("{agent}: {}", self.text()),
+        }
     }
 
     /// The question for a program.
@@ -340,15 +346,17 @@ fn permission_text(permission: &PendingPermission) -> String {
 
 /// What a tool call runs, if it is a command.
 fn command_of(call: &ToolCallEntry) -> Option<String> {
+    command_from_raw_input(call.raw_input.as_deref()?)
+}
+
+/// What the agent says of a tool call in its input: Claude Code's `description`, Antigravity's
+/// `toolSummary`.
+fn summary_of(call: &ToolCallEntry) -> Option<String> {
     let input: Value = serde_json::from_str(call.raw_input.as_deref()?).ok()?;
-    match &input["command"] {
-        Value::String(command) => Some(command.clone()),
-        Value::Array(words) => {
-            let words: Vec<&str> = words.iter().filter_map(Value::as_str).collect();
-            Some(words.join(" "))
-        }
-        _ => None,
-    }
+    let summary = input
+        .get("description")
+        .or_else(|| input.get("toolSummary"));
+    summary?.as_str().map(str::to_owned)
 }
 
 fn describe_call(call: &ToolCallEntry) -> Value {
@@ -384,6 +392,7 @@ fn about_call(call: &ToolCallEntry, title: &str) -> String {
         .collect();
     let mut about = vec![title.to_owned(), call.title.clone()];
     if let Some(command) = command {
+        about.extend(summary_of(call));
         about.push(command);
     } else if !patches.is_empty() {
         about.extend(patches.into_iter().map(str::to_owned));
@@ -392,7 +401,8 @@ fn about_call(call: &ToolCallEntry, title: &str) -> String {
     } else if let Some(input) = &call.raw_input {
         about.push(input.clone());
     }
-    about.dedup();
+    let mut said = HashSet::new();
+    about.retain(|line| said.insert(line.clone()));
     let about = about[1..].join("\n");
     let about = about.trim();
     match about.char_indices().nth(MAX_ABOUT) {
@@ -545,6 +555,34 @@ pub mod tests {
             answer(json!({ "action": "cancel" })),
             Reply::Permission(PermissionDecision::Cancelled)
         ));
+    }
+
+    #[test]
+    fn a_command_is_said_in_words_and_once() {
+        let command = "ls ../other || true";
+        // As Antigravity sends it.
+        let input = json!({ "CommandLine": command, "WaitMs": 5000, "toolSummary": "Look around" });
+        let call = ToolCallEntry::new(
+            "call".into(),
+            command.into(),
+            Some("execute".into()),
+            "pending".into(),
+            Vec::new(),
+            Vec::new(),
+            Some(input.to_string()),
+            None,
+            false,
+        );
+        let mut question = permission();
+        if let Question::Permission(permission) = &mut question {
+            permission.request.title = command.into();
+        }
+        question.explain(&call);
+        assert_eq!(
+            question.message("Gemini"),
+            "Gemini asks for permission: ls ../other || true\nLook around"
+        );
+        assert_eq!(question.describe()["command"], command);
     }
 
     #[test]

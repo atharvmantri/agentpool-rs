@@ -905,7 +905,12 @@ fn a_permission_is_the_users_to_give() {
             .and_then(|requests| requests.iter().next())
             .unwrap();
         let message = &question["params"]["message"];
-        assert_eq!(message, "The fake: Run command?\nClean up\nrm -rf build");
+        let cwd = client.folder.path().display();
+        let expected = format!(
+            "The fake asks for permission: Run command?\nClean up\nrm -rf build\n\n\
+             In {cwd}, for: permission"
+        );
+        assert_eq!(message, &expected);
         let answer = json!({ key: { "action": action, "content": content } });
         client.request(
             "tasks/update",
@@ -1002,7 +1007,8 @@ fn a_v1_agents_permission_is_the_users_to_give() {
         let requests = state["inputRequests"].as_object().unwrap();
         let (key, question) = requests.iter().next().unwrap();
         let message = question["params"]["message"].as_str().unwrap();
-        assert_eq!(message, "The v1: Clean up\nrm -rf build");
+        let expected = "The v1 asks for permission: Clean up\nrm -rf build\n\nIn ";
+        assert!(message.starts_with(expected), "{message}");
         let answer = json!({ key: { "action": action, "content": content } });
         client.request(
             "tasks/update",
@@ -1958,7 +1964,7 @@ fn several_ask_the_user_at_once() {
     assert_eq!(questions.len(), 3, "{state}");
     let answers = questions.iter().map(|(key, question)| {
         let message = question["params"]["message"].as_str().unwrap();
-        let is_tiny = message.starts_with("The other (tiny): Run command?");
+        let is_tiny = message.starts_with("The other (tiny) asks for permission: Run command?");
         let decision = if is_tiny { "yes" } else { "no" };
         let answer = json!({ "action": "accept", "content": { "decision": decision } });
         (key.clone(), answer)

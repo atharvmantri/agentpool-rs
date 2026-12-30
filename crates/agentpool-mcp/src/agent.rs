@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
 use crate::events::{self, Events};
-use crate::prompts::Caller;
+use crate::prompts::{Caller, start_of};
 use crate::questions::{Question, Reply};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
 
@@ -54,6 +54,8 @@ pub struct Asker {
     /// The ID of its profile.
     pub agent: String,
     pub session: String,
+    /// Where it works and on what, for its user.
+    pub works: String,
 }
 
 /// What a session was opened with, to open it the same way in another process of the agent.
@@ -295,6 +297,8 @@ struct Turn {
     questions: VecDeque<Question>,
     /// What each event of it says: agent, session, folder and who has asked.
     about: Map<String, Value>,
+    /// See [`Asker`].
+    works: String,
 }
 
 /// Tells the end of a prompt, also if nobody waits for it any more.
@@ -1144,10 +1148,16 @@ impl Agent {
             let open = turn.end.is_none() && turn.questions.iter().any(|q| q.id() == question.id());
             (!open).then_some(())
         });
+        let works = self
+            .lock()
+            .turns
+            .get(session)
+            .map(|turn| turn.works.clone());
         let asker = Asker {
             name: self.profile.name.clone(),
             agent: self.profile.id.clone(),
             session: session.to_owned(),
+            works: works.unwrap_or_default(),
         };
         {
             let state = self.lock();
@@ -1425,6 +1435,7 @@ impl State {
             ("session".into(), json!(session)),
             ("cwd".into(), json!(cwd)),
         ]);
+        let works = format!("In {}, for: {}", cwd.display(), start_of(&prompt.text));
         drop(known);
         let Caller { client, script } = &prompt.caller;
         for (name, value) in [("client", client), ("script", script)] {
@@ -1434,6 +1445,7 @@ impl State {
         }
         if let Some(turn) = self.turns.get_mut(session) {
             turn.about = about.clone();
+            turn.works = works;
         }
         Ending {
             events: Arc::clone(&self.events),

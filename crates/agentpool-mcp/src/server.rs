@@ -1380,7 +1380,9 @@ impl User for Client {
         if !can_answer {
             return None;
         }
-        let params = question.params(&asker.name);
+        let mut params = question.params(&asker.name);
+        let message = question.message(&asker.name);
+        params["message"] = json!(format!("{message}\n\n{}", asker.works));
         match &self.way {
             Way::Task(task) => {
                 let request = json!({ "method": "elicitation/create", "params": params });

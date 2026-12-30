@@ -47,8 +47,8 @@ impl ShellExplanation {
     }
 }
 
-/// The shell command of a tool call: the agent terminal's command, else `raw_input.command`
-/// (a string, or an argv such as `["bash", "-lc", "…"]`), else a backticked title.
+/// The shell command of a tool call: the agent terminal's command, else that of its input, else a
+/// backticked title.
 pub fn command_of(tc: &ToolCallEntry, terminal_command: Option<&str>) -> Option<String> {
     if let Some(cmd) = terminal_command.map(str::trim).filter(|c| !c.is_empty()) {
         return Some(cmd.to_string());
@@ -61,9 +61,12 @@ pub fn command_of(tc: &ToolCallEntry, terminal_command: Option<&str>) -> Option<
     (!inner.is_empty()).then(|| inner.to_string())
 }
 
-fn command_from_raw_input(raw: &str) -> Option<String> {
+/// The `command` in the input of a tool call (`CommandLine` in Antigravity's): a string, or an argv
+/// such as `["bash", "-lc", "…"]`.
+pub fn command_from_raw_input(raw: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let cmd = value.get("command").or_else(|| value.get("cmd"))?;
+    let names = ["command", "cmd", "CommandLine"];
+    let cmd = names.iter().find_map(|name| value.get(name))?;
     match cmd {
         serde_json::Value::String(s) => {
             let s = s.trim();
@@ -307,6 +310,11 @@ mod tests {
         assert_eq!(command_of(&tc, None).as_deref(), Some("ls -la"));
         let tc = tool_call("Run tests", None);
         assert_eq!(command_of(&tc, None), None);
+        let tc = tool_call(
+            "ls",
+            Some(r#"{"CommandLine": "ls", "toolSummary": "Look"}"#),
+        );
+        assert_eq!(command_of(&tc, None).as_deref(), Some("ls"));
     }
 
     #[test]
