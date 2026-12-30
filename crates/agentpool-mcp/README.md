@@ -380,9 +380,11 @@ A session has one turn at a time. A prompt for one that works already needs a `d
 - **`steer`** brings it into the running turn: "leave the good ones alone", "that file has changed". The agent
   reads it at its next step. The call returns as soon as the agent has it, with `delivered: steered`, and what the
   agent makes of it comes with the answer of the prompt that runs. `options`, `schema`, `meta` and
-  `worktree` belong to a turn, so they can't come with it.
-- **`queue`** waits until the turn is over, however it ends, and then has a turn and an answer of its own.
-  Several wait in order. Cancelling the call takes it back.
+  `worktree` belong to a turn, so they can't come with it. If the agent takes no prompt at that point, for example
+  as it waits for a permission, the call is an error, and nothing is queued.
+- **`queue`** waits until the turn is over, also if that fails or is cancelled, and then has a turn and an answer of
+  its own. Several wait in order. Cancelling the call takes it back. If the agent's process ends, those that
+  wait for it fail, too.
 
 If nothing runs, both are ordinary prompts. It doesn't matter who has asked what runs: all clients of a shared
 server can steer it. `delivery` in `agent_info` tells what an agent can have.
@@ -393,6 +395,10 @@ leaves it to the agent whether that steers or waits, and has no way yet to tell 
 agents that tell of the extension `_session/steering` (Codex, Claude Code in v1), and for Claude Code in v2, where
 a prompt during a turn is known to steer. For others, such as Antigravity, it is an error: nothing is cancelled
 for it, and it is not queued instead.
+
+A prompt that reaches the agent just after the end of the turn can begin a new one there. That belongs to the prompt
+that ran: its answer comes when both are done, with all the agent has said. So a steered turn ends up to two seconds later
+than the agent says, as the server waits whether it goes on.
 
 ## Running prompts
 

@@ -260,11 +260,8 @@ impl HeadlessConnection {
     }
 
     /// Bring a prompt into the turn that runs in `session`. What came of it is told as
-    /// [`AgentEvent::SteerAnswered`] with `id`.
+    /// [`AgentEvent::SteerAnswered`] with `id`. It is in the thread once the agent repeats it.
     pub fn steer(&mut self, session: &str, id: u64, content: String, files: Vec<PathBuf>) {
-        if let Some(thread) = self.sessions.get_mut(session) {
-            thread.push_steering_message(&content, files.clone());
-        }
         self.record_outgoing("steer", truncate_prompt_summary(&content));
         self.send(AgentRequest::Steer {
             session_id: session.to_owned(),

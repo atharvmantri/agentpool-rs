@@ -61,6 +61,7 @@ There are no files, network or processes: agents have those.
 | `worktree` | with `worktree`: its `folder`, and the `commits` and `diff` in it, or `removed` if nothing was changed |
 | `picked` | with a `pick`: who was picked and why |
 | `stopped_early` | why, if the agent has stopped before it was done |
+| `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |
 
 With `pick.count` it is `{answers: […], about}`, where one that failed has an `error`.
 

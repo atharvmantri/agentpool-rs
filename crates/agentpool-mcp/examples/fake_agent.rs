@@ -20,7 +20,8 @@
 //! tells its options only in a session that is opened `early`, is the `other` one, with models of another maker,
 //! or is Antigravity (`acp`), which tells its quota only to who runs it with `-p /usage`,
 //! or, as `claude` in v2, takes any prompt into a running turn and does not tell so (the others have the
-//! extension for it): of a turn that hangs, `wrap up` is the end, and `too late` comes after it,
+//! extension for it): of a turn that hangs, `wrap up` is the end. `too late` and `barely late` come after it,
+//! and the end is told before or after they are taken,
 //! or hands in an answer whenever there is a tool for it, `says-yes` or, at first, `says-no`.
 
 mod tool;
@@ -338,7 +339,10 @@ fn main() {
             "session/prompt"
                 if is("claude")
                     && hanging.contains(&session)
-                    && params["prompt"][0]["text"] != "too late" =>
+                    && !matches!(
+                        params["prompt"][0]["text"].as_str(),
+                        Some("too late" | "barely late")
+                    ) =>
             {
                 respond(json!({ "messageId": "steered" }));
                 if steer(&session, &params["prompt"]) {
@@ -346,12 +350,18 @@ fn main() {
                 }
             }
             "session/prompt" => {
-                if hanging.remove(&session) {
-                    idle(&session, "end_turn");
-                }
+                let was_hanging = hanging.remove(&session);
                 let open = sessions.get_mut(&session).unwrap();
                 open.prompts += 1;
                 let prompt = open.prompts;
+                if was_hanging && params["prompt"][0]["text"] == "barely late" {
+                    respond(json!({ "messageId": format!("prompt-{prompt}") }));
+                    idle(&session, "end_turn");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                } else if was_hanging {
+                    idle(&session, "end_turn");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
                 std::fs::write(store(&open.folder, &session), prompt.to_string()).unwrap();
                 let text = params["prompt"][0]["text"].as_str().unwrap_or_default();
                 let mut text = tool::without_request(text);
@@ -367,7 +377,9 @@ fn main() {
                     respond(json!({ "messageId": format!("prompt-{prompt}") }));
                     continue;
                 }
-                respond(json!({ "messageId": format!("prompt-{prompt}") }));
+                if !was_hanging || text != "barely late" {
+                    respond(json!({ "messageId": format!("prompt-{prompt}") }));
+                }
                 update(
                     &session,
                     json!({

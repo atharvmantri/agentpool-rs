@@ -745,10 +745,11 @@ async fn steer(
 fn steering_of(answer: &serde_json::Value) -> Option<Steering> {
     // Tells nothing in v2, where any prompt during a turn steers.
     const CLAUDE: &str = "@agentclientprotocol/claude-agent-acp";
-    if answer["_meta"]["steering"]["supported"] == true {
-        return Some(Steering::Extension);
+    match answer["_meta"]["steering"]["supported"].as_bool() {
+        Some(true) => Some(Steering::Extension),
+        Some(false) => None,
+        None => (answer["info"]["name"] == CLAUDE).then_some(Steering::Prompt),
     }
-    (answer["info"]["name"] == CLAUDE).then_some(Steering::Prompt)
 }
 
 fn emit_for_session(tx: &Sender<AgentEvent>, root_sid: Option<&str>, event: AgentEvent) {
@@ -2043,15 +2044,8 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                     Some(active) => steer(&task_ctx, active, blocks).await,
                                     None => Err("This session is not open.".to_string()),
                                 };
-                                emit_for_session(
-                                    &task_ctx.event_tx,
-                                    Some(&session_id),
-                                    AgentEvent::SteerAnswered {
-                                        id,
-                                        content,
-                                        result,
-                                    },
-                                );
+                                let answered = AgentEvent::SteerAnswered { id, result };
+                                let _ = task_ctx.event_tx.try_send(answered);
                                 Ok(())
                             });
                         }

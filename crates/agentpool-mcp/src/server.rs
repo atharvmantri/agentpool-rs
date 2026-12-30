@@ -203,7 +203,8 @@ pub struct AskAgent {
     /// For a `session` that still works on another prompt, whoever asked it: "steer" brings this
     /// one into the running turn, for a correction or news, and returns as soon as the agent has
     /// it; the answer comes with the prompt that runs. "queue" waits for the end of that turn and
-    /// has a turn and an answer of its own. If nothing runs, both are an ordinary prompt.
+    /// has a turn and an answer of its own. If nothing runs, both are an ordinary prompt. `options`,
+    /// `schema`, `meta` and `worktree` can't come with "steer".
     delivery: Option<Delivery>,
     /// Session options to set first, e.g. {"model": "...", "mode": "..."}: IDs and values as in
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.

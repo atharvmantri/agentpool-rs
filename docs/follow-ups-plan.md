@@ -56,7 +56,9 @@ ask_agent {agent, session, prompt, cwd, delivery: "steer" | "queue"}
 - **Hooks** see it as a message from the client as all others.
 - **`run_script`**: `delivery` in `ask`.
 - **`running_prompts`** shows what waits in a queue, and what was steered in: the first words of each, with the time.
-- **A steer that comes too late**: with Claude in v2 it may begin a turn of its own. The call that has just ended is over then, so the steer waits for that turn and gives its answer.
+- **A steer that comes too late**: with Claude in v2 it may begin a turn of its own. A steer belongs to the turn it was sent into, so that is
+  not over before the agent has said what came of each of them, and for two seconds more in case it goes on. No other prompt, reminder or
+  clean-up of a worktree gets in between, and nobody has to find out which turn an answer is from.
 
 ## The other way round
 

@@ -998,15 +998,31 @@ fn an_agent_can_be_steered_while_it_works() {
 }
 
 #[test]
-fn a_steer_that_comes_too_late_has_a_turn_and_an_answer() {
+fn a_steer_that_comes_late_belongs_to_its_turn_all_the_same() {
+    for late in ["too late", "barely late"] {
+        let mut client = Client::with_tasks();
+        let (task, more) = hang(&mut client, "claude");
+        let next = client.start("hello", with_delivery(&more, "queue"));
+        let (_, about) = client.finish(late, with_delivery(&more, "steer"));
+        assert_eq!(about, "session: session-1\ndelivered: steered", "{late}");
+        // Whoever has asked first gets all of it, and the next one nothing of it.
+        let answer = texts(&client.wait(&task)["result"]).0;
+        assert_eq!(answer, format!("{late} (prompt 2, small, edit)"));
+        let answer = texts(&client.wait(&next)["result"]).0;
+        assert_eq!(answer, "hello (prompt 3, small, edit)", "{late}");
+    }
+}
+
+#[test]
+fn an_agent_that_waits_for_an_answer_is_not_steered() {
     let mut client = Client::with_tasks();
-    let (task, more) = hang(&mut client, "claude");
-    let (answer, about) = client.finish("too late", with_delivery(&more, "steer"));
-    assert_eq!(answer, "too late (prompt 2, small, edit)");
-    assert_eq!(about, "session: session-1");
-    assert_eq!(client.wait(&task)["status"], "completed");
-    let (answer, _) = client.finish("hello", more);
-    assert_eq!(answer, "hello (prompt 3, small, edit)");
+    let task = client.start("permission", json!({}));
+    client.overview_when(|overview| overview["prompts"][0]["waits_for_answer"] == true);
+    let steer = json!({ "session": "session-1", "delivery": "steer" });
+    let refused = client.failure("mind the tests", steer);
+    assert!(refused.contains("at this point of its turn"), "{refused}");
+    client.request("tasks/cancel", json!({ "taskId": task }));
+    assert_eq!(client.wait(&task)["status"], "cancelled");
 }
 
 #[test]

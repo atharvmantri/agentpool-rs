@@ -29,7 +29,7 @@ use crate::services::agent::{
     AgentEvent, BackgroundWorkUi, ConfigOptionUi, CostInfo, CursorAnchorUi, CursorCapabilitiesUi,
     CursorPositionUi, ElicitationModeUi, FieldPatch, PendingElicitation, PendingPermission,
     PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, SessionActivity,
-    SessionCapabilitiesInfo, SessionCursorUi, SlashCommandUi, Steered, TerminalExitInfo,
+    SessionCapabilitiesInfo, SessionCursorUi, SlashCommandUi, TerminalExitInfo,
     TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi, UsageInfo,
 };
 
@@ -803,33 +803,6 @@ impl AcpThread {
         change
     }
 
-    /// Append a prompt for the turn that runs. It is taken out again if the agent does not take it.
-    pub fn push_steering_message(
-        &mut self,
-        content: impl Into<String>,
-        attachments: Vec<PathBuf>,
-    ) -> ThreadChange {
-        let ix = self.entries.len();
-        self.entries
-            .push(ThreadEntry::User(UserMessage::new(content, attachments)));
-        let change = ThreadChange::Appended(ix..ix + 1);
-        self.record_entry_change(&change);
-        change
-    }
-
-    fn take_back_steering_message(&mut self, content: &str) -> ThreadChange {
-        let is_it = |entry: &ThreadEntry| {
-            matches!(entry, ThreadEntry::User(user)
-                if user.message_id.is_none() && user.content.as_arc_str().as_ref() == content)
-        };
-        let Some(ix) = self.entries.iter().rposition(is_it) else {
-            return ThreadChange::None;
-        };
-        self.entries.remove(ix);
-        self.rebuild_entry_indices();
-        ThreadChange::Reset
-    }
-
     /// Append a local error entry (e.g., failed channel send).
     pub fn push_error(&mut self, message: impl Into<String>) -> ThreadChange {
         let ix = self.entries.len();
@@ -1169,6 +1142,7 @@ impl AcpThread {
             | AgentEvent::Initialized { .. }
             | AgentEvent::SessionStatusReported { .. }
             | AgentEvent::SessionOptionsLoaded { .. }
+            | AgentEvent::SteerAnswered { .. }
             | AgentEvent::ProvidersListed(_) => ThreadChange::None,
             AgentEvent::AuthRequired { .. } => {
                 self.session_id = None;
@@ -1310,12 +1284,6 @@ impl AcpThread {
                 self.unanswered_prompts = self.unanswered_prompts.saturating_sub(1);
                 self.bind_prompt_message_id(message_id)
             }
-            AgentEvent::SteerAnswered {
-                content, result, ..
-            } => match result {
-                Ok(Steered::Injected) => ThreadChange::None,
-                Ok(Steered::NoTurn) | Err(_) => self.take_back_steering_message(content),
-            },
             AgentEvent::UserMessageChunk { message_id, text } => {
                 self.append_user_chunk(message_id, text)
             }
@@ -3979,37 +3947,6 @@ mod tests {
             crate::services::agent::format_exact_tokens(156_000),
             "156,000"
         );
-    }
-
-    #[test]
-    fn a_steering_message_stays_only_if_the_agent_takes_it() {
-        let mut thread = AcpThread::new();
-        thread.push_user_message("long task", vec![]);
-        thread.apply_event(&AgentEvent::PromptAccepted {
-            message_id: "m-1".into(),
-        });
-        let answered = |result| AgentEvent::SteerAnswered {
-            id: 1,
-            content: "mind the tests".into(),
-            result,
-        };
-        for result in [Ok(Steered::NoTurn), Err("no".into())] {
-            thread.push_steering_message("mind the tests", vec![]);
-            assert_eq!(thread.entries().len(), 2);
-            thread.apply_event(&answered(result));
-            assert_eq!(thread.entries().len(), 1);
-        }
-        thread.push_steering_message("mind the tests", vec![]);
-        thread.apply_event(&answered(Ok(Steered::Injected)));
-        thread.apply_event(&AgentEvent::UserMessageChunk {
-            message_id: "m-2".into(),
-            text: "mind the tests".into(),
-        });
-        assert_eq!(thread.entries().len(), 2);
-        thread.apply_event(&AgentEvent::SessionState(SessionActivity::Idle {
-            stop_reason: None,
-        }));
-        assert!(!thread.is_running());
     }
 
     #[test]

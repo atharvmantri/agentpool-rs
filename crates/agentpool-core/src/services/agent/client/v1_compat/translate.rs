@@ -193,9 +193,10 @@ pub(super) fn initialize_result(result: &Value) -> (Abilities, Value) {
     let mut answer = object(json!({
         "protocolVersion": 2, "info": info, "capabilities": v2, "authMethods": methods,
     }));
-    if let Some(meta) = result.get("_meta") {
-        answer.insert("_meta".into(), meta.clone());
-    }
+    // A prompt during a turn waits in v1: without the extension there is no steering.
+    let mut meta = object(result.get("_meta").cloned().unwrap_or_default());
+    set_default(&mut meta, "steering", json!({ "supported": false }));
+    answer.insert("_meta".into(), Value::Object(meta));
     (abilities, Value::Object(answer))
 }
 

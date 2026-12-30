@@ -11,7 +11,7 @@ use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
     HookSetup, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, Steered, Steering, ToolCallBlock, run_acp_worker,
+    SessionSetupOptions, Steered, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -288,8 +288,8 @@ struct State {
     turns: HashMap<String, Turn>,
     /// Who waits for a session, in order.
     queues: HashMap<String, VecDeque<u64>>,
-    /// What came of prompts for running turns, by request.
-    steered: HashMap<u64, Result<Steered, String>>,
+    /// Prompts for running turns, by request.
+    steers: HashMap<u64, Steer>,
     /// Sessions whose turn was cancelled before the agent had its prompt.
     doomed: HashSet<String>,
     /// Sessions that had subagents, which the core forgets when the agent ends.
@@ -312,6 +312,53 @@ enum Loading {
     Failed(String),
 }
 
+/// A prompt for the turn that runs in a session. That turn is not over, and the session not free, until
+/// the agent has said what came of it.
+struct Steer {
+    session: String,
+    answer: Option<Result<Steered, String>>,
+    /// Nobody waits for the answer.
+    is_left: bool,
+}
+
+impl Steer {
+    fn new(session: &str) -> Self {
+        Self {
+            session: session.to_owned(),
+            answer: None,
+            is_left: false,
+        }
+    }
+}
+
+/// Who has sent a [`Steer`]. Dropped, nobody asks for its answer any more.
+struct Waiting<'a> {
+    agent: &'a Agent,
+    id: u64,
+}
+
+impl Waiting<'_> {
+    async fn answer(self) -> Result<Result<Steered, String>> {
+        let answer = |state: &mut State| state.steers.get(&self.id)?.answer.clone();
+        self.agent.until(answer).await
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        // One without an answer still belongs to its turn.
+        if let Ok(mut state) = self.agent.state.lock()
+            && let Some(steer) = state.steers.get_mut(&self.id)
+        {
+            if steer.answer.is_some() {
+                state.steers.remove(&self.id);
+            } else {
+                steer.is_left = true;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Turn {
     /// Tells it from others of the session.
@@ -320,9 +367,12 @@ struct Turn {
     sent: bool,
     /// The agent has taken the prompt.
     begun: bool,
-    /// An `idle` from before that, with its reason. The prompt's response and the session's
-    /// updates come in any order, so this is either the end of a very short turn or old news.
+    /// An `idle` that may not be the end, with its reason. The prompt's response and the session's
+    /// updates come in any order, so one from before the prompt was taken is either the end of a very
+    /// short turn or old news. After a prompt was brought into the turn the agent may go on with that.
     early_end: Option<Option<String>>,
+    /// See there.
+    may_go_on: bool,
     end: Option<Result<Option<String>, String>>,
     questions: VecDeque<Question>,
     /// What each event of it says: agent, session, folder and who has asked.
@@ -442,7 +492,7 @@ impl Agent {
             tools: HashMap::new(),
             turns: HashMap::new(),
             queues: HashMap::new(),
-            steered: HashMap::new(),
+            steers: HashMap::new(),
             doomed: HashSet::new(),
             with_subagents: HashSet::new(),
             errors: HashMap::new(),
@@ -711,14 +761,6 @@ impl Agent {
         user.session(&running.session);
         let ending = self.lock().begin(&running.session, &prompt);
         let answer = self.run(&running.session, prompt, user).await;
-        Self::finish(running, ending, answer).await
-    }
-
-    async fn finish(
-        running: RunningTurn,
-        ending: Ending,
-        answer: Result<Answer>,
-    ) -> Result<Answer> {
         let worktree = tokio::spawn(running.leave()).await.ok().flatten();
         let answer = match (answer, worktree) {
             (Ok(answer), worktree) => Ok(Answer { worktree, ..answer }),
@@ -752,42 +794,54 @@ impl Agent {
         user: &impl User,
     ) -> Result<Option<Answer>> {
         let sent = self.until(|state| {
-            let Some(turn) = state.turns.get(session) else {
+            let can_steer = state.conn.capabilities.steering.is_some();
+            let Some(turn) = state.turns.get_mut(session) else {
                 return Some(Ok(None));
             };
-            let Some(way) = state.conn.capabilities.steering else {
+            if !can_steer {
                 return Some(Err(anyhow!(
                     "{} takes no prompts into a running turn. Use `delivery: \"queue\"`, or cancel \
                      the turn and go on in the session.",
                     self.profile.name
                 )));
-            };
+            }
             // Its prompt may be on its way still, or it is just ending.
             if !turn.begun || turn.early_end.is_some() || turn.end.is_some() {
                 return None;
             }
+            // If the turn has ended when it arrives, the agent can begin a new one with it. That is ours too.
+            turn.may_go_on = true;
             let turn = turn.number;
-            let before = state.thread(session).map_or(0, |t| t.entries().len());
             let id = state.next_request();
             let (text, files) = (prompt.text.clone(), prompt.files.clone());
+            state.steers.insert(id, Steer::new(session));
             state.conn.steer(session, id, text, files);
-            Some(Ok(Some((way, id, turn, before))))
+            Some(Ok(Some((Waiting { agent: self, id }, turn))))
         });
-        let Some((way, id, turn, before)) = sent.await?? else {
+        let Some((waiting, turn)) = sent.await?? else {
             return Ok(None);
         };
-        match self.until(|state| state.steered.remove(&id)).await? {
+        match waiting.answer().await? {
             Ok(Steered::Injected) => {}
-            Ok(Steered::NoTurn) => return Ok(None),
+            Ok(Steered::NoTurn) => {
+                let over = self.until(|state| {
+                    let turn = state.turns.get(session).filter(|t| t.number == turn);
+                    let runs = turn.is_some_and(|t| t.end.is_none() && t.early_end.is_none());
+                    (!runs).then_some(())
+                });
+                // To wait for its turn instead could be for ever: what the agent waits for may be
+                // an answer of who steers it.
+                let Ok(over) = tokio::time::timeout(SETTLE_TIME, over).await else {
+                    bail!(
+                        "{} takes no prompt at this point of its turn, for example as it waits for an \
+                         answer to a question. Try it again later, or use `delivery: \"queue\"`.",
+                        self.profile.name
+                    );
+                };
+                over?;
+                return Ok(None);
+            }
             Err(error) => bail!("{}: {error}", self.profile.name),
-        }
-        if way == Steering::Prompt
-            && let Some(own) = self.own_turn(session, turn).await?
-        {
-            user.session(session);
-            let ending = self.lock().begin(session, prompt);
-            let answer = self.follow(session, before, user).await;
-            return Self::finish(own, ending, answer).await.map(Some);
         }
         user.steered(session);
         Ok(Some(Answer {
@@ -805,26 +859,17 @@ impl Agent {
         }))
     }
 
-    /// The turn that a prompt for the turn with the number `before` has begun, as that one was
-    /// over when it arrived. `None` if it was not.
-    async fn own_turn(self: &Arc<Self>, session: &str, before: u64) -> Result<Option<RunningTurn>> {
-        self.until(|state| match state.turns.get(session) {
-            // It is being left.
-            Some(turn) if turn.number == before && turn.end.is_some() => None,
-            Some(_) => Some(None),
-            None => {
-                let goes_on = state.thread(session).is_some_and(AcpThread::is_running);
-                let turn = Turn {
-                    number: state.next_request(),
-                    sent: true,
-                    begun: true,
-                    end: (!goes_on).then_some(Ok(None)),
-                    ..Turn::default()
-                };
-                Some(Some(RunningTurn::new(state, self, session, turn)))
-            }
-        })
-        .await
+    /// Have the agent say what came of all prompts for the turn of `session`, unless that goes on.
+    async fn settle_steers(&self, session: &str) {
+        let answered = self.within(REQUEST_TIMEOUT, "take the prompt", |state| {
+            let mut turn = state.turns.get(session).into_iter();
+            let goes_on = turn.any(|turn| turn.early_end.is_none());
+            (goes_on || !state.is_steered(session)).then_some(())
+        });
+        if answered.await.is_err() {
+            self.lock()
+                .drop_steers(session, "The agent has not taken it.");
+        }
     }
 
     /// A new session for `prompt`, and its turn.
@@ -1035,6 +1080,9 @@ impl Agent {
                     if let Some(end) = turn.end.clone() {
                         return Some(Step::End(end));
                     }
+                    if turn.begun && turn.early_end.is_some() {
+                        return Some(Step::Settle);
+                    }
                     if let Some(question) = turn.questions.front() {
                         let mut question = question.clone();
                         let call = state.call_of(session, &question);
@@ -1048,17 +1096,16 @@ impl Agent {
                         }
                         return Some(Step::Question(question));
                     }
-                    let settling = turn.begun && turn.early_end.is_some();
                     state
                         .last_tool_call(session, before)
                         .filter(|title| *title != doing)
                         .map(|title| Step::Doing(title.to_owned()))
-                        .or(settling.then_some(Step::Settle))
                 })
                 .await?;
             match step {
                 Step::End(end) => break end,
                 Step::Settle => {
+                    self.settle_steers(session).await;
                     let goes_on = self.until(|state| {
                         let turn = state.turns.get(session)?;
                         (turn.early_end.is_none() || turn.end.is_some()).then_some(())
@@ -1300,7 +1347,8 @@ impl Agent {
     async fn answer(&self, session: &str, question: &Question, user: &impl User) -> Result<()> {
         let withdrawn = self.until(|state| {
             let turn = state.turns.get(session)?;
-            let open = turn.end.is_none() && turn.questions.iter().any(|q| q.id() == question.id());
+            let is_over = turn.end.is_some() || (turn.begun && turn.early_end.is_some());
+            let open = !is_over && turn.questions.iter().any(|q| q.id() == question.id());
             (!open).then_some(())
         });
         let works = self
@@ -1404,6 +1452,7 @@ impl RunningTurn {
 
     fn claim_in(state: &mut State, agent: &Arc<Agent>, session: &str) -> Result<Self> {
         let busy = state.thread(session).is_some_and(|t| t.is_running());
+        let busy = busy || state.is_steered(session);
         if busy || state.turns.contains_key(session) || state.doomed.contains(session) {
             bail!(is_busy(session));
         }
@@ -1457,10 +1506,14 @@ impl Drop for RunningTurn {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        if self.is_left || self.agent.lock().known.worktree(&self.session).is_none() {
+        let (agent, session) = (self.agent.clone(), self.session.clone());
+        if self.agent.lock().is_steered(&session) {
+            let (agent, session) = (agent.clone(), session.clone());
+            runtime.spawn(async move { agent.settle_steers(&session).await });
+        }
+        if self.is_left || self.agent.lock().known.worktree(&session).is_none() {
             return;
         }
-        let (agent, session) = (self.agent.clone(), self.session.clone());
         runtime.spawn(async move {
             // The agent needs a moment to stop.
             let running = agent.within(REQUEST_TIMEOUT, "stop", |state| {
@@ -1485,7 +1538,7 @@ impl Turn {
             | AgentEvent::UserMessageChunk { .. }
             | AgentEvent::UserMessagePatch { .. } => self.begun = true,
             AgentEvent::SessionState(SessionActivity::Idle { stop_reason }) => {
-                if self.begun {
+                if self.begun && !self.may_go_on {
                     self.end = Some(Ok(stop_reason.clone()));
                 } else {
                     self.early_end = Some(stop_reason.clone());
@@ -1769,8 +1822,10 @@ impl State {
                 if matches!(self.resumed.get(session_id), Some(Resume::Open)) {
                     self.resumed.remove(session_id);
                 }
+                self.drop_steers(session_id, "The session was closed.");
             }
             AgentEvent::Error(error) => self.note_error(error),
+            AgentEvent::SteerAnswered { id, result } => self.answer_steer(*id, result.clone()),
             // Not about a session, or about one the core does not know: whose turn it belongs to
             // is only clear if there is just one.
             AgentEvent::PermissionRequested(_) | AgentEvent::ElicitationRequested(_) => {
@@ -1793,9 +1848,6 @@ impl State {
                     AgentEvent::SubagentEvent { .. } | AgentEvent::SubagentUpdated { .. }
                 ) {
                     self.with_subagents.insert(session_id.clone());
-                }
-                if let AgentEvent::SteerAnswered { id, result, .. } = &**event {
-                    self.steered.insert(*id, result.clone());
                 }
                 unasked = self.note(session_id, event);
             }
@@ -1823,6 +1875,38 @@ impl State {
             let why = self.why_over(reason);
             self.tell_end(&why);
             self.over = Some(why);
+        }
+    }
+
+    /// Whether the agent has a prompt for the turn of `session` and has not said what came of it.
+    fn is_steered(&self, session: &str) -> bool {
+        let mut steers = self.steers.values();
+        steers.any(|steer| steer.session == session && steer.answer.is_none())
+    }
+
+    fn answer_steer(&mut self, id: u64, answer: Result<Steered, String>) {
+        let Some(steer) = self.steers.get_mut(&id) else {
+            return;
+        };
+        if answer == Ok(Steered::Injected) && !self.turns.contains_key(&steer.session) {
+            // That turn was cancelled, and so is what the agent makes of this one.
+            self.conn.send(AgentRequest::Cancel {
+                session_id: Some(steer.session.clone()),
+            });
+        }
+        steer.answer = Some(answer);
+        if steer.is_left {
+            self.steers.remove(&id);
+        }
+    }
+
+    /// There will be no answers any more.
+    fn drop_steers(&mut self, session: &str, why: &str) {
+        let open = |(id, steer): (&u64, &Steer)| {
+            (steer.session == session && steer.answer.is_none()).then_some(*id)
+        };
+        for id in self.steers.iter().filter_map(open).collect::<Vec<_>>() {
+            self.answer_steer(id, Err(why.to_owned()));
         }
     }
 
@@ -1882,6 +1966,7 @@ impl State {
         match turn {
             Some(turn) => {
                 turn.questions.push_back(question);
+                turn.early_end = None;
                 None
             }
             None => Some(question),

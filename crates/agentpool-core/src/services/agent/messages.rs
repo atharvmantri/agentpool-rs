@@ -494,10 +494,9 @@ pub enum AgentEvent {
         fallback_content: String,
         raw_blocks: Vec<serde_json::Value>,
     },
-    /// What came of an [`AgentRequest::Steer`].
+    /// What came of an [`AgentRequest::Steer`]. Not wrapped in the session's events: that may be closed.
     SteerAnswered {
         id: u64,
-        content: String,
         result: Result<Steered, String>,
     },
     /// Streamed user message chunk (`user_message_chunk`, e.g. echo or replay).
