@@ -124,7 +124,11 @@ What is agreed or waits for something, for `agentpool-mcp`. Next first.
   - an unknown skill is an error with similar names before anything runs; so is an agent without the capability. The skill is never pasted
     into the prompt quietly instead. More than one only with `skill.inline`.
   - Until then: "use the skill cross-review" in the prompt.
-- [ ] **The app's own agents through the server** *(to be decided once the shared sessions are in use)*, so that they outlive the app.
+- [ ] **The app's own agents through the server** *(to be decided once the shared sessions are in use)*, so that they outlive the app. Missing for it:
+  `session/new` and the agent's own `session/list` for viewers, logins through the server, and the app's MCP servers, hooks and local tools
+  for each client. See [shared-sessions.md](shared-sessions.md).
+- [ ] **Shared sessions, small things**: a mark where a long replay was cut; who has answered or prompted (ACP has no field for it); perhaps a
+  time limit for a question that waits for the app while nobody looks.
 
 ---
 
