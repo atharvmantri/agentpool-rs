@@ -358,11 +358,7 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable(error) => {
-                // More lines are the agent's log.
-                let line = error.lines().next().unwrap_or_default();
-                let short: String = line.chars().take(200).collect();
-                let more = if short.len() < line.len() { "…" } else { "" };
-                write!(f, "not available: {short}{more}")
+                write!(f, "not available: {}", short(error))
             }
             Self::NoModels => f.write_str("offers no choice of models"),
             Self::NoValue(name) => write!(f, "no {name} is known of its fitting models"),
@@ -373,6 +369,14 @@ impl fmt::Display for Reason {
             Self::LowQuota(left) => write!(f, "{} % of its quota left", left.floor()),
         }
     }
+}
+
+/// The start of an error. More lines are the agent's log.
+pub fn short(error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default();
+    let short: String = line.chars().take(200).collect();
+    let more = if short.len() < line.len() { "…" } else { "" };
+    format!("{short}{more}")
 }
 
 /// Without the decimals that say nothing: an Elo is about 1200.
@@ -551,8 +555,8 @@ fn is_extra(pool: &QuotaPoolUi) -> bool {
     units.any(is_money) || ["extra", "credit", "credits"].iter().any(is_named)
 }
 
-/// Whether a pool is for this model: it has the model's ID (Codex), or a label like "Opus weekly"
-/// (Claude Code). The pool of a whole plan names none, or only the agent, like "Codex usage".
+/// Whether a pool is for this model: it has the model's ID (Codex), lists it (Antigravity), or has a
+/// label like "Opus weekly" (Claude Code). The pool of a whole plan names none, or only the agent, like "Codex usage".
 fn is_named_after(pool: &QuotaPoolUi, model: &Offered, agent: &BTreeSet<String>) -> bool {
     const NO_MODEL: [&str; 7] = [
         "hourly", "daily", "weekly", "monthly", "limit", "usage", "quota",
@@ -561,6 +565,14 @@ fn is_named_after(pool: &QuotaPoolUi, model: &Offered, agent: &BTreeSet<String>)
     let model_id = model.value.rsplit('/').next().unwrap_or_default();
     if same(&pool.id, model.value) || same(&pool.id, model_id) {
         return true;
+    }
+    // Antigravity lists them: "Models within this group: Gemini Neon, Gemini Carbon".
+    let listed = pool.description.as_deref().and_then(|d| d.split_once(':'));
+    if let Some((_, listed)) = listed {
+        let mut listed = listed.split(',');
+        if listed.any(|listed| same(listed, model.name) || same(listed, model.value)) {
+            return true;
+        }
     }
     let mut label = words(pool.label.as_deref().unwrap_or_default());
     label.retain(|word| !NO_MODEL.contains(&word.as_str()));

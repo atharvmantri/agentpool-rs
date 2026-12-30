@@ -77,7 +77,7 @@ The answer says who was picked and why, and which agents could not be compared:
 ```text
 session: 01a2b3
 picked: codex with the model gpt-6.3-astra (coding_agent 55, quota 64 % left)
-left out: gemini (tells no quota)
+left out: opencode (tells no quota)
 Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; small differences mean little.
 ```
 
@@ -91,7 +91,11 @@ Indexes: Artificial Analysis (https://artificialanalysis.ai) via OpenRouter; sma
 - The quota is asked for each time. The lowest of the plan's windows counts. A pool named after a
   model ("Opus weekly") counts only for that model, and credits or extra usage only if there is no
   plan.
-- `options` still apply, except for the model. If the picked agent fails, no other is tried.
+- `options` still apply, except for the model.
+- If the picked agent fails, the best model of the next agent gets the prompt, and the answer says who has
+  `failed before` and why. That needs a clean start: if the agent has done more than read, nobody goes on in the
+  same folder, only with a `worktree`, as the next one gets its own. Nor does anyone after a `cancel_prompt` or
+  with a `count`.
 - A remote agent can't see `cwd` or files of this machine. Leave it out with `not_agents` if that
   matters.
 
@@ -407,7 +411,8 @@ If there are [scripts](#scripts), `scripts` lists them, also those that ended in
 - An agent's `accepts` is what it says of itself. A model's is what the model can do: the agent may
   still not pass it on, and ACP has no content type for video. A video is
   attached as a link to the file.
-- Not every agent tells its quota. Claude Code does with a subscription, not with an API key, and
+- Not every agent tells its quota over ACP. Antigravity is asked with `agy -p /usage`, if the agent's command is `agy`.
+  Claude Code does with a subscription, not with an API key, and
   only while it has a session: one is opened for it and closed again. If an agent does not answer
   in 6 seconds, what it told before is shown, with `quota_is_old`.
 - Agents say little about their models. The rest comes from [models.dev](https://models.dev), asked

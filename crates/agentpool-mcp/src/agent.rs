@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::answers::{self, AnswerTool, is_the_tool};
+use crate::antigravity;
 use crate::events::{self, Events};
 use crate::prompts::Caller;
 use crate::questions::{Question, Reply};
@@ -552,6 +553,12 @@ impl Agent {
             let (agent, cwd) = (Arc::clone(self), cwd.to_path_buf());
             let asked = tokio::spawn(async move { agent.fresh_quota(&cwd).await });
             asked.await.ok().flatten()
+        } else if with_quota && antigravity::is_it(&self.profile) {
+            let told = antigravity::quota(&self.profile).await;
+            if told.is_some() {
+                self.lock().conn.quota.clone_from(&told);
+            }
+            told
         } else {
             None
         };
@@ -604,6 +611,19 @@ impl Agent {
         self.lock().conn.send(AgentRequest::QueryQuota { reply });
         let told = tokio::time::timeout(QUOTA_TIMEOUT, answer.recv()).await;
         told.ok()?.ok()?.ok()
+    }
+
+    /// Whether something in `session` may have been changed by the agent: it has done more than to
+    /// read and to think.
+    pub fn has_acted(&self, session: &str) -> bool {
+        let state = self.lock();
+        let entries = state.thread(session).map_or(&[][..], |t| t.entries());
+        entries.iter().any(|entry| match entry {
+            ThreadEntry::ToolCall(call) => {
+                !matches!(call.kind.as_deref(), Some("read" | "search" | "think"))
+            }
+            _ => false,
+        })
     }
 
     /// Run `prompt` as one turn. Dropping the future cancels the turn; the session stays.

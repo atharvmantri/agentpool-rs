@@ -278,6 +278,11 @@ impl Report {
         matches!(self.changes, Ok(None))
     }
 
+    /// The folder, if there is something in it that is not in the repository.
+    pub fn changed(&self) -> Option<&Path> {
+        (!self.is_unchanged()).then(|| self.worktree.folder())
+    }
+
     pub fn removed(&mut self) {
         self.is_removed = true;
     }

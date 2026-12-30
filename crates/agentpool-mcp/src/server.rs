@@ -180,7 +180,8 @@ pub struct AskAgent {
     /// The agent's ID or name from `agent_info`. Either this or `pick`.
     agent: Option<String>,
     /// Have the agent and its model chosen by scores and quota. The answer says which it was: give
-    /// that `agent` to follow up. `options` other than the model still apply.
+    /// that `agent` to follow up. `options` other than the model still apply. If it fails before it
+    /// has changed anything, the next best agent is asked.
     pick: Option<Pick>,
     /// What to do, with everything the agent needs to know.
     prompt: String,
@@ -522,7 +523,7 @@ impl Agents {
         // A search or a further page shows no quota.
         let asked = self.offers(profiles, cwd, selection.is_all()).await?;
         // A search over all agents only names those where it finds nothing.
-        let named = only.is_none() && !selection.words.is_empty() && selection.page == 0;
+        let named = only.is_none() && !selection.words.is_empty();
         let nothing = |a: &Asked| {
             let options = a.offer.as_ref().map(|offer| offer.options.iter());
             named && options.is_ok_and(|mut options| options.all(|o| matching(o, &selection) == 0))
@@ -640,6 +641,7 @@ impl Agents {
             left_out,
             sources,
             asked,
+            failed: Vec::new(),
         })
     }
 
@@ -738,63 +740,98 @@ impl Agents {
             });
         }
 
+        let count = request.pick.as_ref().and_then(|pick| pick.count);
         let is_one_of_many = orders.len() > 1;
+        let task = Task {
+            text: request.prompt,
+            files,
+            cwd: request.cwd,
+            worktree,
+            session: request.session,
+            options: request.options,
+            meta: request.meta,
+            schema,
+            caller,
+        };
         let mut asking = Vec::new();
         for order in orders {
-            let mut options = request.options.clone();
-            if let Some(found) = &order.found {
-                options.insert("model".into(), json!(found.model));
-            }
-            let prompt = Prompt {
-                text: request.prompt.clone(),
-                files: files.clone(),
-                cwd: request.cwd.clone(),
-                worktree: worktree.clone(),
-                session: request.session.clone(),
-                options,
-                meta: request.meta.clone(),
-                tool: match &schema {
-                    Some(schema) => Some(self.answers.tool(Arc::clone(schema)).await?),
-                    None => None,
-                },
-                caller: caller.clone(),
-            };
-            let caller = caller.clone();
-            asking.push(async move {
-                let one = One {
-                    user,
-                    name: order.found.as_ref().filter(|_| is_one_of_many),
-                };
-                let answer = self.ask_one(order.profile, order.agent, prompt, caller, &one);
-                let answer = answer.await;
-                (order.found, answer)
-            });
+            let prompt = task.prompt(order.found.as_ref(), &self.answers).await?;
+            asking.push(self.attempt(order, prompt, user, is_one_of_many));
         }
+        let mut attempts = futures_util::future::join_all(asking).await;
+        if let Some(choice) = choice.as_mut().filter(|_| count.is_none()) {
+            for (profile, found) in choice.others(&task.options) {
+                let Some(failed) = attempts.pop_if(|attempt| attempt.can_be_made_up_for) else {
+                    break;
+                };
+                let failed = failed.describe();
+                user.progress(&format!("{failed}. Now asking {found}"));
+                choice.failed.push(failed);
+                let prompt = task.prompt(Some(&found), &self.answers).await?;
+                let order = Order {
+                    profile,
+                    agent: None,
+                    found: Some(found),
+                };
+                attempts.push(self.attempt(order, prompt, user, false).await);
+            }
+        }
+        let answers = attempts.into_iter();
         Ok(Asking {
-            answers: futures_util::future::join_all(asking).await,
+            answers: answers.map(|a| (a.found, a.answer)).collect(),
             choice,
-            count: request.pick.and_then(|pick| pick.count),
+            count,
         })
     }
 
-    /// `agent` is that of `profile`, if it is needed already.
+    async fn attempt(
+        &self,
+        order: Order,
+        prompt: Prompt,
+        user: &impl User,
+        is_one_of_many: bool,
+    ) -> Attempt {
+        let one = One {
+            user,
+            name: order.found.as_ref().filter(|_| is_one_of_many),
+        };
+        let asking = self.ask_one(order.profile, order.agent, prompt, &one);
+        let (answer, has_acted) = asking.await;
+        let has_failed = answer.as_ref().map_or(true, Answer::is_failure);
+        Attempt {
+            can_be_made_up_for: has_failed && !has_acted,
+            found: order.found,
+            answer,
+        }
+    }
+
+    /// `agent` is that of `profile`, if it is needed already. Also says whether somebody has to look
+    /// at what was done before another agent can get the prompt: it was cancelled, or the agent may
+    /// have changed something outside of a worktree of its own.
     async fn ask_one(
         &self,
         profile: AgentProfile,
         agent: Option<InUse>,
         prompt: Prompt,
-        caller: Caller,
         user: &impl User,
-    ) -> Result<Answer> {
+    ) -> (Result<Answer>, bool) {
         let id = profile.id.clone();
+        let caller = prompt.caller.clone();
+        let is_apart = prompt.worktree.is_some();
         let prompts = &self.prompts;
         let user = prompts.add(id.clone(), caller, prompt.cwd.clone(), &prompt.text, user);
         let asking = async {
             let agent = match agent {
                 Some(agent) => agent,
-                None => self.running(profile, &prompt.cwd).await?,
+                None => match self.running(profile, &prompt.cwd).await {
+                    Ok(agent) => agent,
+                    Err(error) => return (Err(error), false),
+                },
             };
-            agent.ask(prompt, &user).await
+            let answer = agent.ask(prompt, &user).await;
+            let session = user.session();
+            let has_acted = session.is_some_and(|session| agent.has_acted(&session));
+            (answer, has_acted && !is_apart)
         };
         tokio::select! {
             biased;
@@ -805,10 +842,11 @@ impl Agents {
                     let folder = worktree.folder().display();
                     format!("\nworktree: {folder} (removed if nothing was changed)")
                 });
-                Err(anyhow!(
+                let error = anyhow!(
                     "The prompt was cancelled with `{CANCEL_PROMPT}`. Its session `{session}` can \
                      still be asked.{worktree}"
-                ))
+                );
+                (Err(error), true)
             }
             answer = asking => answer,
         }
@@ -822,6 +860,71 @@ struct Order {
     agent: Option<InUse>,
     /// If it was picked.
     found: Option<Match>,
+}
+
+/// What every agent that is asked gets.
+struct Task {
+    text: String,
+    files: Vec<PathBuf>,
+    cwd: PathBuf,
+    worktree: Option<Origin>,
+    session: Option<String>,
+    options: BTreeMap<String, Value>,
+    meta: Option<Map<String, Value>>,
+    schema: Option<Arc<Schema>>,
+    caller: Caller,
+}
+
+impl Task {
+    async fn prompt(&self, found: Option<&Match>, answers: &Answers) -> Result<Prompt> {
+        let mut options = self.options.clone();
+        if let Some(found) = found {
+            options.insert("model".into(), json!(found.model));
+        }
+        Ok(Prompt {
+            text: self.text.clone(),
+            files: self.files.clone(),
+            cwd: self.cwd.clone(),
+            worktree: self.worktree.clone(),
+            session: self.session.clone(),
+            options,
+            meta: self.meta.clone(),
+            tool: match &self.schema {
+                Some(schema) => Some(answers.tool(Arc::clone(schema)).await?),
+                None => None,
+            },
+            caller: self.caller.clone(),
+        })
+    }
+}
+
+/// What came of an [`Order`].
+struct Attempt {
+    found: Option<Match>,
+    answer: Result<Answer>,
+    /// It has failed, and another agent can get the prompt as if nothing had been.
+    can_be_made_up_for: bool,
+}
+
+impl Attempt {
+    /// Who has failed, and why, in a line.
+    fn describe(&self) -> String {
+        let found = self.found.as_ref().map(Match::to_string);
+        let found = found.unwrap_or_default();
+        let (error, session) = match &self.answer {
+            Ok(answer) => (
+                answer.error().to_owned(),
+                format!(", session {}", answer.session),
+            ),
+            Err(error) => (format!("{error:#}"), String::new()),
+        };
+        let worktree = self.answer.as_ref().ok();
+        let worktree = worktree.and_then(|answer| answer.worktree.as_ref()?.changed());
+        let worktree = worktree.map_or(String::new(), |folder| {
+            format!(", its changes are in {}", folder.display())
+        });
+        format!("{found}: {}{session}{worktree}", pick::short(&error))
+    }
 }
 
 /// The user of one of several prompts at once.
@@ -891,6 +994,8 @@ struct Choice {
     left_out: Vec<(String, Reason)>,
     sources: BTreeSet<&'static str>,
     asked: Vec<Asked>,
+    /// Who was asked before the one that has answered, and why that was nothing.
+    failed: Vec<String>,
 }
 
 impl Choice {
@@ -910,6 +1015,25 @@ impl Choice {
             is_picked.then(|| (id.clone(), agent))
         });
         agents.collect()
+    }
+
+    /// The best model of each agent that comes after the first. What stops an agent, such as a
+    /// login or its limits, mostly stops all of its models.
+    fn others(&self, options: &BTreeMap<String, Value>) -> Vec<(AgentProfile, Match)> {
+        let mut seen = BTreeSet::new();
+        let best = self.ranking.iter();
+        let best = best.filter(|found| seen.insert(found.agent.as_str()));
+        let others = best.skip(1).filter_map(|found| {
+            // The caller has set the model by the name that this agent has for it.
+            let is_set = |id: &str| options.contains_key(id);
+            if self.model_option(&found.agent).is_some_and(is_set) {
+                return None;
+            }
+            let mut asked = self.asked.iter();
+            let asked = asked.find(|asked| asked.profile.id == found.agent)?;
+            Some((asked.profile.clone(), found.clone()))
+        });
+        others.collect()
     }
 
     /// What `agent` calls its option for the model.
@@ -950,7 +1074,11 @@ impl std::fmt::Display for Choice {
         let left_out: Vec<String> = left_out.map(|(a, why)| format!("{a} ({why})")).collect();
         let left_out = (!left_out.is_empty()).then(|| format!("left out: {}", left_out.join(", ")));
         let sources = self.sources.iter().map(|source| (*source).to_owned());
-        let lines: Vec<String> = left_out.into_iter().chain(sources).collect();
+        let failed = self
+            .failed
+            .iter()
+            .map(|why| format!("failed before: {why}"));
+        let lines: Vec<String> = failed.chain(left_out).chain(sources).collect();
         f.write_str(&lines.join("\n"))
     }
 }
@@ -1287,15 +1415,26 @@ impl Asking {
         about.join("\n")
     }
 
+    /// Who else has failed before the last one, each on a line of its own.
+    fn failed(&self) -> String {
+        let choice = self.choice.iter();
+        let failed = choice.flat_map(|choice| &choice.failed);
+        failed
+            .map(|why| format!("\nfailed before: {why}"))
+            .collect()
+    }
+
     /// For a script: the answer, or all `answers` if there was a count. An error if there is none.
     pub fn describe(mut self) -> Result<Value> {
         let Some(count) = self.count else {
+            let failed = self.failed();
             let (found, answer) = self.answers.pop().context("nobody was asked")?;
-            let answer = answer?;
+            let answer = answer.map_err(|error| anyhow!("{error:#}{failed}"))?;
             if answer.is_failure() {
                 let worktree = answer.worktree.as_ref();
                 let worktree = worktree.map_or(String::new(), |worktree| format!("\n{worktree}"));
-                bail!("{}\nsession: {}{worktree}", answer.error(), answer.session);
+                let (error, session) = (answer.error(), &answer.session);
+                bail!("{error}\nsession: {session}{worktree}{failed}");
             }
             let mut fields = answer.describe();
             if let Some(found) = found {
@@ -1336,6 +1475,7 @@ fn answer_result(asking: Result<Asking>) -> CallToolResult {
     if let Some(count) = asking.count {
         return several(&asking.answers, asking.about_all(count));
     }
+    let failed = asking.failed();
     let choice = asking.choice.map(|choice| choice.to_string());
     let Some((found, answer)) = asking.answers.into_iter().next() else {
         return failure("nobody was asked".into());
@@ -1345,7 +1485,7 @@ fn answer_result(asking: Result<Asking>) -> CallToolResult {
         Ok(answer) => answer,
         Err(error) => {
             let picked = picked.map_or(String::new(), |picked| format!("Picked {picked}: "));
-            return failure(format!("{picked}{error:#}"));
+            return failure(format!("{picked}{error:#}{failed}"));
         }
     };
     let picked = picked.map(|picked| {

@@ -500,6 +500,13 @@ fn long_lists_come_in_pages_and_can_be_searched() {
     assert!(listed.contains(&&json!("fake")) && listed.contains(&&json!("broken")));
     assert!(named.contains(&json!("v1")) && !named.contains(&json!("fake")));
     assert!(named.iter().all(|id| !listed.contains(&id)), "{list}");
+
+    // Also on a further page, where the others have nothing more.
+    let further = json!({ "search": "voice", "page": 2 });
+    let (text, _) = texts(&client.call("agent_info", further));
+    let list: Value = serde_json::from_str(&text).unwrap();
+    let named = list["no_match"].as_array().unwrap();
+    assert!(named.contains(&json!("v1")) && !named.contains(&json!("fake")));
 }
 
 #[test]
@@ -600,6 +607,74 @@ fn an_agent_that_tells_its_quota_only_in_a_session_gets_one() {
         let list = best(&mut client, &["in-session"], 1);
         assert_eq!(list["models"][0]["values"]["quota"], left, "{list}");
     }
+}
+
+#[test]
+fn antigravity_is_asked_for_its_quota_beside_acp() {
+    let folder = folder();
+    let agy = format!("agy{}", std::env::consts::EXE_SUFFIX);
+    let agy = folder.path().join(agy);
+    std::fs::copy(example("fake_agent"), &agy).unwrap();
+    let source = json!({ "type": "custom", "command": agy, "args": ["acp"] });
+    let agents = json!({ "agents": [{ "id": "gemini", "name": "Gemini", "source": source }] });
+    std::fs::write(folder.path().join("agents.json"), agents.to_string()).unwrap();
+    let mut client = Client::start_in(&folder, can_all(), &[]);
+    // The other pool is used up, but it is for another model.
+    let list = best(&mut client, &["gemini"], 1);
+    assert_eq!(list["models"][0]["values"]["quota"], 75, "{list}");
+    let (text, _) = texts(&client.call("agent_info", json!({})));
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list["agents"][0]["quota"][0]["label"], "Some Models");
+}
+
+/// To ask the best of `fake` and `other`.
+fn best_of_two() -> Value {
+    json!({ "agent": null, "pick": { "best": "coding_agent", "agents": ["fake", "other"] } })
+}
+
+#[test]
+fn the_next_agent_is_asked_if_the_picked_one_fails() {
+    let mut client = Client::with_tasks();
+    let (answer, about) = client.finish("others fail", best_of_two());
+    assert_eq!(answer, "done");
+    let about: Vec<&str> = about.lines().collect();
+    assert!(about[1].starts_with("picked: other with the model medium"));
+    let failed = "failed before: fake with the model large (coding_agent 60, quota 58 % left): \
+        out of quota, session session-1";
+    assert_eq!(about[2], failed);
+
+    // Not the same agent with another model, and all are told of if nobody has an answer.
+    let task = client.start("fail", best_of_two());
+    let result = client.wait(&task)["result"].take();
+    let (_, about) = texts(&result);
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(about.contains("picked: other with") && about.contains("stopped early: error"));
+    assert_eq!(about.matches("\nfailed before: ").count(), 1, "{about}");
+    let mut wrong_mode = best_of_two();
+    wrong_mode["options"] = json!({ "mode": "none" });
+    let error = client.failure("hello", wrong_mode);
+    assert!(error.starts_with("Picked other with the model medium"));
+    assert_eq!(error.matches("\nfailed before: fake with").count(), 1);
+}
+
+#[test]
+fn nobody_goes_on_where_an_agent_may_have_changed_something() {
+    let mut client = Client::with_tasks();
+    repository(&client.folder);
+    let task = client.start("act and others fail", best_of_two());
+    let result = client.wait(&task)["result"].take();
+    let (_, about) = texts(&result);
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(about.contains("picked: fake with"), "{about}");
+    assert!(!about.contains("failed before"), "{about}");
+
+    // In a worktree of its own it is in nobody's way.
+    let mut apart = best_of_two();
+    apart["worktree"] = json!(true);
+    apart["cwd"] = json!(client.folder.path().join("project"));
+    let (answer, about) = client.finish("act and others fail", apart);
+    assert_eq!(answer, "done");
+    assert!(about.contains("failed before: fake with"), "{about}");
 }
 
 #[test]

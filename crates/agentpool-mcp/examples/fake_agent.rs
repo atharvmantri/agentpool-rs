@@ -7,8 +7,9 @@
 //! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
 //! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
 //! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
-//! permission first as Claude Code does, `call` makes a tool call, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent, anything else is echoed with the
-//! session's options.
+//! permission first as Claude Code does, `call` makes a tool call, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent and
+//! `others fail` for all but that (`act and others fail` after a tool call), anything else is echoed with
+//! the session's options.
 //!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
 //! another process can go on with it. It keeps neither the options nor the `_meta`.
@@ -17,6 +18,7 @@
 //! `quota` and does not tell any more after 40 %, or learns that only `in-session`, or takes MCP
 //! servers only `over-acp`, is `slow` to open a session again and to set an option,
 //! tells its options only in a session that is opened `early`, is the `other` one, with models of another maker,
+//! or is Antigravity (`acp`), which tells its quota only to who runs it with `-p /usage`,
 //! or hands in an answer whenever there is a tool for it, `says-yes` or, at first, `says-no`.
 
 mod tool;
@@ -67,6 +69,16 @@ fn idle(session: &str, reason: &str) {
     update(
         session,
         json!({ "sessionUpdate": "state_update", "state": "idle", "stopReason": reason }),
+    );
+}
+
+fn fail(session: &str) {
+    update(
+        session,
+        json!({
+            "sessionUpdate": "state_update", "state": "idle", "stopReason": "error",
+            "error": { "code": -32603, "message": "out of quota" },
+        }),
     );
 }
 
@@ -135,7 +147,25 @@ fn options(model: &str, mode: &str) -> Value {
     ])
 }
 
+/// What `agy -p /usage --output-format json` says.
+fn tell_usage() {
+    let group = |name: &str, model: &str, left: f64| {
+        json!({
+            "name": name, "description": format!("Models within this group: Other, {model}"),
+            "buckets": [{ "id": "week", "window": "weekly", "remaining_fraction": left }],
+        })
+    };
+    let groups = json!([
+        group("Some Models", "Large", 0.75),
+        group("More Models", "Small", 0.0)
+    ]);
+    println!("{}", json!({ "command": { "data": { "groups": groups } } }));
+}
+
 fn main() {
+    if is("-p") {
+        return tell_usage();
+    }
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut made = 0;
     let new_session = |params: &Value| Session {
@@ -199,6 +229,10 @@ fn main() {
                     },
                     "_meta": { "fake": { "steering": true } },
                 });
+                if is("acp") {
+                    let can = about["capabilities"].as_object_mut();
+                    can.unwrap().remove("quota");
+                }
                 if is("early") {
                     let session = about["capabilities"]["session"].as_object_mut();
                     session.unwrap().remove("options");
@@ -356,14 +390,21 @@ fn main() {
                         say(&session, prompt, "done");
                         idle(&session, "end_turn");
                     }
-                    "fail" | "other fails" => update(
-                        &session,
-                        json!({
-                            "sessionUpdate": "state_update", "state": "idle",
-                            "stopReason": "error",
-                            "error": { "code": -32603, "message": "out of quota" },
-                        }),
-                    ),
+                    "others fail" | "act and others fail" if is("other") => {
+                        say(&session, prompt, "done");
+                        idle(&session, "end_turn");
+                    }
+                    "act and others fail" => {
+                        update(
+                            &session,
+                            json!({
+                                "sessionUpdate": "tool_call_update", "toolCallId": "act",
+                                "title": "Clean up", "kind": "execute", "status": "completed",
+                            }),
+                        );
+                        fail(&session);
+                    }
+                    "fail" | "other fails" | "others fail" => fail(&session),
                     "files" => {
                         let blocks = params["prompt"].as_array().unwrap().iter().skip(1);
                         let kinds: Vec<_> = blocks
