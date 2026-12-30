@@ -13,6 +13,7 @@ mod past;
 mod pick;
 mod prompts;
 mod questions;
+mod record;
 mod scripts;
 mod server;
 mod shared;

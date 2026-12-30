@@ -1114,32 +1114,24 @@ fn emit_tool_call_media(
     }
 }
 
-/// Agents repeat an image of the content in the raw output, which a thread keeps: only name it there.
-fn without_media(raw: &mut serde_json::Value, content: &[ToolCallContent]) {
+/// A thread keeps the raw output, where agents repeat images and other data as base64: longer ones are
+/// only named there.
+const MAX_RAW_DATA: usize = 64 * 1024;
+
+fn without_data(raw: &mut serde_json::Value) {
     match raw {
         serde_json::Value::String(text) => {
-            let same = content.iter().find_map(|item| match item {
-                ToolCallContent::Content(content) => match &content.content {
-                    ContentBlock::Image(image) if image.data == *text => {
-                        content_block_to_markdown(&content.content)
-                    }
-                    ContentBlock::Audio(audio) if audio.data == *text => {
-                        content_block_to_markdown(&content.content)
-                    }
-                    _ => None,
-                },
-                _ => None,
-            });
-            if let Some(name) = same.filter(|_| !text.is_empty()) {
-                *text = name;
+            let url = text.strip_prefix("data:");
+            let of_url = url.and_then(|url| Some(url.split_once(";base64,")?.1));
+            let data = of_url.unwrap_or(text);
+            let is_base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/=".contains(&b);
+            if data.len() > MAX_RAW_DATA && data.bytes().all(is_base64) {
+                let bytes = data.trim_end_matches('=').len() * 3 / 4;
+                *text = format!("[data: {bytes} bytes]");
             }
         }
-        serde_json::Value::Array(items) => {
-            items.iter_mut().for_each(|v| without_media(v, content));
-        }
-        serde_json::Value::Object(fields) => {
-            fields.values_mut().for_each(|v| without_media(v, content));
-        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(without_data),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(without_data),
         _ => {}
     }
 }
@@ -1201,7 +1193,7 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
     };
     let raw_output = match tc.raw_output {
         MaybeUndefined::Value(mut v) => {
-            without_media(&mut v, &content);
+            without_data(&mut v);
             match format_json_value(v) {
                 Some(s) => FieldPatch::Set(s),
                 None => FieldPatch::Clear,

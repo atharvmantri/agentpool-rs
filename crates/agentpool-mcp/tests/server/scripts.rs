@@ -111,6 +111,17 @@ fn a_program_gets_what_was_used() {
         "currency": "USD",
     });
     assert_eq!(usage, json!([used, false]));
+
+    // Also of a prompt that is cancelled.
+    let task = client.start_script(
+        r#"const ended = await event("turn_ended", it => it.stopped_early === "cancelled");
+        return ended.usage.tokens"#,
+    );
+    let ask = client.start("use and hang", json!({}));
+    client.overview_when(|overview| overview["prompts"][0]["usage"]["tokens"] == 1200);
+    client.request("tasks/cancel", json!({ "taskId": ask }));
+    let state = client.wait(&task);
+    assert_eq!(json_of(&state), 1200, "{state}");
 }
 
 #[test]
@@ -127,12 +138,10 @@ fn a_program_gets_the_files_of_pictures() {
     assert_eq!(found, json!({ "text": "a", "media": media, "same": true }));
 
     let (found, _) = client.script(
-        r#"const call = event("tool_call_ended");
-        const { media, media_left_out } = await ask({ agent: "fake", prompt: "shots 12" });
-        return [media.map(it => it.from ?? null).slice(0, 2), media_left_out, (await call).output]"#,
+        r#"const { media, media_left_out } = await ask({ agent: "fake", prompt: "shots 12" });
+        return [media.map(it => it.from ?? null).slice(0, 2), media_left_out]"#,
     );
-    let output = json!({ "result": "[image: image/png]" });
-    let expected = json!([[null, "Shot ../../3"], 2, output]);
+    let expected = json!([[null, "Shot ../../3"], 2]);
     assert_eq!(found, expected);
 }
 

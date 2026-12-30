@@ -39,6 +39,7 @@ use crate::past::{self, PAST_SESSIONS, Past};
 use crate::pick::{self, Candidate, Criteria, Match, Offered, Pick, Reason};
 use crate::prompts::{Caller, Prompts};
 use crate::questions::Question;
+use crate::record::Shared;
 use crate::scripts::{self, RUN_SCRIPT, RunScript, Script, Scripts};
 use crate::worktree::{Origin, Worktree};
 
@@ -432,6 +433,7 @@ impl Agents {
                 client: Some(demand.client.clone()),
                 script: None,
             },
+            record: Shared::default(),
             viewed: Some(Viewed { blocks, taken }),
         };
         let user = Looking::default();
@@ -517,16 +519,6 @@ impl Agents {
             })
             .collect();
         let mut prompts = self.prompts.describe();
-        for prompt in &mut prompts {
-            let text = |name: &str| prompt.get(name).and_then(Value::as_str);
-            let agent = text("agent").and_then(|agent| running.get(agent));
-            // One that waits has used nothing yet.
-            let session = text("session").filter(|_| prompt.get("queued").is_none());
-            let usage = agent.zip(session).map(|(agent, id)| agent.usage(id));
-            if let Some(usage) = usage.and_then(|usage| usage.describe()) {
-                prompt["usage"] = usage;
-            }
-        }
         let sessions = self.lobby.list();
         for waiting in sessions
             .iter()
@@ -976,10 +968,9 @@ impl Agents {
         user: &impl User,
     ) -> (Result<Answer>, Trace) {
         let id = profile.id.clone();
-        let caller = prompt.caller.clone();
         let is_apart = prompt.worktree.is_some();
         let prompts = &self.prompts;
-        let user = prompts.add(id.clone(), caller, prompt.cwd.clone(), &prompt.text, user);
+        let user = prompts.add(id.clone(), &prompt, user);
         let asking = async {
             let agent = match agent {
                 Some(agent) => agent,
@@ -1070,6 +1061,7 @@ impl Task {
                 None => None,
             },
             caller: self.caller.clone(),
+            record: Shared::default(),
             viewed: None,
         })
     }

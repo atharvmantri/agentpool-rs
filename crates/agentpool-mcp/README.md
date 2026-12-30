@@ -179,7 +179,7 @@ media: /home/me/.local/state/agentpool-rs/media/261230-154233121-1.png (image/pn
   as SVG, which models don't take as a picture. The type is read from the data, not taken from the agent.
 - With a `schema` the data stays the answer, and the files are in its `structuredContent` as
   `"media": [{"type": "image/png", "bytes": 848388, "file": "/..."}]`. A script gets the same, and no content.
-- The server removes the files after a week, when it starts or saves another one. Copy what you want to keep.
+- The server removes the files after a week, when it starts or saves another one, unless the folder is a link. Copy what you want to keep.
 
 What the agent's tools have returned, such as a generated picture or a screenshot, is only named, as there can be many:
 
@@ -188,7 +188,7 @@ media: /home/me/.local/state/agentpool-rs/media/261230-154233122-1.png (image/pn
 media left out: 2 that tools have returned earlier
 ```
 
-- They are the last 10 of the prompt. `media_left_out` is the number of the others, and `from` the title of the tool call.
+- They are the last 10 of the prompt, 40 MB at most, from tool calls that began in it and succeeded. `media_left_out` is the number of the others, and `from` the title of the tool call.
 - Without files that the agent has only read, what subagents do, and what is in the answer as well.
 
 ## What a prompt has used

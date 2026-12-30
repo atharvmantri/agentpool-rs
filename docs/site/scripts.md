@@ -73,7 +73,7 @@ With `pick.count` it is `{answers: […], about}`, where one that failed has an 
 
 | Name | Data |
 |---|---|
-| `turn_ended` | a prompt is done: the fields of [an answer](#answers), or `error` |
+| `turn_ended` | a prompt is done: the fields of [an answer](#answers), or `error`; `usage` also if it was cancelled |
 | `question` | an agent asks something, see [below](#questions-of-agents) |
 | `tool_call_ended` | `call`, `title`, `kind`, `status`, `input`, `output`, `text`, `diff`, `files`, and `subagent` if one has made it |
 | `agent_started`, `agent_ended` | `agent`, and for its end the `reason` |

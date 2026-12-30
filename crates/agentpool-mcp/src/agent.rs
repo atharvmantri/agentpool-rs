@@ -11,7 +11,7 @@ use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
     HookSetup, Hub, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, Start, Steered, ToolCallBlock, format_tokens, run_acp_worker,
+    SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -23,9 +23,10 @@ use tokio::sync::{mpsc, watch};
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
 use crate::events::{self, Events};
-use crate::media::{self, Medium, OfTools};
+use crate::media::{self, Medium};
 use crate::prompts::{Caller, start_of};
 use crate::questions::{Question, Reply};
+use crate::record::{Shared, Usage};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
 
 /// Starting an agent can mean downloading it first.
@@ -123,6 +124,7 @@ pub struct Prompt {
     /// Have the answer handed in with this.
     pub tool: Option<Arc<AnswerTool>>,
     pub caller: Caller,
+    pub record: Shared,
     /// If it comes from a client that looks at the session.
     pub viewed: Option<Viewed>,
 }
@@ -139,81 +141,6 @@ impl Prompt {
     fn blocks(&self) -> Vec<Value> {
         let viewed = self.viewed.as_ref();
         viewed.map_or(Vec::new(), |viewed| viewed.blocks.clone())
-    }
-}
-
-/// What was used, as far as the agent has told it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Usage {
-    /// Tokens in the context of the session, and how many it can have.
-    context: Option<u64>,
-    context_size: Option<u64>,
-    /// By the prompt, of all calls of the model together.
-    tokens: Option<u64>,
-    /// Of the session, with its currency. Agents tell it at the end of a turn.
-    session_cost: Option<(f64, String)>,
-}
-
-impl Usage {
-    /// With the tokens of the turn if it `has_begun`: before that they are those of the last one.
-    fn of(thread: &AcpThread, has_begun: bool) -> Self {
-        // The core has a 0 for what was not told, and Antigravity tells one before the first prompt.
-        let known = |tokens: u64| (tokens > 0).then_some(tokens);
-        let usage = thread.usage();
-        let cost = usage.and_then(|usage| usage.cost.as_ref());
-        let turn = thread.turn_tokens().filter(|_| has_begun);
-        Self {
-            context: usage.and_then(|usage| known(usage.used)),
-            context_size: usage.and_then(|usage| known(usage.size)),
-            tokens: turn.and_then(|turn| known(turn.total_tokens)),
-            session_cost: cost.map(|cost| {
-                // Sums of prices are full of rounding errors.
-                let amount = (cost.amount * 1e6).round() / 1e6;
-                (amount, cost.currency.clone())
-            }),
-        }
-    }
-
-    /// `None` if the agent tells nothing.
-    pub fn describe(&self) -> Option<Value> {
-        let mut fields = Map::new();
-        for (name, tokens) in [
-            ("context", self.context),
-            ("context_size", self.context_size),
-            ("tokens", self.tokens),
-        ] {
-            if let Some(tokens) = tokens {
-                fields.insert(name.into(), json!(tokens));
-            }
-        }
-        if let Some((amount, currency)) = &self.session_cost {
-            fields.insert("session_cost".into(), json!(amount));
-            fields.insert("currency".into(), json!(currency));
-        }
-        (!fields.is_empty()).then_some(Value::Object(fields))
-    }
-}
-
-impl std::fmt::Display for Usage {
-    /// Nothing if the agent tells nothing.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut parts = Vec::new();
-        match (self.context, self.context_size) {
-            (Some(used), Some(size)) => {
-                let percent = (used as f64 / size as f64 * 100.0).round();
-                let (used, size) = (format_tokens(used), format_tokens(size));
-                parts.push(format!("context {used} of {size} ({percent} %)"));
-            }
-            (Some(used), None) => parts.push(format!("context {}", format_tokens(used))),
-            _ => {}
-        }
-        if let Some(tokens) = self.tokens {
-            parts.push(format!("{} tokens by this prompt", format_tokens(tokens)));
-        }
-        if let Some((amount, currency)) = &self.session_cost {
-            parts.push(format!("session cost {amount} {currency}"));
-        }
-        f.write_str(&parts.join(", "))
     }
 }
 
@@ -496,7 +423,7 @@ struct Turn {
     about: Map<String, Value>,
     /// See [`Asker`].
     works: String,
-    of_tools: OfTools,
+    record: Shared,
     /// See [`Viewed`].
     taken: Option<mpsc::UnboundedSender<Option<String>>>,
     /// See [`Answer`].
@@ -507,32 +434,34 @@ struct Turn {
 struct Ending {
     events: Arc<Events>,
     about: Map<String, Value>,
+    record: Shared,
 }
 
 impl Ending {
     fn tell(mut self, answer: &Result<Answer>) {
-        let mut about = std::mem::take(&mut self.about);
-        self.events.send(events::TURN_ENDED, || {
-            match answer {
-                Ok(answer) => about.extend(answer.describe()),
-                Err(error) => {
-                    about.insert("error".into(), json!(format!("{error:#}")));
-                }
-            }
-            about
+        self.send(|| match answer {
+            Ok(answer) => answer.describe(),
+            Err(error) => Map::from_iter([("error".into(), json!(format!("{error:#}")))]),
         });
+    }
+
+    /// Once.
+    fn send(&mut self, more: impl FnOnce() -> Map<String, Value>) {
+        let mut about = std::mem::take(&mut self.about);
+        if !about.is_empty() {
+            self.events.send(events::TURN_ENDED, || {
+                let usage = self.record.lock().usage.describe();
+                about.extend(usage.map(|usage| ("usage".into(), usage)));
+                about.extend(more());
+                about
+            });
+        }
     }
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        let mut about = std::mem::take(&mut self.about);
-        if !about.is_empty() {
-            self.events.send(events::TURN_ENDED, || {
-                about.insert("stopped_early".into(), json!("cancelled"));
-                about
-            });
-        }
+        self.send(|| Map::from_iter([("stopped_early".into(), json!("cancelled"))]));
     }
 }
 
@@ -749,11 +678,6 @@ impl Agent {
         .await
     }
 
-    /// What was used in `session`, and by the prompt that runs there.
-    pub fn usage(&self, session: &str) -> Usage {
-        self.lock().usage(session)
-    }
-
     /// Its answer to `initialize`, once it has started. All it says there is about itself.
     pub fn description(&self) -> Option<Value> {
         self.lock().conn.description.clone()
@@ -898,12 +822,18 @@ impl Agent {
         let entering = tokio::spawn(InUse::new(self).enter(claimed, prompt));
         let (running, prompt) = entering.await??;
         user.session(&running.session);
+        let record = prompt.record.clone();
         let ending = self.lock().begin(&running.session, &prompt);
         let mut answer = self.run(&running.session, prompt, user).await;
         if let Ok(answer) = &mut answer {
-            let of_tools = self.lock().take_media(&running.session);
-            let (media, left_out) = of_tools.save(&answer.media).await;
-            answer.media.extend(media);
+            let (media, left_out) = {
+                let state = self.lock();
+                let mut record = record.lock();
+                answer.usage = record.usage.clone();
+                let thread = state.thread(&running.session);
+                thread.map_or_else(Default::default, |thread| record.take_media(thread))
+            };
+            answer.media = media::save(media).await;
             answer.media_left_out = left_out;
         }
         let worktree = tokio::spawn(running.leave()).await.ok().flatten();
@@ -944,6 +874,7 @@ impl Agent {
             meta: None,
             tool: None,
             caller: Caller::default(),
+            record: Shared::default(),
             viewed: None,
         };
         let entering = tokio::spawn(InUse::new(self).enter(Some(claimed), prompt));
@@ -1229,13 +1160,8 @@ impl Agent {
             let text = std::mem::take(&mut answer.text);
             let reminder = answers::REMINDER.to_owned();
             let added = std::mem::take(&mut answer.added);
-            let media = std::mem::take(&mut answer.media);
-            let tokens = answer.usage.tokens;
             answer = self.turn(session, reminder, Vec::new(), None, user).await?;
             answer.added.splice(..0, added);
-            answer.media.splice(..0, media);
-            let both = tokens.zip(answer.usage.tokens);
-            answer.usage.tokens = both.map(|(first, second)| first + second);
             answer.text = format!("{text}\n\n{}", answer.text).trim().to_owned();
         }
         match waiting.end() {
@@ -1270,6 +1196,9 @@ impl Agent {
             let mut state = self.lock();
             let before = state.thread(session).map_or(0, |t| t.entries().len());
             let number = state.next_request();
+            if let (Some(turn), Some(thread)) = (state.turns.get(session), state.thread(session)) {
+                turn.record.lock().begin(thread);
+            }
             // Without what is left of the one before.
             if let Some(turn) = state.turns.get_mut(session) {
                 *turn = Turn {
@@ -1277,8 +1206,7 @@ impl Agent {
                     sent: true,
                     about: std::mem::take(&mut turn.about),
                     works: std::mem::take(&mut turn.works),
-                    // This may be the second turn for the prompt.
-                    of_tools: std::mem::take(&mut turn.of_tools),
+                    record: turn.record.clone(),
                     taken,
                     ..Turn::default()
                 };
@@ -1352,31 +1280,32 @@ impl Agent {
                 Step::Answer(question, reply) => self.lock().reply(session, question, reply),
             }
         };
-        let ((text, _, error), media, usage) = {
+        let ((text, _, error), says_nothing) = {
             let mut state = self.lock();
             let turn = state.turns.get_mut(session);
             added = turn.map(|turn| std::mem::take(&mut turn.added));
             let entries = state.thread(session).map_or(&[][..], |t| t.entries());
-            let media = media::of(entries.get(before..).unwrap_or_default());
             let outcome = extract_turn_outcome(entries, before, None);
-            (outcome, media, state.usage(session))
+            let media = media::of(entries.get(before..).unwrap_or_default());
+            let says_nothing = outcome.0.is_empty() && media.is_empty();
+            (outcome, says_nothing)
         };
-        let media = media::save(media).await;
 
         let (stop_reason, rejected) = match end {
             Ok(reason) => (reason.filter(|reason| reason != "end_turn"), None),
             Err(error) => (None, Some(error)),
         };
         let failed = rejected.is_some()
-            || (text.is_empty() && media.is_empty() && error.is_some())
+            || (says_nothing && error.is_some())
             || stop_reason.as_ref().is_some_and(|r| r.starts_with("error"));
         Ok(Answer {
             agent: self.profile.id.clone(),
             session: session.to_owned(),
             data: None,
-            media,
+            // From the record, once the prompt is done.
+            media: Vec::new(),
             media_left_out: 0,
-            usage,
+            usage: Usage::default(),
             text: match rejected.or(error) {
                 Some(error) if failed && text.is_empty() => error,
                 Some(error) if failed => format!("{text}\n\n{error}"),
@@ -1856,34 +1785,6 @@ impl State {
         self.conn.sessions.get(session)
     }
 
-    /// Note the images and audio that a tool call of the turn in `session` has returned. Of a file
-    /// that was only read, the caller can have the file.
-    fn add_media(&mut self, session: &str, call: &str, data: &[String]) {
-        let call = self
-            .thread(session)
-            .and_then(|thread| thread.tool_call(call));
-        let call = call.filter(|call| call.kind.as_deref() != Some("read"));
-        let title = call.map(|call| call.title.clone());
-        // What comes outside a turn is history.
-        let turn = self.turns.get_mut(session).filter(|turn| turn.sent);
-        if let (Some(title), Some(turn)) = (title, turn) {
-            turn.of_tools.add(&title, data);
-        }
-    }
-
-    fn take_media(&mut self, session: &str) -> OfTools {
-        let turn = self.turns.get_mut(session);
-        turn.map_or(OfTools::default(), |turn| {
-            std::mem::take(&mut turn.of_tools)
-        })
-    }
-
-    fn usage(&self, session: &str) -> Usage {
-        let has_begun = self.turns.get(session).is_some_and(|turn| turn.sent);
-        let thread = self.thread(session);
-        thread.map_or(Usage::default(), |thread| Usage::of(thread, has_begun))
-    }
-
     fn next_request(&mut self) -> u64 {
         self.requests += 1;
         self.requests
@@ -1990,10 +1891,12 @@ impl State {
         if let Some(turn) = self.turns.get_mut(session) {
             turn.about = about.clone();
             turn.works = works;
+            turn.record = prompt.record.clone();
         }
         Ending {
             events: Arc::clone(&self.events),
             about,
+            record: prompt.record.clone(),
         }
     }
 
@@ -2130,9 +2033,6 @@ impl State {
                 ) {
                     self.with_subagents.insert(session_id.clone());
                 }
-                if let AgentEvent::ToolCallMedia { id, data } = &**event {
-                    self.add_media(session_id, id, data);
-                }
                 unasked = self.note(session_id, event);
             }
             _ => {}
@@ -2229,6 +2129,9 @@ impl State {
             _ => {
                 if let Some(turn) = turn.filter(|turn| turn.sent) {
                     turn.follow(event);
+                    if let Some(thread) = self.conn.sessions.get(session) {
+                        turn.record.lock().follow(event, thread);
+                    }
                 }
                 match event {
                     AgentEvent::PromptAccepted { message_id }

@@ -453,9 +453,13 @@ fn an_image_of_a_tool_call_comes_beside_it_and_is_only_named_in_it() {
 
     let image = json!({ "type": "image", "data": "AAAA", "mimeType": "image/png" });
     let content = json!({ "type": "content", "content": image });
+    let long = "AAAA".repeat(20_000);
     let whole = json!({
         "sessionUpdate": "tool_call_update", "toolCallId": "c", "content": [content],
-        "rawOutput": { "result": "AAAA", "path": "/a.png" },
+        "rawOutput": {
+            "id": "AAAA", "result": [long, format!("data:image/png;base64,{long}")],
+            "text": "a word ".repeat(20_000),
+        },
     });
     let chunk = json!({
         "sessionUpdate": "tool_call_content_chunk", "toolCallId": "c", "content": content,
@@ -479,7 +483,11 @@ fn an_image_of_a_tool_call_comes_beside_it_and_is_only_named_in_it() {
     };
     assert!(text.starts_with("[image: image/png]"), "{text}");
     let raw = call.raw_output.as_deref().unwrap();
-    assert!(!raw.contains("AAAA") && raw.contains("/a.png"), "{raw}");
+    let raw: serde_json::Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(raw["id"], "AAAA");
+    let named = "[data: 60000 bytes]";
+    assert_eq!(raw["result"], json!([named, named]));
+    assert_eq!(raw["text"].as_str().unwrap().len(), 140_000);
 }
 
 #[test]

@@ -9,8 +9,9 @@ use chrono::{DateTime, Local, SecondsFormat};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::agent::{Asker, User};
+use crate::agent::{Asker, Prompt, User};
 use crate::questions::Question;
+use crate::record::Shared;
 
 /// So much of a prompt is shown.
 const START: usize = 100;
@@ -33,6 +34,7 @@ struct Entry {
     session: Option<String>,
     caller: Caller,
     cwd: PathBuf,
+    record: Shared,
     since: DateTime<Local>,
     started: Instant,
     waits: bool,
@@ -47,27 +49,21 @@ struct Entry {
 }
 
 impl Prompts {
-    /// List a prompt of `caller` for `agent`, whose questions go to `user`.
-    pub fn add<'a, U>(
-        &'a self,
-        agent: String,
-        caller: Caller,
-        cwd: PathBuf,
-        prompt: &str,
-        user: &'a U,
-    ) -> Listed<'a, U> {
+    /// List a prompt for `agent`, whose questions go to `user`.
+    pub fn add<'a, U>(&'a self, agent: String, prompt: &Prompt, user: &'a U) -> Listed<'a, U> {
         let cancel = Arc::new(Notify::new());
         let entry = Entry {
             agent,
             session: None,
-            caller,
-            cwd,
+            caller: prompt.caller.clone(),
+            cwd: prompt.cwd.clone(),
+            record: prompt.record.clone(),
             since: Local::now(),
             started: Instant::now(),
             waits: false,
             queued: false,
             steered: Vec::new(),
-            start: start_of(prompt),
+            start: start_of(&prompt.text),
             cancel: Arc::clone(&cancel),
             cancelled_by: None,
         };
@@ -106,6 +102,9 @@ impl Prompts {
             }
             if let Some(script) = &entry.caller.script {
                 about["script"] = json!(script);
+            }
+            if let Some(usage) = entry.record.lock().usage.describe() {
+                about["usage"] = usage;
             }
             if entry.waits {
                 about["waits_for_answer"] = json!(true);

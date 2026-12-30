@@ -2,8 +2,6 @@
 //! answer also go to the client itself, while those of tools are only named: an agent can look at
 //! dozens of screenshots.
 
-use std::collections::{HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,15 +16,11 @@ use chrono::Local;
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 
-use crate::prompts::start_of;
-
 /// So many bytes of one go to the client: as base64 it is a third more, and Anthropic's API takes 5 MB.
 const MAX_ONE: usize = 3_500_000;
 /// And so many of all in a result, as some APIs take 20 MB for a whole conversation, and the result
 /// of a task stays in memory for a day.
 pub const MAX_ALL: usize = 8_000_000;
-/// So many are kept of what the tools have returned for a prompt, the last ones.
-const OF_TOOLS: usize = 10;
 /// The files are removed after this time.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -40,51 +34,11 @@ pub struct Medium {
 }
 
 /// The bytes, and what a [`Medium`] is `from`.
-type Unsaved = (Arc<[u8]>, Option<String>);
+pub type Unsaved = (Arc<[u8]>, Option<String>);
 
-/// What the tools have returned for a prompt so far, the newest last.
-#[derive(Default)]
-pub struct OfTools {
-    media: VecDeque<(Arc<[u8]>, String)>,
-    /// The hashes of all, also of those that are gone.
-    seen: HashSet<u64>,
-}
-
-fn hash(bytes: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
-
-impl OfTools {
-    /// Add what a tool call has returned as base64, if it is not there yet.
-    pub fn add(&mut self, title: &str, data: &[String]) {
-        for data in data {
-            let Some(bytes) = BASE64.decode(data).ok().filter(|b| !b.is_empty()) else {
-                continue;
-            };
-            if self.seen.insert(hash(&bytes)) {
-                let title = start_of(&title.replace(char::is_control, " "));
-                self.media.push_back((bytes.into(), title));
-                if self.media.len() > OF_TOOLS {
-                    self.media.pop_front();
-                }
-            }
-        }
-    }
-
-    /// Those that the agent does not show in its `answer`, in files, and how many more there were.
-    pub async fn save(mut self, answer: &[Medium]) -> (Vec<Medium>, usize) {
-        for shown in answer {
-            self.seen.remove(&hash(&shown.bytes));
-            self.media.retain(|(bytes, _)| *bytes != shown.bytes);
-        }
-        let left_out = self.seen.len() - self.media.len();
-        let media = self.media.into_iter();
-        let media = media.map(|(bytes, title)| (bytes, Some(title))).collect();
-        (save(media).await, left_out)
-    }
-}
+const EXTENSIONS: [&str; 10] = [
+    "png", "jpg", "gif", "webp", "wav", "mp3", "ogg", "flac", "svg", "bin",
+];
 
 /// The type and the extension that `bytes` have. What an agent says of them can be wrong, and a
 /// client that passes a wrong type on to its model may get nothing but errors from then on.
@@ -92,17 +46,21 @@ fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     Some(match bytes {
         [0x89, b'P', b'N', b'G', ..] => ("image/png", "png"),
         [0xff, 0xd8, 0xff, ..] => ("image/jpeg", "jpg"),
-        [b'G', b'I', b'F', b'8', ..] => ("image/gif", "gif"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => ("image/gif", "gif"),
         [b'R', b'I', b'F', b'F', _, _, _, _, rest @ ..] if rest.starts_with(b"WEBP") => {
             ("image/webp", "webp")
         }
         [b'R', b'I', b'F', b'F', _, _, _, _, rest @ ..] if rest.starts_with(b"WAVE") => {
             ("audio/wav", "wav")
         }
-        [b'I', b'D', b'3', ..] | [0xff, 0xfb | 0xf3 | 0xf2, ..] => ("audio/mpeg", "mp3"),
+        [b'I', b'D', b'3', ..] | [0xff, 0xfa | 0xfb | 0xf2 | 0xf3, ..] => ("audio/mpeg", "mp3"),
         [b'O', b'g', b'g', b'S', ..] => ("audio/ogg", "ogg"),
         [b'f', b'L', b'a', b'C', ..] => ("audio/flac", "flac"),
-        [b'<', b's', b'v', b'g', ..] | [b'<', b'?', b'x', b'm', b'l', ..] => {
+        [b'<', ..]
+            if bytes[..bytes.len().min(1024)]
+                .windows(4)
+                .any(|w| w == b"<svg") =>
+        {
             ("image/svg+xml", "svg")
         }
         _ => return None,
@@ -209,17 +167,37 @@ fn write(bytes: &[u8]) -> Result<PathBuf> {
     }
 }
 
-/// Remove the files that are too old.
+/// Remove our files that are too old.
 pub fn tidy() {
     if let Ok(folder) = folder() {
         tidy_in(&folder);
     }
 }
 
+/// Whether [`write`] gives such names, e.g. `261230-154233120-1.png`.
+fn is_ours(name: &str) -> bool {
+    let Some((name, extension)) = name.split_once('.') else {
+        return false;
+    };
+    let digits = |part: &str| {
+        part.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then_some(part.len())
+    };
+    let lengths: Vec<_> = name.split('-').map(digits).collect();
+    EXTENSIONS.contains(&extension) && matches!(lengths[..], [Some(6), Some(9), Some(1..)])
+}
+
 fn tidy_in(folder: &Path) {
+    // Not if it is a link: what is there may belong to somebody else.
+    if !std::fs::symlink_metadata(folder).is_ok_and(|about| about.is_dir()) {
+        return;
+    }
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    for file in files {
-        let modified = file.metadata().and_then(|about| about.modified()).ok();
+    for file in files.filter(|file| is_ours(&file.file_name().to_string_lossy())) {
+        // Of a link this is about the link.
+        let about = file.metadata().ok().filter(|about| about.is_file());
+        let modified = about.and_then(|about| about.modified().ok());
         let age = modified.and_then(|modified| modified.elapsed().ok());
         if age.is_some_and(|age| age > KEPT) {
             let _ = std::fs::remove_file(file.path());
@@ -270,26 +248,46 @@ mod tests {
             (b"RIFF1234WAVEfmt ", Some("audio/wav")),
             (b"RIFF1234", None),
             (b"<svg xmlns=", Some("image/svg+xml")),
+            (b"<?xml version='1.0'?>\n<svg>", Some("image/svg+xml")),
+            (b"<?xml version='1.0'?>\n<rss>", None),
+            (b"GIF89a", Some("image/gif")),
+            (b"GIF8 is a format", None),
+            (b"\xff\xfa\x90", Some("audio/mpeg")),
             (b"", None),
         ];
         for (bytes, mime) in kinds {
-            assert_eq!(kind(bytes).map(|(mime, _)| mime), mime, "{bytes:?}");
+            let kind = kind(bytes);
+            assert_eq!(kind.map(|(mime, _)| mime), mime, "{bytes:?}");
+            assert!(kind.is_none_or(|(_, extension)| EXTENSIONS.contains(&extension)));
         }
     }
 
     #[test]
-    fn only_old_files_are_removed() {
+    fn only_our_old_files_are_removed() {
         let folder = tempfile::tempdir().unwrap();
+        let media = folder.path().join("media");
+        std::fs::create_dir(&media).unwrap();
         let file = |name: &str, age: Duration| {
-            let file = std::fs::File::create(folder.path().join(name)).unwrap();
+            let file = std::fs::File::create(media.join(name)).unwrap();
             let time = std::time::SystemTime::now() - age;
             file.set_modified(time).unwrap();
         };
-        file("old.png", KEPT + Duration::from_secs(60));
-        file("new.png", KEPT - Duration::from_secs(60));
-        tidy_in(folder.path());
-        let left = std::fs::read_dir(folder.path()).unwrap();
-        let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
-        assert_eq!(left, ["new.png"]);
+        let old = KEPT + Duration::from_secs(60);
+        file("261230-154233120-1.png", old);
+        file("261230-154233120-2.png", KEPT - Duration::from_secs(60));
+        for name in ["old.png", "261230-154233120-1.txt", "261230-154233120-.png"] {
+            file(name, old);
+        }
+        let left = || std::fs::read_dir(&media).unwrap().count();
+        #[cfg(unix)]
+        {
+            let link = folder.path().join("link");
+            std::os::unix::fs::symlink(&media, &link).unwrap();
+            tidy_in(&link);
+            assert_eq!(left(), 5);
+        }
+        tidy_in(&media);
+        assert_eq!(left(), 4);
+        assert!(!media.join("261230-154233120-1.png").exists());
     }
 }
