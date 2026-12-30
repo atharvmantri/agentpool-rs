@@ -117,6 +117,10 @@ What is agreed or waits for something, for `agentpool-mcp`. Next first.
 - [ ] **Pictures and sound in an answer** *(agreed, after 0.13.0)*. The core reads them (`AgentImageChunk`, `AgentAudioChunk`), but
   `ask_agent` gives back only the text. MCP has content for both, so a chart or a screenshot could go straight to the caller. To decide
   while building: a limit on the size (a file with a link above it), and what `run_script` gets (a file rather than base64).
+- [ ] **What a running prompt has used** *(proposal, 2026-12-30)*. The core hears it from the agents (`UsageUpdated`: context used and its
+  size, cost, running total; `TokenUsage`), the server drops it. `running_prompts` could tell for each session context used and size, tokens and
+  cost so far, and `ask_agent` the same with its answer, so that a caller knows whether a session has room for a follow-up. An agent that
+  tells nothing has no such fields. `agent_info` keeps what belongs to the account: the quota.
 - [ ] **Skills in a prompt** *(waits for an agent that takes them)*. ACP's `skill` block only names a skill the agent has, and is
   unstable. On 2026-12-30 neither Codex nor Claude Code nor Antigravity told `session.prompt.skill`. Then:
   - `skills: ["cross-review"]` in `ask_agent` and in `ask` of `run_script`; the core sends them for the app already (`prompt_content_blocks`);
