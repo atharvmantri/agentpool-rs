@@ -863,6 +863,7 @@ impl Agent {
                 *turn = Turn {
                     sent: true,
                     about: std::mem::take(&mut turn.about),
+                    works: std::mem::take(&mut turn.works),
                     ..Turn::default()
                 };
             }
