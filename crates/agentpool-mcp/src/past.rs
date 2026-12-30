@@ -158,7 +158,13 @@ pub async fn query(request: Past, profiles: &Path) -> Result<String> {
         profiles: profiles.to_owned(),
         request,
     };
-    let mut worker = Command::new(std::env::current_exe()?)
+    // An update can have replaced the file since. Linux still has the one that runs here.
+    let program = if cfg!(target_os = "linux") {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
+    let mut worker = Command::new(program)
         .arg("past")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

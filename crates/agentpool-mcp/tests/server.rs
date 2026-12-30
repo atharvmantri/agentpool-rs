@@ -97,7 +97,11 @@ fn folder() -> Folder {
 
 /// The server's binary, with all of the user's folders in `folder`.
 fn server(folder: &Folder) -> Command {
-    let mut server = Command::new(env!("CARGO_BIN_EXE_agentpool-mcp"));
+    server_at(Path::new(env!("CARGO_BIN_EXE_agentpool-mcp")), folder)
+}
+
+fn server_at(program: &Path, folder: &Folder) -> Command {
+    let mut server = Command::new(program);
     for name in [
         "HOME",
         "XDG_CACHE_HOME",
@@ -210,8 +214,13 @@ impl Client {
     }
 
     fn start_in(folder: &Folder, capabilities: Value, arguments: &[&str]) -> Self {
-        let mut server = server(folder)
-            .args(arguments)
+        let mut server = server(folder);
+        server.args(arguments);
+        Self::of(server, folder, capabilities)
+    }
+
+    fn of(mut server: Command, folder: &Folder, capabilities: Value) -> Self {
+        let mut server = server
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -2629,6 +2638,22 @@ fn past_sessions_are_listed_and_go_on() {
     let state = client.wait(task.as_str().unwrap());
     let answer = texts(&state["result"]).0;
     assert_eq!(answer, "hello (prompt 1, small, edit)", "{state}");
+}
+
+/// An update takes the file of the program away from those that run.
+#[cfg(target_os = "linux")]
+#[test]
+fn past_sessions_are_there_after_an_update() {
+    // A link, and beside it: the same file system, and no copy that somebody has open for writing.
+    let program = Path::new(env!("CARGO_BIN_EXE_agentpool-mcp"));
+    let own = program.with_file_name(format!("agentpool-mcp-updated-{}", std::process::id()));
+    std::fs::hard_link(program, &own).unwrap();
+    let folder = folder();
+    let mut client = Client::of(server_at(&own, &folder), &folder, can_all());
+    client.call("running_prompts", json!({}));
+    std::fs::remove_file(&own).unwrap();
+    let past = client.json("past_sessions", json!({}));
+    assert_eq!(past["sessions"], json!([]), "{past}");
 }
 
 #[test]
