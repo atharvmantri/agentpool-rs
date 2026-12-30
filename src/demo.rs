@@ -137,6 +137,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
         local_tools: false,
         local_tools_trust_agent: false,
         disabled: false,
+        permissions: Default::default(),
         secret_keys: Vec::new(),
         bearer_token_in_keyring: false,
     });
@@ -154,6 +155,7 @@ fn reset_isolated_demo_stores(s: &mut AppState, dark: bool) {
         local_tools: true,
         local_tools_trust_agent: false,
         disabled: false,
+        permissions: Default::default(),
         secret_keys: Vec::new(),
         bearer_token_in_keyring: false,
     });

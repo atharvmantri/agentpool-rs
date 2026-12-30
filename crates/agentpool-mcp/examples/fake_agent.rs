@@ -7,7 +7,8 @@
 //! `where` tells its folder, `edit` changes `a.txt` and makes `new.txt` there, `commit` also commits
 //! that, `edit and hang` does not end after it, `answer` hands in the lines after it and `tool` tells of
 //! the tool for that (see `tool`), `answer later` does it with the next prompt, `ask to answer` asks for
-//! permission first as Claude Code does, `call` makes a tool call, `ask like it` does so for a command, `other fails` is `fail` for that kind of agent and
+//! permission first as Claude Code does, `call` makes a tool call, `ask like it` does so for a command, `plan` for
+//! a plan, `child asks` has a subagent ask, `other fails` is `fail` for that kind of agent and
 //! `others fail` for all but that (`act and others fail` after a tool call, `edit and others crash`), anything else is echoed with
 //! the session's options.
 //!
@@ -28,6 +29,7 @@
 //! or, as `claude` in v2, takes any prompt into a running turn and does not tell so (the others have the
 //! extension for it): of a turn that hangs, `wrap up` is the end. `too late` and `barely late` come after it,
 //! and the end is told before or after they are taken,
+//! `permission` asks for one in a turn that hangs, which goes on,
 //! or `queues`, as it takes no prompt into a running turn,
 //! or hands in an answer whenever there is a tool for it, `says-yes` or, at first, `says-no`.
 
@@ -132,6 +134,33 @@ fn use_model(session: &str, context: u64) {
         session,
         json!({ "sessionUpdate": "usage_update", "used": context, "size": 10_000 }),
     );
+}
+
+/// Ask for permission in `session`, as the request `id`.
+fn ask(session: &str, id: u64, title: &str, kind: &str, input: Value) {
+    send(&json!({
+        "jsonrpc": "2.0", "id": id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": session,
+            "title": "Run command?",
+            "subject": {
+                "type": "tool_call",
+                "toolCall": {
+                    "toolCallId": format!("call-{id}"),
+                    "title": title,
+                    "kind": kind,
+                    "rawInput": input,
+                },
+            },
+            "options": [
+                { "optionId": "all", "name": "All", "kind": "_allow_all" },
+                { "optionId": "always", "name": "Always", "kind": "allow_always" },
+                { "optionId": "yes", "name": "Yes", "kind": "allow_once" },
+                { "optionId": "no", "name": "No", "kind": "reject_once" },
+            ],
+        },
+    }));
 }
 
 fn idle(session: &str, reason: &str) {
@@ -290,7 +319,9 @@ fn main() {
                     None => format!("answer: {}", result["content"]["name"]),
                 };
                 say(&session, prompt, &text);
-                idle(&session, "end_turn");
+                if !hanging.contains(&session) {
+                    idle(&session, "end_turn");
+                }
             }
             continue;
         };
@@ -401,7 +432,11 @@ fn main() {
                     "promptRequired"
                 };
                 respond(json!({ "outcome": outcome }));
-                if is_running && steer(&session, &params["prompt"]) {
+                if is_running && params["prompt"][0]["text"] == "permission" {
+                    asked += 1;
+                    ask(&session, asked, "Clean up", "execute", json!({}));
+                    asking.insert(asked, (session, 0));
+                } else if is_running && steer(&session, &params["prompt"]) {
                     hanging.remove(&session);
                 }
             }
@@ -478,42 +513,25 @@ fn main() {
                             },
                         }));
                     }
-                    "permission" | "ask to answer" | "ask like it" => {
-                        let title = if text == "permission" {
-                            "Clean up"
-                        } else {
-                            "mcp__agentpool-answer__answer"
+                    "permission" | "ask to answer" | "ask like it" | "plan" | "child asks" => {
+                        let answer = "mcp__agentpool-answer__answer";
+                        let command = json!({ "command": ["rm", "-rf", "build"] });
+                        let (title, kind, input) = match text {
+                            "ask to answer" => (answer, "other", json!({ "count": 1 })),
+                            "ask like it" => (answer, "execute", command),
+                            "plan" => ("Do it?", "switch_mode", json!({})),
+                            _ => ("Clean up", "execute", command),
                         };
-                        let (kind, input) = if text == "ask to answer" {
-                            ("other", json!({ "count": 1 }))
-                        } else {
-                            ("execute", json!({ "command": ["rm", "-rf", "build"] }))
-                        };
+                        let mut asker = session.clone();
+                        if text == "child asks" {
+                            asker = "child".into();
+                            let child =
+                                json!({ "sessionUpdate": "subagent_update", "sessionId": asker });
+                            update(&session, child);
+                        }
                         asked += 1;
-                        asking.insert(asked, (session.clone(), prompt));
-                        send(&json!({
-                            "jsonrpc": "2.0", "id": asked,
-                            "method": "session/request_permission",
-                            "params": {
-                                "sessionId": session,
-                                "title": "Run command?",
-                                "subject": {
-                                    "type": "tool_call",
-                                    "toolCall": {
-                                        "toolCallId": format!("call-{prompt}"),
-                                        "title": title,
-                                        "kind": kind,
-                                        "rawInput": input,
-                                    },
-                                },
-                                "options": [
-                                    { "optionId": "all", "name": "All", "kind": "_allow_all" },
-                                    { "optionId": "always", "name": "Always", "kind": "allow_always" },
-                                    { "optionId": "yes", "name": "Yes", "kind": "allow_once" },
-                                    { "optionId": "no", "name": "No", "kind": "reject_once" },
-                                ],
-                            },
-                        }));
+                        ask(&asker, asked, title, kind, input);
+                        asking.insert(asked, (session, prompt));
                     }
                     "other fails" if !is("other") => {
                         say(&session, prompt, "done");

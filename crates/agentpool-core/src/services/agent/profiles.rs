@@ -37,6 +37,9 @@ pub struct AgentProfile {
     /// Turned off by the user: it stays saved, but is not started and nobody can use it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Who answers its permission requests, after the hooks. Read from the file for each request.
+    #[serde(default, skip_serializing_if = "Permissions::is_ask")]
+    pub permissions: Permissions,
     /// Env vars (custom / registry) or headers (remote) whose values live in the system
     /// keyring (`agent/<id>/<env|header>/<KEY>`, see [`crate::secrets`]) and are left out of
     /// `source`.
@@ -46,6 +49,34 @@ pub struct AgentProfile {
     /// `bearer_token` is empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bearer_token_in_keyring: bool,
+}
+
+/// Who answers an agent's permission requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", from = "serde_json::Value")]
+pub enum Permissions {
+    /// The user.
+    #[default]
+    Ask,
+    /// Nobody: what the agent wants is allowed. What looks like a choice still goes to the user.
+    Allow,
+}
+
+impl Permissions {
+    fn is_ask(&self) -> bool {
+        *self == Self::Ask
+    }
+}
+
+impl From<serde_json::Value> for Permissions {
+    /// Written by hand, so a typo must not cost the whole file.
+    fn from(value: serde_json::Value) -> Self {
+        if value == "allow" {
+            Self::Allow
+        } else {
+            Self::Ask
+        }
+    }
 }
 
 /// How an [`AgentProfile`] is launched.
@@ -102,6 +133,7 @@ impl AgentProfile {
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
+            permissions: Permissions::Ask,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         }
@@ -127,6 +159,7 @@ impl AgentProfile {
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
+            permissions: Permissions::Ask,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         }
@@ -175,6 +208,7 @@ impl AgentProfile {
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
+            permissions: Permissions::Ask,
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         }
@@ -1640,5 +1674,23 @@ mod tests {
         assert_eq!(kept, "{ \"agents\": [,] }");
         assert_eq!(AgentProfileStore::load_from(path).profiles().len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn who_allows_is_kept_and_a_typo_costs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agents.json");
+        let agent = |id: &str, permissions: &str| {
+            let source = serde_json::json!({ "type": "custom", "command": id });
+            serde_json::json!({ "id": id, "name": id, "source": source, "permissions": permissions })
+        };
+        let agents = serde_json::json!({ "agents": [agent("a", "allow"), agent("b", "yolo")] });
+        std::fs::write(&path, agents.to_string()).unwrap();
+        let mut store = AgentProfileStore::load_from(path.clone());
+        store.set_disabled("a", true);
+        store.save().unwrap();
+        let store = AgentProfileStore::load_from(path);
+        let permissions: Vec<_> = store.profiles().iter().map(|p| p.permissions).collect();
+        assert_eq!(permissions, [Permissions::Allow, Permissions::Ask]);
     }
 }

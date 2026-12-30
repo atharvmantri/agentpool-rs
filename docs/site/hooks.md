@@ -90,9 +90,11 @@ With `wait`, the command says what is to happen, with its exit code or with JSON
 
 - A permission is allowed or refused once, not for always. ACP has no place for the reason there: the agent
   only hears that it may not. Other requests get an error with the reason.
-- What an agent does after a refusal is up to it: Claude Code goes on, Codex ends its turn.
+- What an agent does after a refusal is up to it: Claude Code goes on, Codex and Antigravity end the turn.
 - Only requests can be answered. All messages can be held and changed.
 - Another exit code or no answer in time: the message goes on.
+- A permission request that no hook has answered is allowed if the agent has
+  [`"permissions": "allow"`](agents.md#permissions). So "all but this" is a hook that refuses this.
 
 ## Rules
 

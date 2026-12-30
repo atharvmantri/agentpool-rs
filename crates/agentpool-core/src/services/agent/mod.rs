@@ -14,7 +14,7 @@ mod registry;
 pub use agent_client_protocol::{Channel, TransportFrame};
 pub use auto_approve::auto_approve_args;
 pub use client::{
-    Demand, Hub, Lobby, Start, Wanted, Withdrawn, run_acp_worker,
+    Demand, Hub, Lobby, PromptPermissions, Start, Wanted, Withdrawn, run_acp_worker,
     run_acp_worker_with_workspace_mcp, spawn_terminal_auth,
 };
 pub use config::AcpLaunchConfig;
@@ -35,7 +35,7 @@ pub use messages::{
 pub use messages::{AuthAccountUi, ProviderCurrentConfigUi};
 pub use messages::{QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi};
 pub use profiles::{
-    AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, format_args_line,
+    AgentLaunchTarget, AgentProfile, AgentProfileStore, AgentSource, Permissions, format_args_line,
     format_env_lines, format_header_lines, is_command_available, is_remote_acp_url,
     parse_args_line, parse_env_lines, parse_header_lines,
 };

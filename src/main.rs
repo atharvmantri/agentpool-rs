@@ -291,6 +291,18 @@ mod tests {
         state.toggle_agent_profile("gemini");
         assert!(state.agent_profiles.find("gemini").unwrap().disabled);
 
+        // The form does not show who allows, and leaves it as it is.
+        let allow = agentpool_core::services::agent::Permissions::Allow;
+        let mut allowed = profile("new");
+        allowed.permissions = allow;
+        other.upsert(allowed);
+        other.save().unwrap();
+        state.open_agent_profile_editor("new");
+        state.save_agent_profile_form();
+        let saved = AgentProfileStore::load_from(file.clone());
+        assert_eq!(saved.find("new").unwrap().permissions, allow);
+
+        other.refresh().unwrap();
         other.remove("new");
         other.save().unwrap();
         state.open_agent_profile_editor("new");
@@ -779,6 +791,7 @@ mod tests {
                     local_tools,
                     local_tools_trust_agent: false,
                     disabled: false,
+                    permissions: Default::default(),
                     secret_keys: Vec::new(),
                     bearer_token_in_keyring: false,
                 });
@@ -839,6 +852,7 @@ mod tests {
             local_tools,
             local_tools_trust_agent: false,
             disabled: false,
+            permissions: Default::default(),
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         };

@@ -182,12 +182,18 @@ impl State {
         }
     }
 
+    /// `session`, the one that it works for as a subagent, and so on.
+    pub(super) fn with_parents<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> impl Iterator<Item = &'a str> + use<'a> {
+        let parent = |session: &&str| self.parents.get(*session).map(String::as_str);
+        std::iter::successors(Some(session), parent)
+    }
+
     /// The session that the subagent of `session` works for in the end, or itself.
-    fn root<'a>(&'a self, mut session: &'a str) -> &'a str {
-        while let Some(parent) = self.parents.get(session) {
-            session = parent;
-        }
-        session
+    pub(super) fn root<'a>(&'a self, session: &'a str) -> &'a str {
+        self.with_parents(session).last().unwrap_or(session)
     }
 
     /// Whether the agent repeats the past of a session, or of the one that its subagent works for.
@@ -387,7 +393,7 @@ fn tool_id(message: &Value) -> Option<&str> {
     ids.into_iter().find_map(Value::as_str)
 }
 
-fn params(message: &RawJsonRpcMessage) -> Option<&Map<String, Value>> {
+pub(super) fn params(message: &RawJsonRpcMessage) -> Option<&Map<String, Value>> {
     let params = match message {
         RawJsonRpcMessage::Request(request) => &request.params,
         RawJsonRpcMessage::Notification(notification) => &notification.params,
@@ -407,6 +413,6 @@ fn result(message: &RawJsonRpcMessage) -> Option<&Value> {
     }
 }
 
-fn text(params: &Map<String, Value>, key: &str) -> Option<String> {
+pub(super) fn text(params: &Map<String, Value>, key: &str) -> Option<String> {
     params.get(key)?.as_str().map(str::to_owned)
 }

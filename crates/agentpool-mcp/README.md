@@ -35,7 +35,7 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   [below](#steer-and-queue).
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
   request. A client that can't ask anyone refuses them. In Claude Code, an `Elicitation` hook can
-  answer instead of the user.
+  answer instead of the user. If you don't want to be asked, let an agent [do what it wants](#permissions).
 - **Everything about one agent.** `agent_info` with an `agent` adds that agent's whole answer to
   ACP's `initialize`: version, logins, capabilities and `_meta`. An ACP v1 agent's is shown in the
   form of v2.
@@ -57,6 +57,49 @@ There are no roles and no built-in prompts: the caller writes the prompt.
 - **Settings of the agent's own.** `meta` is sent as it is, as `_meta` of the request that opens the
   session. What an agent takes there, only its own docs say, and it ignores the rest. Claude Code takes the
   options of its Agent SDK: `{"claudeCode": {"options": {"disallowedTools": ["Bash"]}}}`.
+
+## Permissions
+
+An agent with `"permissions": "allow"` in [`agents.json`](#agents) gets every permission it asks for, and you are not asked:
+
+```json
+{"id": "gemini", "name": "Gemini", "permissions": "allow",
+ "source": {"type": "custom", "command": "agy", "args": ["acp"]}}
+```
+
+**It then does all that your account may, outside of its folder too.** A [`worktree`](#worktrees) keeps your
+repository clean, but it is no sandbox. Only a sandbox of the agent's own, such as that of Codex, still holds, until the agent
+asks to leave it.
+
+- Without it, or with anything but `allow`, you are asked. A change counts from the next request on, also in a turn that runs.
+- It holds for the agent's subagents too, and in the [app](https://phil65.github.io/agentpool-rs/agents/).
+- **Questions still go to you**: forms, links, and requests that are a choice rather than a yes or no. These are the ones about a
+  change of the agent's mode, such as to approve a plan, those with several ways to allow it once, and those that can't be refused.
+- The request is allowed once. Only if the agent has nothing but an option for always, that is taken.
+- **"All but this" is a [hook](#hooks)**, as they come first. What one refuses stays refused:
+
+  ```json
+  [{
+    "id": "no-push",
+    "when": ".message.method == \"session/request_permission\" and (.tool.rawInput | tostring | test(\"git push|sudo\"))",
+    "run": "echo 'Leave that to the user.' >&2; exit 2",
+    "wait": true
+  }]
+  ```
+
+  It is no wall: it only knows the words, and a hook that fails lets the request pass, which is then allowed.
+- **For one prompt**, `"permissions": "ask"` has you asked all the same. If it comes into a running turn (`delivery: "steer"`), that
+  goes for the rest of the turn. The other way round is refused: only you can allow it, in the file.
+- An answer says how many requests were allowed, and so do `running_prompts` and scripts (`permissions_allowed`).
+  `past_sessions` has the commands. `agent_info` tells the `permissions` of each agent.
+
+```text
+session: 01a2b3
+permissions allowed: 16 (by the agent's setting, nobody was asked)
+```
+
+`ask` keeps you in the loop, it doesn't lock out the model that calls these tools: that can also choose a freer `mode`
+for the agent, answer with `onQuestion` in a script, or set a hook that allows. Your client asks you before it calls a tool, if you want that.
 
 ## Pick
 

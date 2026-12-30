@@ -61,6 +61,7 @@ There are no files, network or processes: agents have those.
 | `worktree` | with `worktree`: its `folder`, and the `commits` and `diff` in it, or `removed` if nothing was changed |
 | `media` | pictures and sound in the answer, a list of `{type, bytes, file}`, and then the last 10 that tools have returned, with the title of the call as `from`. `media_left_out` is how many more there were. The [files](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pictures-and-sound) stay for a week; `files` of another `ask` takes them |
 | `usage` | what the agent tells of it: `context` and `context_size` of the session in tokens, `tokens` used by this prompt, `session_cost` and its `currency`. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#what-a-prompt-has-used) |
+| `permissions_allowed` | how many permissions the agent got without a question, if you have [set that](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions) for it |
 | `picked` | with a `pick`: who was picked and why |
 | `stopped_early` | why, if the agent has stopped before it was done |
 | `delivered` | `steered` with `delivery: "steer"` into a running turn: there is no `text` then, it comes with the answer of the prompt that runs |
@@ -73,7 +74,7 @@ With `pick.count` it is `{answers: […], about}`, where one that failed has an 
 
 | Name | Data |
 |---|---|
-| `turn_ended` | a prompt is done: the fields of [an answer](#answers), or `error`; `usage` also if it was cancelled |
+| `turn_ended` | a prompt is done: the fields of [an answer](#answers), or `error`; `usage` and `permissions_allowed` also if it was cancelled |
 | `question` | an agent asks something, see [below](#questions-of-agents) |
 | `tool_call_ended` | `call`, `title`, `kind`, `status`, `input`, `output`, `text`, `diff`, `files`, and `subagent` if one has made it |
 | `agent_started`, `agent_ended` | `agent`, and for its end the `reason` |
@@ -112,6 +113,9 @@ return text
 | `permission` | `options` (`id`, `name`, `allows`), `command` if it wants to run one, `tool` (`title`, `kind`, `input`, `files`) | the `id` of an option, `true` to allow it once, `false` |
 | `form` | `schema` | an object that fits, `false` to decline |
 | `link` | `url` | `true` once it was opened, `false` |
+
+What an agent with `"permissions": "allow"` in `agents.json` asks permission for is allowed before it gets here. With
+`permissions: "ask"` in `ask`, `onQuestion` gets it all the same.
 
 All have `agent`, `session` and `message`. If there is no function, or it returns nothing, the question goes to the user of the client that waits
 for the script. If there is none, it stays open until a client calls `run_script` with the script's `id`. The

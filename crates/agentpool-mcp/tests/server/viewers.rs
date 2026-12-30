@@ -512,3 +512,24 @@ fn a_prompt_stays_with_the_agent_it_is_for() {
     let why = refused["error"]["message"].as_str().unwrap_or_default();
     assert!(why.contains("There is no agent `fake`"), "{refused}");
 }
+
+#[test]
+fn who_looks_at_the_session_is_not_asked() {
+    let folder = folder();
+    permissions::allow(&folder, &["fake"]);
+    let shared = Shared::start(&folder);
+    let mut client = shared.client("one");
+    let (_, more) = hang(&mut client, "fake");
+    let mut viewer = Viewer::new(&shared, "session-1");
+    client.finish("permission", with_delivery(&more, "steer"));
+    viewer.read_until("permission: yes");
+    // It has seen what was allowed, and no question.
+    let call = viewer.shown.iter().find(|it| it["toolCallId"].is_string());
+    assert_eq!(call.unwrap()["title"], "Clean up");
+    assert_eq!(viewer.early.len(), 0, "{:?}", viewer.early);
+    // Nor for its own prompt, which waits for the end.
+    client.finish("wrap up", with_delivery(&more, "steer"));
+    viewer.prompt("session-1", "permission");
+    viewer.read_until("\nwrap up\npermission\npermission: yes");
+    assert_eq!(viewer.early.len(), 0, "{:?}", viewer.early);
+}

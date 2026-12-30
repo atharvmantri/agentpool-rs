@@ -929,3 +929,28 @@ fn the_examples_work() {
     assert!(results[7].starts_with(settled), "{results:?}");
     assert!(results[8].starts_with(review), "{results:?}");
 }
+
+#[test]
+fn a_program_is_told_and_can_be_stricter() {
+    let mut client = Client::with_tasks();
+    permissions::allow(&client.folder, &["fake"]);
+    let task = client.start_script(
+        r#"const one = { agent: "fake", prompt: "permission", onQuestion: () => false };
+        const allowed = await ask(one);
+        const refused = await ask({ ...one, permissions: "ask" });
+        const error = await ask({ ...one, permissions: "allow" }).catch(it => it.message);
+        const ended = await event("turn_ended");
+        return { allowed, refused, error, ended }"#,
+    );
+    let state = client.wait(&task);
+    let found = json_of(&state);
+    let expected = json!({
+        "agent": "fake", "session": "session-1", "text": "permission: yes", "permissions_allowed": 1,
+    });
+    assert_eq!(found["allowed"], expected);
+    assert_eq!(found["ended"]["permissions_allowed"], 1);
+    assert_eq!(found["refused"]["text"], "permission: no");
+    assert_eq!(found["refused"].get("permissions_allowed"), None);
+    let error = found["error"].as_str().unwrap();
+    assert!(error.contains("the user sets"), "{error}");
+}

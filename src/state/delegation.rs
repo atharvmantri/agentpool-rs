@@ -956,6 +956,7 @@ mod tests {
             local_tools: false,
             local_tools_trust_agent: false,
             disabled: false,
+            permissions: Default::default(),
             secret_keys: Vec::new(),
             bearer_token_in_keyring: false,
         });

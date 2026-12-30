@@ -24,6 +24,8 @@ fn setup(folder: &Path) -> HookSetup {
         agent_id: Some("codex".into()),
         agent_name: Some("Codex".into()),
         recent: None,
+        agents: folder.join("agents.json"),
+        permissions: PromptPermissions::default(),
     }
 }
 
@@ -825,4 +827,101 @@ fn cost_of_a_chunk() {
             }
         });
     }
+}
+
+fn allow(wire: &Wire, permissions: &str) {
+    let source = json!({ "type": "custom", "command": "x" });
+    let agents = json!([
+        { "id": "codex", "name": "Codex", "source": source, "permissions": permissions },
+    ]);
+    let file = json!({ "agents": agents }).to_string();
+    std::fs::write(wire.path("agents.json"), file).unwrap();
+}
+
+fn chosen(option: &str) -> Value {
+    json!({ "outcome": { "outcome": "selected", "optionId": option } })
+}
+
+#[test]
+fn a_permission_is_allowed_if_the_file_says_so() {
+    smol::block_on(async {
+        // Without hooks, as mostly
+        let mut wire = Wire::new(json!([])).await;
+        wire.ask(json!(7), "a");
+        assert_eq!(wire.at_client().await["id"], 7);
+        for unknown in ["ask", "yes"] {
+            allow(&wire, unknown);
+            wire.ask(json!(8), "a");
+            assert_eq!(wire.at_client().await["id"], 8);
+        }
+        allow(&wire, "allow");
+        wire.ask(json!(9), "a");
+        assert_eq!(
+            wire.at_agent().await,
+            json!({ "id": 9, "result": chosen("yes") })
+        );
+        // The client only learns of the call.
+        let update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t" });
+        assert_eq!(wire.at_client().await["params"]["update"], update);
+
+        // To let it change its mode is a choice, also if the question does not repeat that it is one.
+        wire.update(
+            "a",
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "kind": "switch_mode" }),
+        );
+        wire.at_client().await;
+        wire.ask(json!(10), "a");
+        assert_eq!(wire.at_client().await["id"], 10);
+        wire.ask(json!(11), "b");
+        assert_eq!(wire.at_agent().await["id"], 11);
+        std::fs::remove_file(wire.path("agents.json")).unwrap();
+        wire.at_client().await;
+        wire.ask(json!(12), "b");
+        assert_eq!(wire.at_client().await["id"], 12);
+    });
+}
+
+#[test]
+fn hooks_come_before_what_is_allowed() {
+    smol::block_on(async {
+        let hook = |id: &str, session: &str, run: &str| {
+            let when = format!(r#"{PERMISSION} and .session.id == "{session}""#);
+            json!({ "id": id, "when": when, "run": run, "wait": true })
+        };
+        let other =
+            r#"echo '{"result": {"outcome": {"outcome": "selected", "optionId": "always"}}}'"#;
+        let hooks = json!([hook("no", "a", "exit 2"), hook("other", "b", other)]);
+        let mut wire = Wire::new(hooks).await;
+        allow(&wire, "allow");
+        for (session, expected) in [("a", "no"), ("b", "always")] {
+            wire.ask(json!(7), session);
+            let answer = json!({ "id": 7, "result": chosen(expected) });
+            assert_eq!(wire.at_agent().await, answer);
+        }
+    });
+}
+
+#[test]
+fn nothing_is_allowed_for_a_cancelled_turn() {
+    smol::block_on(async {
+        let mut wire = Wire::new(json!([])).await;
+        allow(&wire, "allow");
+        wire.update(
+            "a",
+            json!({ "sessionUpdate": "subagent_update", "sessionId": "child" }),
+        );
+        wire.at_client().await;
+        wire.cancel("a");
+        assert_eq!(wire.at_agent().await["method"], "session/cancel");
+        for session in ["a", "child"] {
+            wire.ask(json!(7), session);
+            assert_eq!(wire.at_client().await["id"], 7);
+        }
+        wire.prompt(3, "a", "go on");
+        assert_eq!(wire.at_agent().await["id"], 3);
+        for session in ["a", "child"] {
+            wire.ask(json!(8), session);
+            assert_eq!(wire.at_agent().await["id"], 8);
+        }
+    });
 }

@@ -1,7 +1,8 @@
-//! What a prompt has brought besides its text: what it has used, and the pictures and sound. The prompt has
-//! it from the start, so that nobody has to ask the session, where other prompts run before and after.
+//! What a prompt has brought besides its text: what it has used, what was allowed for it, and the pictures
+//! and sound. The prompt has it from the start, so that nobody has to ask the session, where other prompts run before and after.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agentpool_core::services::agent::{AgentEvent, CostInfo, FieldPatch, format_tokens};
@@ -17,6 +18,9 @@ use crate::prompts::start_of;
 const HELD: usize = 10;
 const HELD_BYTES: usize = 40_000_000;
 
+/// The field that says so, wherever a prompt is described.
+pub const PERMISSIONS_ALLOWED: &str = "permissions_allowed";
+
 #[derive(Clone, Default)]
 pub struct Shared(Arc<Mutex<Record>>);
 
@@ -31,6 +35,8 @@ pub struct Record {
     /// Where its entries begin in the session, once the agent gets it.
     start: Option<usize>,
     pub usage: Usage,
+    /// Permission requests that were allowed as the user has set it, also of subagents.
+    pub allowed: Arc<AtomicUsize>,
     /// From tool calls, with their ID, the newest last.
     held: VecDeque<(String, Arc<[u8]>)>,
     /// How many of a tool call are no longer held.
@@ -47,6 +53,19 @@ fn find_call<'a>(entries: &'a [ThreadEntry], id: &str) -> Option<&'a ToolCallEnt
 }
 
 impl Record {
+    pub fn allowed(&self) -> usize {
+        self.allowed.load(Ordering::Relaxed)
+    }
+
+    /// What there is to say while it runs. Nothing if there is nothing yet.
+    pub fn describe(&self) -> Map<String, Value> {
+        let usage = self.usage.describe().map(|usage| ("usage", usage));
+        let allowed = self.allowed();
+        let allowed = (allowed > 0).then(|| (PERMISSIONS_ALLOWED, json!(allowed)));
+        let fields = usage.into_iter().chain(allowed);
+        fields.map(|(name, value)| (name.into(), value)).collect()
+    }
+
     /// Its first turn begins, or another one that belongs to it.
     pub fn begin(&mut self, thread: &AcpThread) {
         if self.start.is_none() {

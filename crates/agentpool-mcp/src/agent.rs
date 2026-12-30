@@ -10,8 +10,8 @@ use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
-    HookSetup, Hub, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
+    HookSetup, Hub, McpServerConfig, PromptCapabilitiesInfo, PromptPermissions, QuotaPoolUi,
+    SessionActivity, SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -26,7 +26,7 @@ use crate::events::{self, Events};
 use crate::media::{self, Medium};
 use crate::prompts::{Caller, start_of};
 use crate::questions::{Question, Reply};
-use crate::record::{Shared, Usage};
+use crate::record::{PERMISSIONS_ALLOWED, Shared, Usage};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
 
 /// Starting an agent can mean downloading it first.
@@ -117,6 +117,8 @@ pub struct Prompt {
     pub session: Option<String>,
     /// Without it, a session that works already is an error.
     pub delivery: Option<Delivery>,
+    /// Have the user asked for permissions, whatever they have set for the agent.
+    pub asks: bool,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
     pub options: BTreeMap<String, Value>,
     /// `_meta` of the request that opens the session.
@@ -158,6 +160,8 @@ pub struct Answer {
     /// So many more its tools have returned before.
     pub media_left_out: usize,
     pub usage: Usage,
+    /// How many permission requests were allowed as the user has set it.
+    pub allowed: usize,
     /// Why the turn ended, unless it simply was done.
     pub stop_reason: Option<String>,
     pub failed: bool,
@@ -231,6 +235,9 @@ impl Answer {
         }
         if let Some(usage) = self.usage.describe() {
             fields.insert("usage".into(), usage);
+        }
+        if self.allowed > 0 {
+            fields.insert(PERMISSIONS_ALLOWED.into(), json!(self.allowed));
         }
         if let Some(worktree) = &self.worktree {
             fields.insert("worktree".into(), worktree.describe());
@@ -316,6 +323,7 @@ struct State {
     known: Sessions,
     /// Who looks at them.
     hub: Hub,
+    permissions: PromptPermissions,
     /// Sessions that were opened again and may not have their options yet.
     unset: HashSet<String>,
     /// Sessions asked for, by request.
@@ -450,8 +458,7 @@ impl Ending {
         let mut about = std::mem::take(&mut self.about);
         if !about.is_empty() {
             self.events.send(events::TURN_ENDED, || {
-                let usage = self.record.lock().usage.describe();
-                about.extend(usage.map(|usage| ("usage".into(), usage)));
+                about.extend(self.record.lock().describe());
                 about.extend(more());
                 about
             });
@@ -507,6 +514,7 @@ impl Agent {
         hub: Hub,
         events: Arc<Events>,
     ) -> Result<Self> {
+        let permissions = hooks.permissions.clone();
         let request = AgentRequest::Connect {
             target: profile.to_launch_target()?,
             cwd: cwd.to_path_buf(),
@@ -537,6 +545,7 @@ impl Agent {
             last_used: Instant::now(),
             known,
             hub,
+            permissions,
             unset: HashSet::new(),
             created: HashMap::new(),
             requests: 0,
@@ -830,6 +839,7 @@ impl Agent {
                 let state = self.lock();
                 let mut record = record.lock();
                 answer.usage = record.usage.clone();
+                answer.allowed = record.allowed();
                 let thread = state.thread(&running.session);
                 thread.map_or_else(Default::default, |thread| record.take_media(thread))
             };
@@ -870,6 +880,7 @@ impl Agent {
             worktree: None,
             session: Some(session.to_owned()),
             delivery: None,
+            asks: false,
             options: BTreeMap::from([option]),
             meta: None,
             tool: None,
@@ -943,6 +954,9 @@ impl Agent {
             let turn = turn.number;
             let id = state.next_request();
             let (text, files) = (prompt.text.clone(), prompt.files.clone());
+            if prompt.asks {
+                state.permissions.ask(session);
+            }
             state.steers.insert(id, Steer::new(session));
             state.conn.steer(session, id, text, files, prompt.blocks());
             Some(Ok(Some((Waiting { agent: self, id }, turn))))
@@ -990,6 +1004,7 @@ impl Agent {
             media: Vec::new(),
             media_left_out: 0,
             usage: Usage::default(),
+            allowed: 0,
             stop_reason: None,
             failed: false,
             worktree: None,
@@ -1306,6 +1321,7 @@ impl Agent {
             media: Vec::new(),
             media_left_out: 0,
             usage: Usage::default(),
+            allowed: 0,
             text: match rejected.or(error) {
                 Some(error) if failed && text.is_empty() => error,
                 Some(error) if failed => format!("{text}\n\n{error}"),
@@ -1883,6 +1899,8 @@ impl State {
             title: start_of(&prompt.text),
         };
         self.hub.started(session, start);
+        let allowed = prompt.record.lock().allowed.clone();
+        self.permissions.begin(session, prompt.asks, allowed);
         for (name, value) in [("client", client), ("script", script)] {
             if let Some(value) = value {
                 about.insert(name.into(), json!(value));

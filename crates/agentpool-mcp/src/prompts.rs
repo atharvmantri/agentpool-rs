@@ -103,8 +103,8 @@ impl Prompts {
             if let Some(script) = &entry.caller.script {
                 about["script"] = json!(script);
             }
-            if let Some(usage) = entry.record.lock().usage.describe() {
-                about["usage"] = usage;
+            for (name, value) in entry.record.lock().describe() {
+                about[name] = value;
             }
             if entry.waits {
                 about["waits_for_answer"] = json!(true);

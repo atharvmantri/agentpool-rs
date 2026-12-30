@@ -6,7 +6,10 @@
 //!
 //! Messages wait in lanes, one for each direction of a session, so that they stay in order and a hook
 //! holds up nothing else. What belongs to no session goes by itself.
+//!
+//! Permission requests that the hooks let pass may be answered here too, see [`permissions`].
 
+mod permissions;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -27,6 +30,8 @@ use serde_json::{Value, json};
 use super::between::{Side, between};
 use crate::hooks::{Answer, Hook, HookFile, Recent, first_match};
 use crate::services::agent::messages::HookSetup;
+use permissions::Allowing;
+pub use permissions::PromptPermissions;
 use state::State;
 
 type Hooks = Arc<[Arc<Hook>]>;
@@ -187,6 +192,7 @@ struct Relay {
     hooks: HookFile,
     recent: Option<Recent>,
     state: State,
+    allowing: Allowing,
     lanes: HashMap<Lane, Busy>,
     /// What waits behind the command that runs.
     asides: HashMap<AsideKey, VecDeque<Aside>>,
@@ -200,10 +206,12 @@ struct Relay {
 impl Relay {
     fn new(setup: HookSetup) -> Self {
         let agent = json!({ "id": setup.agent_id, "name": setup.agent_name });
+        let allowing = Allowing::new(setup.agents, setup.agent_id, setup.permissions);
         Self {
             hooks: HookFile::new(setup.file),
             recent: setup.recent,
             state: State::new(agent),
+            allowing,
             lanes: HashMap::new(),
             asides: HashMap::new(),
             count: 0,
@@ -407,6 +415,15 @@ impl Relay {
         if item.gone {
             return;
         }
+        if item.from == Side::Agent
+            && let Some(answer) = self.allowing.answer(&self.state, &item.message)
+        {
+            // The client learns of the tool call what the question would have told.
+            let known = call_of(&item.message);
+            self.outbox.extend(known.map(|it| frame(Side::Client, it)));
+            return self.answer(&item, Ok(answer));
+        }
+        self.allowing.passed(&self.state, &item.message);
         self.state.passed(item.from, &item.message);
         self.outbox.push(frame(item.from.other(), item.message));
     }
@@ -460,6 +477,7 @@ impl Relay {
 
     /// The turn of a session is cancelled: end the hooks that hold it, and settle what they held.
     fn end_holds(&mut self, session: &str) {
+        self.allowing.cancelled(session);
         for from in [Side::Client, Side::Agent] {
             let lane = Lane::Session(from, session.to_owned());
             let Some(mut busy) = self.lanes.remove(&lane) else {
@@ -684,6 +702,16 @@ fn choose(message: &Value, kind: &str) -> Option<Value> {
     let options = message["params"]["options"].as_array()?;
     let option = options.iter().find(|option| option["kind"] == kind)?;
     Some(json!({ "outcome": { "outcome": "selected", "optionId": option["optionId"] } }))
+}
+
+/// The tool call that a permission request is about, as an update of it.
+fn call_of(message: &RawJsonRpcMessage) -> Option<RawJsonRpcMessage> {
+    let params = state::params(message)?;
+    let mut call = params.get("subject")?["toolCall"].clone();
+    call.as_object_mut()?
+        .insert("sessionUpdate".into(), "tool_call_update".into());
+    let params = json!({ "sessionId": params.get("sessionId"), "update": call });
+    RawJsonRpcMessage::notification("session/update".into(), params).ok()
 }
 
 /// The answer that refuses a request.

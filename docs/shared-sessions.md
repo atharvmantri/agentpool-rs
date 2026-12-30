@@ -50,6 +50,9 @@ beside it over any `Channel`. The server gives each agent a hub that outlives it
   the question stays open as long as somebody could answer: a viewer of the session, or an app that has the list, as
   its user sees there that the session waits. With nobody, it is refused at once, as before. There is no time limit: whoever
   has asked can cancel. An elicitation that belongs to a request of the host gets the session's ID for viewers, who don't know the request.
+- **What the user has allowed** with `"permissions": "allow"` is answered below the hub, after the hooks: neither the host nor a viewer
+  sees a question, only the tool call. What is asked is what is left. Such a connection of the app has no setting of its own, or
+  it would answer what a prompt with `permissions: "ask"` has left to the user.
 - **An agent's idle time** counts as before: viewers hold the hub, not the process. What was shown stays, and the next
   prompt or option starts the agent and opens the session again.
 - **MCP servers** are the host's: `mcp/message` goes only there, and those a viewer offers are ignored. So a session with a

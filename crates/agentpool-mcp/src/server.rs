@@ -209,6 +209,9 @@ pub struct AskAgent {
     /// has a turn and an answer of its own. If nothing runs, both are an ordinary prompt. `options`,
     /// `schema`, `meta` and `worktree` can't come with "steer".
     delivery: Option<Delivery>,
+    /// "ask" has the user asked for all that this prompt needs permission for, also where they have set
+    /// `permissions` to "allow" for the agent (`agent_info`). Only they can do that, in `agents.json`.
+    permissions: Option<OnlyAsk>,
     /// Session options to set first, e.g. {"model": "...", "mode": "..."}: IDs and values as in
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
@@ -219,6 +222,26 @@ pub struct AskAgent {
     meta: Option<Map<String, Value>>,
     /// Get the answer as data that matches this JSON Schema.
     schema: Option<Map<String, Value>>,
+}
+
+// To be stricter than the user's file is all a caller can do. The other way round, any model could give
+// another agent free rein.
+#[derive(Debug, Clone, Copy, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum OnlyAsk {
+    Ask,
+}
+
+impl<'de> Deserialize<'de> for OnlyAsk {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        if Value::deserialize(from)? == "ask" {
+            return Ok(Self::Ask);
+        }
+        Err(serde::de::Error::custom(
+            "`permissions` can only be \"ask\" here. To have all allowed that an agent asks permission \
+             for, the user sets `\"permissions\": \"allow\"` for it in `agents.json`.",
+        ))
+    }
 }
 
 /// The agents of a profile file, started when they are needed and ended when they are not used for
@@ -358,9 +381,17 @@ impl Agents {
         self.with_id(&profile.id)?;
         if let Some(agent) = running.get(&profile.id)
             && !agent.is_over()
-            && *agent.profile() == profile
         {
-            return Ok(InUse::new(agent));
+            let now = agent.profile();
+            // That is read when it asks.
+            let permissions = now.permissions;
+            let wanted = AgentProfile {
+                permissions,
+                ..profile.clone()
+            };
+            if *now == wanted {
+                return Ok(InUse::new(agent));
+            }
         }
         let id = profile.id.clone();
         let sessions = {
@@ -426,6 +457,7 @@ impl Agents {
             worktree: None,
             session: Some(demand.session.clone()),
             delivery: None,
+            asks: false,
             options: BTreeMap::new(),
             meta: None,
             tool: None,
@@ -901,6 +933,7 @@ impl Agents {
             worktree,
             session: request.session,
             delivery: request.delivery,
+            asks: request.permissions.is_some(),
             options: request.options,
             meta: request.meta,
             schema,
@@ -1035,6 +1068,7 @@ struct Task {
     worktree: Option<Origin>,
     session: Option<String>,
     delivery: Option<Delivery>,
+    asks: bool,
     options: BTreeMap<String, Value>,
     meta: Option<Map<String, Value>>,
     schema: Option<Arc<Schema>>,
@@ -1054,6 +1088,7 @@ impl Task {
             worktree: self.worktree.clone(),
             session: self.session.clone(),
             delivery: self.delivery,
+            asks: self.asks,
             options,
             meta: self.meta.clone(),
             tool: match &self.schema {
@@ -1316,6 +1351,9 @@ fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
     if is_remote(profile) {
         // It works on its own machine: a folder of this one means nothing there.
         entry["remote"] = json!(true);
+    }
+    if selection.is_all() {
+        entry["permissions"] = json!(profile.permissions);
     }
     // Also of an agent that is not logged in.
     let description = asked.agent.as_ref().and_then(|agent| agent.description());
@@ -1808,6 +1846,12 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
     if !used.is_empty() {
         about.push_str(&format!("\nused: {used}"));
     }
+    if answer.allowed > 0 {
+        about.push_str(&format!(
+            "\npermissions allowed: {} (by the agent's setting, nobody was asked)",
+            answer.allowed
+        ));
+    }
     if answer.media_left_out > 0 {
         about.push_str(&format!(
             "\nmedia left out: {} that tools have returned earlier",
@@ -1893,7 +1937,8 @@ impl ServerHandler for Server {
         let list = Tool::new(
             AGENT_INFO,
             "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
-             what `delivery` it can have, its session options (models, modes, ...) with the default and \
+             what `delivery` it can have, whether its `permissions` are allowed or the user is asked, its \
+             session options (models, modes, ...) with the default and \
              possible values, and the account's quota where the agent tells it. With `pick`: only the best models by a \
              score, in a few lines. Starts agents that are not running yet, so the first call can \
              take a while.",
@@ -1909,7 +1954,8 @@ impl ServerHandler for Server {
              the answer has. Of those that tools have returned (screenshots, generated pictures) it only \
              names the files, of the last 10. Where the agent tells it, the answer also says how full the context of \
              the session is and what was used. The agent can change files in `cwd` as far as its \
-             mode allows; what it needs permission for goes to the user.",
+             mode allows; what it needs permission for goes to the user, unless they have set that \
+             agent's `permissions` to \"allow\". The answer says then how many were allowed.",
             with_agents::<AskAgent>(&on),
         );
         let set_enabled = Tool::new(
@@ -1932,7 +1978,8 @@ impl ServerHandler for Server {
              agents that have a process. One with `waits_for_answer` waits for its user, one that is \
              `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
              there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
-             used by the prompt so far, and the `session_cost` as of its last turn. Also the \
+             used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
+             counts what was allowed without asking the user, as they have set it for the agent. Also the \
              scripts of `run_script`: those that run, with what they wait for, and those that have \
              ended in the last day.",
             schema_for_type::<RunningPrompts>(),

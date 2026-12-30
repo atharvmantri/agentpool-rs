@@ -23,6 +23,23 @@ environment can be changed.
 The agent's session options (model, mode, and whatever else it offers) sit under the prompt, each
 with an icon for its kind; hover one for its name and the agent's description of it.
 
+## Permissions
+
+What an agent asks permission for is yours to allow. If you trust one, write `"permissions": "allow"` into its entry in
+`agents.json`, which is in the [settings folder](settings.md):
+
+```json
+{"id": "gemini", "name": "Gemini", "permissions": "allow",
+ "source": {"type": "custom", "command": "agy", "args": ["acp"]}}
+```
+
+It then gets every permission without a question, here and in `agentpool-mcp`, **and does all that your account may, outside of
+its folder too**. Questions, links and the approval of a plan still come to you, and what a [hook](hooks.md) refuses stays
+refused. It counts from the next request on. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions)
+
+**Auto-approve** of a registry agent goes further: it starts the agent with a flag of its own, which can also turn its sandbox off.
+What the app's [Local tools](tools.md#this-machine-for-remote-agents) ask is a setting of theirs.
+
 ## The shared server
 
 [`agentpool-mcp`](tools.md#your-agents-without-the-app) gives your agents to other programs. If they share one
