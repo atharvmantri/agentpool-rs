@@ -514,8 +514,10 @@ impl Agent {
     ) -> Result<Self> {
         let permits = Permits::default();
         hooks.permits = Some(permits.clone());
+        let target = profile.to_launch_target()?;
+        hooks.target = Some(target.clone());
         let request = AgentRequest::Connect {
-            target: profile.to_launch_target()?,
+            target,
             cwd: cwd.to_path_buf(),
             setup: SessionSetupOptions {
                 defer_initial_session: true,
@@ -592,8 +594,9 @@ impl Agent {
         {
             let mut state = self.lock();
             state.tell_end(why);
-            let sessions: Vec<String> = state.turns.drain().map(|(session, _)| session).collect();
-            for session in sessions {
+            let turns: Vec<(String, Turn)> = state.turns.drain().collect();
+            for (session, turn) in turns {
+                turn.record.lock().ask();
                 state.conn.send(AgentRequest::Cancel {
                     session_id: Some(session),
                 });
@@ -1667,6 +1670,7 @@ impl RunningTurn {
         let Some(turn) = state.turns.remove(&self.session) else {
             return;
         };
+        turn.record.lock().ask();
         for question in &turn.questions {
             state.respond(question.id(), question.cancelled());
         }
@@ -1894,7 +1898,7 @@ impl State {
         ]);
         let works = format!("In {}, for: {}", cwd.display(), start_of(&prompt.text));
         drop(known);
-        let Caller { client, script } = &prompt.caller;
+        let Caller { client, script, .. } = &prompt.caller;
         let start = Start {
             client: client.clone(),
             script: script.clone(),

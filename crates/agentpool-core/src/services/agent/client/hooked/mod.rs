@@ -213,8 +213,8 @@ impl Relay {
     fn new(setup: HookSetup) -> Self {
         let agent = json!({ "id": setup.agent_id, "name": setup.agent_name });
         let agents = setup.agents;
-        let started = setup.agent_id.zip(setup.source);
-        let started = started.map(|(id, source)| Started { agents, id, source });
+        let started = setup.agent_id.zip(setup.target);
+        let started = started.map(|(id, target)| Started { agents, id, target });
         Self {
             hooks: HookFile::new(setup.file),
             recent: setup.recent,
@@ -246,17 +246,16 @@ impl Relay {
         }
         let session = about.session.as_deref();
         let turn = session.and_then(|session| self.state.turn_of(session, &message));
-        let is_agents = from == Side::Agent && self.hooks.is_whole();
-        let yes = is_agents.then(|| Yes::to(&message, &self.state, self.started.as_ref()));
         let mut item = Item {
             from,
             message,
             input: input.filter(|_| !hooks.is_empty()),
-            yes: yes.flatten(),
+            yes: None,
             hooks,
             gone: false,
             turn,
         };
+        item.yes = self.yes_to(&item);
         // These two can't wait: they are about what may be held here.
         if let RawJsonRpcMessage::Notification(notification) = &item.message {
             match &*notification.method {
@@ -289,6 +288,13 @@ impl Relay {
             Some(busy) => busy.waiting.push_back(item),
             None => self.start(lane, item, VecDeque::new()),
         }
+    }
+
+    /// The answer to `item` if it can be allowed as things are now, all but what the file of the agents says.
+    fn yes_to(&mut self, item: &Item) -> Option<Yes> {
+        let is_same = Arc::ptr_eq(self.hooks.hooks(), &item.hooks) && self.hooks.is_whole();
+        let is_agents = is_same && item.from == Side::Agent;
+        is_agents.then(|| Yes::to(&item.message, &self.state, self.started.as_ref()))?
     }
 
     /// Have the hooks look at `item` and see what is allowed, or let it pass if there is neither, and then the
@@ -392,7 +398,7 @@ impl Relay {
                 }
                 self.pass(busy.item);
             }
-            Step::Allow(yes) => match yes.give() {
+            Step::Allow(yes) => match self.yes_to(&busy.item).and_then(|now| now.give(&yes)) {
                 Some(result) => {
                     // The client learns of the tool call what the question would have told.
                     let known = call_of(&busy.item.message);

@@ -14,7 +14,7 @@ use agent_client_protocol::RawJsonRpcMessage;
 use serde_json::{Map, Value, json};
 
 use super::state::{State, params, text};
-use crate::services::agent::profiles::{AgentProfilesFile, AgentSource, Permissions};
+use crate::services::agent::profiles::{AgentLaunchTarget, AgentProfilesFile, Permissions};
 
 /// What tool calls can be for a yes, of the kinds in ACP. `switch_mode` is none: to approve a plan is a choice.
 const KINDS: [&str; 9] = [
@@ -39,6 +39,10 @@ impl Permit {
 
     pub fn ask(&self) {
         self.asks.store(true, Ordering::Relaxed);
+    }
+
+    pub fn asks(&self) -> bool {
+        self.asks.load(Ordering::Relaxed)
     }
 
     pub fn allowed(&self) -> usize {
@@ -106,7 +110,7 @@ impl Drop for Permitted {
 pub(super) struct Started {
     pub(super) agents: PathBuf,
     pub(super) id: String,
-    pub(super) source: AgentSource,
+    pub(super) target: AgentLaunchTarget,
 }
 
 impl Started {
@@ -117,12 +121,16 @@ impl Started {
         let file = file.and_then(|file| serde_json::from_slice::<AgentProfilesFile>(&file).ok());
         let profile = file.and_then(|file| file.agents.into_iter().find(|it| it.id == self.id));
         profile.is_some_and(|it| {
-            it.permissions == Permissions::Allow && !it.disabled && it.source == self.source
+            let target = it.to_launch_target().ok();
+            it.permissions == Permissions::Allow
+                && !it.disabled
+                && target.as_ref() == Some(&self.target)
         })
     }
 }
 
-/// The answer to a permission request, if nothing speaks against it until it is given.
+/// The answer to a permission request. It is made when the request comes, and again when it is given: all has to be
+/// true still.
 pub(super) struct Yes {
     option: Value,
     permit: Arc<Permit>,
@@ -130,7 +138,7 @@ pub(super) struct Yes {
 }
 
 impl Yes {
-    /// For a request that has just come, all but the hooks and the file.
+    /// As things are now, all but the hooks and the file.
     pub(super) fn to(
         message: &RawJsonRpcMessage,
         state: &State,
@@ -149,8 +157,7 @@ impl Yes {
         };
         let turn = state.permitted(&session)?;
         let kind = turn.kinds.get(&(session, call.as_str()?.to_owned()))?;
-        let is_open = !turn.permit.asks.load(Ordering::Relaxed);
-        (is_open && KINDS.contains(&kind.as_str())).then_some(())?;
+        (!turn.permit.asks() && KINDS.contains(&kind.as_str())).then_some(())?;
         Some(Self {
             option: the_yes(params.get("options")?.as_array()?)?.clone(),
             permit: Arc::clone(&turn.permit),
@@ -163,9 +170,10 @@ impl Yes {
         smol::unblock(move || started.is_allowed()).await
     }
 
-    /// The result for the agent, unless the turn is over or the user is to be asked meanwhile.
-    pub(super) fn give(self) -> Option<Value> {
-        if self.permit.asks.load(Ordering::Relaxed) {
+    /// The result for the agent, if `before` was for the same turn. Whoever cancels voids the permit first, so
+    /// that is looked at last.
+    pub(super) fn give(self, before: &Self) -> Option<Value> {
+        if !Arc::ptr_eq(&self.permit, &before.permit) || self.permit.asks() {
             return None;
         }
         self.permit.allowed.fetch_add(1, Ordering::Relaxed);

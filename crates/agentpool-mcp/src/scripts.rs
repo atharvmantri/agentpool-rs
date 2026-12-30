@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -128,6 +128,13 @@ impl Scripts {
                  and not after the server has ended."
             )
         })
+    }
+
+    /// The one that a client's task has started.
+    pub fn of_task(&self, task: &str) -> Option<Arc<Script>> {
+        let kept = self.lock();
+        let of_task = |script: &&Arc<Script>| script.task.get().is_some_and(|it| it == task);
+        kept.scripts.iter().find(of_task).cloned()
     }
 
     /// Those that run and those that have ended.
@@ -281,6 +288,8 @@ pub struct Script {
     since: DateTime<Local>,
     started: Instant,
     cancelled: watch::Sender<bool>,
+    /// The client's task that has started it.
+    pub task: OnceLock<String>,
     state: Mutex<State>,
     /// For those who wait for its end or its questions.
     changed: watch::Sender<()>,
@@ -425,6 +434,7 @@ impl Script {
             since: Local::now(),
             started: Instant::now(),
             cancelled: watch::Sender::new(false),
+            task: OnceLock::new(),
             state: Mutex::default(),
             changed: watch::Sender::new(()),
         }
@@ -709,6 +719,7 @@ impl Script {
             let caller = Caller {
                 client: script.client.clone(),
                 script: Some(script.id.clone()),
+                task: None,
             };
             let user = ScriptUser {
                 script: &script,

@@ -1310,6 +1310,30 @@ mod tests {
     }
 
     #[test]
+    fn what_is_allowed_is_for_the_command_that_is_launched() {
+        for start in [
+            |s: &mut AppState| s.start_connection(1),
+            |s: &mut AppState| s.reconnect_connection(1),
+        ] {
+            let (mut s, sent) = claude_app(&["s1"]);
+            let mut replaced = claude();
+            replaced.source =
+                AgentProfile::custom("", "", "other", vec![], Default::default()).source;
+            s.agent_profiles.upsert(replaced);
+            s.stop_connection(1);
+            s.handle_agent_events_for(1, vec![AgentEvent::Disconnected { reason: None }]);
+            start(&mut s);
+            let connect = std::iter::from_fn(|| sent.try_recv().ok()).find_map(|r| match r {
+                AgentRequest::Connect { target, setup, .. } => Some((target, setup)),
+                _ => None,
+            });
+            let (target, setup) = connect.expect("started");
+            assert_eq!(Some(&target), claude().to_launch_target().ok().as_ref());
+            assert_eq!(setup.hooks.unwrap().target, Some(target));
+        }
+    }
+
+    #[test]
     fn starting_an_agent_again_replaces_an_unused_session() {
         for start in WAYS_TO_START {
             let (mut s, sent) = claude_app(&["s1", "unused"]);

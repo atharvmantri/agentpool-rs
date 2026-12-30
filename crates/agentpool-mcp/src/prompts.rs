@@ -26,6 +26,8 @@ pub struct Prompts {
 pub struct Caller {
     pub client: Option<String>,
     pub script: Option<String>,
+    /// The task of the client that waits for the answer.
+    pub task: Option<String>,
 }
 
 struct Entry {
@@ -124,6 +126,14 @@ impl Prompts {
         entries.collect()
     }
 
+    /// Nothing more is allowed for the prompts of these callers. That is said before they are cancelled, which takes
+    /// a moment.
+    pub fn forbid(&self, is_one: impl Fn(&Caller) -> bool) {
+        let running = self.lock();
+        let prompts = running.1.values().filter(|entry| is_one(&entry.caller));
+        prompts.for_each(|entry| entry.record.lock().ask());
+    }
+
     /// Cancel the one that runs, or else the first that waits. Whether there was one. `by` whom, if it
     /// was a user who looks at the session.
     pub fn cancel(&self, agent: &str, session: &str, by: Option<String>) -> bool {
@@ -135,6 +145,7 @@ impl Prompts {
         let Some(entry) = found else {
             return false;
         };
+        entry.record.lock().ask();
         entry.cancelled_by = by;
         entry.cancel.notify_one();
         true
@@ -237,5 +248,55 @@ impl<U: User> User for Listed<'_, U> {
         if let Some(entry) = of_turn {
             entry.steered.push((Local::now(), start));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nobody;
+
+    impl User for Nobody {
+        async fn ask(&self, _asker: &Asker, _question: &Question) -> Option<Value> {
+            None
+        }
+
+        fn progress(&self, _message: &str) {}
+    }
+
+    #[test]
+    fn a_cancel_that_is_accepted_forbids_all_at_once() {
+        let prompts = Prompts::default();
+        let run = |task: &str| {
+            let prompt = Prompt {
+                text: String::new(),
+                files: Vec::new(),
+                cwd: PathBuf::new(),
+                worktree: None,
+                session: None,
+                delivery: None,
+                options: BTreeMap::new(),
+                meta: None,
+                tool: None,
+                caller: Caller {
+                    task: Some(task.into()),
+                    ..Caller::default()
+                },
+                record: Shared::default(),
+                viewed: None,
+            };
+            let permit = prompt.record.lock().permit();
+            let listed = prompts.add("fake".into(), &prompt, &Nobody);
+            User::session(&listed, task);
+            (permit, listed)
+        };
+        let (one, two, three) = (run("one"), run("two"), run("three"));
+        assert!(prompts.cancel("fake", "one", None));
+        prompts.forbid(|by| by.task.as_deref() == Some("two"));
+        assert_eq!(
+            [&one, &two, &three].map(|(permit, _)| permit.asks()),
+            [true, true, false]
+        );
     }
 }

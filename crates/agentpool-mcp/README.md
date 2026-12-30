@@ -72,12 +72,13 @@ repository clean, but it is no sandbox. Only a sandbox of the agent's own, such 
 asks to leave it.
 
 - Without it, or with anything but `allow`, you are asked. A change counts from the next request on, also in a turn that runs. If
-  you change how the agent is started, that has to happen first.
+  you change its name or how it is started, it has to start again first.
 - It holds for the agent's subagents too, and in the [app](https://phil65.github.io/agentpool-rs/agents/).
 - **Questions still go to you**: forms, links, and requests that are a choice rather than a yes or no. These are the ones about a
   change of the agent's mode, such as to approve a plan, those with several ways to allow it once, and those that can't be refused.
 - **So does what is not clear**: a request outside of a turn, such as from something that goes on in the background after it, in a
-  turn that was cancelled, of a subagent that the agent has not told of, or about a tool call whose kind it doesn't say.
+  turn that was cancelled, of a subagent that the agent has not told of in this turn, or about a tool call whose kind it doesn't say.
+  All of that has to hold still when the answer is given.
 - The request is allowed once. Only if the agent has nothing but an option for always, that is taken.
 - **"All but this" is a [hook](#hooks)**, as they come first. What one refuses stays refused:
 

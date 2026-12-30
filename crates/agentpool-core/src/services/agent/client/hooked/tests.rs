@@ -1,13 +1,14 @@
 //! Both sides in JSON, with real commands of `sh` as hooks.
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use smol::future::or;
 
 use super::*;
-use crate::services::agent::AgentSource;
+use crate::services::agent::AgentLaunchTarget;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -19,9 +20,8 @@ struct Wire {
     connection: smol::Task<()>,
 }
 
-fn started_with(command: &str) -> AgentSource {
-    let source = json!({ "type": "custom", "command": command });
-    serde_json::from_value(source).unwrap()
+fn started_with(command: &str) -> Value {
+    json!({ "type": "custom", "command": command })
 }
 
 fn setup(folder: &Path) -> HookSetup {
@@ -31,7 +31,12 @@ fn setup(folder: &Path) -> HookSetup {
         agent_name: Some("Codex".into()),
         recent: None,
         agents: folder.join("agents.json"),
-        source: Some(started_with("x")),
+        target: Some(AgentLaunchTarget::Profile {
+            name: "Codex".into(),
+            command: "x".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }),
         permits: None,
     }
 }
@@ -1166,4 +1171,148 @@ fn what_a_hook_holds_belongs_to_the_turn_it_came_in() {
         std::fs::write(wire.path("go"), "").unwrap();
         assert_eq!(wire.decided().await, None);
     });
+}
+
+/// A relay that can be stopped between the decision and the answer.
+struct Stepped {
+    relay: Relay,
+    folder: tempfile::TempDir,
+    permits: Permits,
+}
+
+impl Stepped {
+    /// With the sessions `a` and `b`.
+    fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let file = json!({ "agents": [agent(json!({}))] }).to_string();
+        std::fs::write(folder.path().join("agents.json"), file).unwrap();
+        let permits = Permits::default();
+        let mut setup = setup(folder.path());
+        setup.permits = Some(permits.clone());
+        let relay = Relay::new(setup);
+        let mut stepped = Self {
+            relay,
+            folder,
+            permits,
+        };
+        for (id, session) in [(1, "a"), (2, "b")] {
+            let params = json!({ "cwd": "/" });
+            stepped.client(json!({ "id": id, "method": "session/new", "params": params }));
+            stepped.agent(json!({ "id": id, "result": { "sessionId": session } }));
+        }
+        stepped
+    }
+
+    fn take(&mut self, from: Side, mut message: Value) {
+        message["jsonrpc"] = "2.0".into();
+        let message = serde_json::from_value(message).unwrap();
+        self.relay.take(from, TransportFrame::Single(message));
+    }
+
+    fn client(&mut self, message: Value) {
+        self.take(Side::Client, message);
+    }
+
+    fn agent(&mut self, message: Value) {
+        self.take(Side::Agent, message);
+    }
+
+    fn update(&mut self, session: &str, update: Value) {
+        let params = json!({ "sessionId": session, "update": update });
+        self.agent(json!({ "method": "session/update", "params": params }));
+    }
+
+    fn run(&mut self, session: &str, asks: bool) -> Arc<Permit> {
+        let permit = Arc::new(Permit::new(asks));
+        self.permits.give(session, Arc::clone(&permit));
+        let params = json!({ "sessionId": session, "prompt": [] });
+        self.client(json!({ "id": 3, "method": "session/prompt", "params": params }));
+        self.update(
+            session,
+            json!({ "sessionUpdate": "state_update", "state": "running" }),
+        );
+        permit
+    }
+
+    fn tell_of(&mut self, session: &str, child: &str) {
+        self.update(
+            session,
+            json!({ "sessionUpdate": "subagent_update", "sessionId": child }),
+        );
+    }
+
+    /// Whether a request is allowed if this happens once all is decided but the answer.
+    fn allows(&mut self, session: &str, meanwhile: impl FnOnce(&mut Self)) -> bool {
+        self.relay.outbox.clear();
+        let params = json!({ "sessionId": session, "subject": execute("t"), "options": [
+            { "optionId": "yes", "kind": "allow_once" },
+            { "optionId": "no", "kind": "reject_once" },
+        ] });
+        self.agent(json!({ "id": 7, "method": "session/request_permission", "params": params }));
+        let decided: Vec<_> = self.relay.work.drain(..).map(smol::block_on).collect();
+        meanwhile(self);
+        decided.into_iter().for_each(|done| self.relay.go_on(done));
+        let is_answer = |(to, frame): &(Side, TransportFrame)| {
+            *to == Side::Agent
+                && matches!(
+                    frame,
+                    TransportFrame::Single(RawJsonRpcMessage::Response(_))
+                )
+        };
+        self.relay.outbox.iter().any(is_answer)
+    }
+}
+
+#[test]
+fn all_has_to_be_true_still_when_the_answer_is_given() {
+    let mut it = Stepped::new();
+    it.run("a", false);
+    assert!(it.allows("a", |_| {}));
+    let kind =
+        json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "kind": "switch_mode" });
+    assert!(!it.allows("a", |it| it.update("a", kind)));
+    assert!(it.allows("a", |_| {}));
+    let hook =
+        json!([{ "id": "h", "when": "true", "run": "exit 2", "wait": true, "disabled": true }]);
+    assert!(!it.allows("a", |it| {
+        std::fs::write(it.folder.path().join("hooks.json"), hook.to_string()).unwrap();
+    }));
+    assert!(it.allows("a", |_| {}));
+    let idle = json!({ "sessionUpdate": "state_update", "state": "idle" });
+    assert!(!it.allows("a", |it| {
+        it.update("a", idle);
+        it.run("a", false);
+    }));
+}
+
+#[test]
+fn nothing_is_allowed_once_a_cancel_is_accepted() {
+    let mut it = Stepped::new();
+    let permit = it.run("a", false);
+    // The relay has not heard of it.
+    assert!(!it.allows("a", |_| permit.ask()));
+    assert_eq!(permit.allowed(), 0);
+}
+
+#[test]
+fn a_subagent_belongs_to_the_one_turn_that_has_told_of_it() {
+    let idle = || json!({ "sessionUpdate": "state_update", "state": "idle" });
+    let mut it = Stepped::new();
+    it.run("a", false);
+    it.tell_of("a", "child");
+    it.tell_of("child", "grandchild");
+    assert!(it.allows("child", |_| {}) && it.allows("grandchild", |_| {}));
+    // In another turn it may still work for the one before.
+    it.update("a", idle());
+    it.run("a", false);
+    assert!(!it.allows("child", |_| {}) && !it.allows("grandchild", |_| {}));
+    it.tell_of("a", "child");
+    assert!(it.allows("child", |_| {}));
+
+    it.run("b", true);
+    assert!(!it.allows("child", |it| it.tell_of("b", "child")));
+    it.tell_of("a", "child");
+    it.tell_of("child", "grandchild");
+    assert!(!it.allows("child", |_| {}) && !it.allows("grandchild", |_| {}));
+    assert!(it.allows("a", |_| {}));
 }

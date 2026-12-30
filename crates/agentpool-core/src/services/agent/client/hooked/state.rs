@@ -23,6 +23,8 @@ pub(super) struct State {
     replaying: HashSet<String>,
     /// The sessions of subagents, with the one that each belongs to.
     parents: HashMap<String, String>,
+    /// Those that two of the client's sessions have told of: whose they are is not known.
+    disputed: HashSet<String>,
     /// By session and ID, with all updates merged.
     tools: HashMap<(String, String), Value>,
     turns: HashMap<String, Turn>,
@@ -42,6 +44,8 @@ struct Turn {
     texts: Vec<(Value, String)>,
     /// Only if a prompt has begun it, and until it is cancelled.
     permitted: Option<Permitted>,
+    /// The sessions of subagents that were told of in it.
+    children: HashSet<String>,
 }
 
 /// What a message is about.
@@ -63,6 +67,7 @@ impl State {
             folders: HashMap::new(),
             replaying: HashSet::new(),
             parents: HashMap::new(),
+            disputed: HashSet::new(),
             tools: HashMap::new(),
             turns: HashMap::new(),
             turn_counts: HashMap::new(),
@@ -193,11 +198,18 @@ impl State {
         for told in content {
             if (told["type"] == "session" || told["sessionUpdate"] == "subagent_update")
                 && let Some(child) = told["sessionId"].as_str()
-                // Neither known already nor one that `session` itself belongs to: that would be a circle.
-                && !self.parents.contains_key(child)
-                && self.root(session) != child
+                // Not one that `session` itself belongs to: that would be a circle.
+                && let root = self.root(session).to_owned()
+                && root != child
             {
-                self.parents.insert(child.to_owned(), session.to_owned());
+                if !self.parents.contains_key(child) {
+                    self.parents.insert(child.to_owned(), session.to_owned());
+                } else if self.root(child) != root {
+                    self.disputed.insert(child.to_owned());
+                }
+                if let Some(turn) = self.turns.get_mut(&root) {
+                    turn.children.insert(child.to_owned());
+                }
             }
         }
     }
@@ -210,9 +222,17 @@ impl State {
         }
     }
 
-    /// Of the turn that runs in `session`, or in the one it belongs to.
+    /// Of the turn that runs in `session`, or that has told of it and the subagents it is under.
     pub(super) fn permitted(&self, session: &str) -> Option<&Permitted> {
-        let turn = self.turns.get(self.root(session))?;
+        let root = self.root(session);
+        let turn = self.turns.get(root)?;
+        let mut child = session;
+        while child != root {
+            if !turn.children.contains(child) || self.disputed.contains(child) {
+                return None;
+            }
+            child = self.parents.get(child)?;
+        }
         turn.permitted.as_ref().filter(|_| turn.begun)
     }
 
@@ -321,6 +341,7 @@ impl State {
                 turns.retain(|of, _| self.root(of) != session);
                 self.turns = turns;
                 self.parents.retain(|_, parent| parent != session);
+                self.disputed.retain(|it| self.parents.contains_key(it));
                 self.tools.retain(|(of, _), _| of != session);
             }
             _ => {}
@@ -336,6 +357,7 @@ impl State {
                 begun: false,
                 texts: Vec::new(),
                 permitted: None,
+                children: HashSet::new(),
             }
         })
     }

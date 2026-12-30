@@ -145,8 +145,9 @@ pub struct HookSetup {
     pub recent: Option<crate::hooks::Recent>,
     /// `agents.json`, which says whether permission requests that no hook answers are allowed.
     pub agents: PathBuf,
-    /// How the agent is started. If the file has another one under its ID by then, it says nothing of this one.
-    pub source: Option<super::AgentSource>,
+    /// What is launched, without its values from the keyring. If the file has something else under its ID by
+    /// then, it says nothing of this agent.
+    pub target: Option<super::AgentLaunchTarget>,
     /// Says which prompts may have any allowed. Without, all: they are the user's own.
     pub permits: Option<super::Permits>,
 }
@@ -160,7 +161,7 @@ impl HookSetup {
             agent_name: profile.map(|profile| profile.name.clone()),
             recent: None,
             agents: agents.to_owned(),
-            source: profile.map(|profile| profile.source.clone()),
+            target: None,
             permits: None,
         }
     }

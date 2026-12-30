@@ -463,6 +463,7 @@ impl Agents {
             caller: Caller {
                 client: Some(demand.client.clone()),
                 script: None,
+                task: None,
             },
             record: Shared::default(),
             viewed: Some(Viewed { blocks, taken }),
@@ -573,6 +574,20 @@ impl Agents {
         overview
     }
 
+    fn cancel_script(&self, script: &Script) {
+        script.cancel();
+        let id = Some(script.id());
+        self.prompts.forbid(|by| by.script.as_deref() == id);
+    }
+
+    /// A client cancels its task, which ends soon.
+    fn cancel_task(&self, task: &str) {
+        self.prompts.forbid(|by| by.task.as_deref() == Some(task));
+        if let Some(script) = self.scripts.of_task(task) {
+            self.cancel_script(&script);
+        }
+    }
+
     fn cancel(&self, request: &CancelPrompt) -> Result<String> {
         let (agent, session) = match (&request.agent, &request.session, &request.script) {
             (None, None, Some(script)) => {
@@ -580,7 +595,7 @@ impl Agents {
                 if script.is_over() {
                     bail!("`{}` has ended already.", script.id());
                 }
-                script.cancel();
+                self.cancel_script(&script);
                 return Ok(format!("Cancelled `{}`.", script.id()));
             }
             (Some(agent), Some(session), None) => (agent, session),
@@ -2049,9 +2064,9 @@ impl ServerHandler for Server {
                 {
                     return Ok(text_result(Err(error)).into());
                 }
-                let caller = Caller {
+                let mut caller = Caller {
                     client: context.client_info().map(|client| client.name),
-                    script: None,
+                    ..Caller::default()
                 };
                 let Some(client) = Client::in_task(&context) else {
                     let client = Client::in_call(&context);
@@ -2071,6 +2086,7 @@ impl ServerHandler for Server {
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
                         let client = client(&task);
+                        caller.task = Some(task.task_id().to_owned());
                         // Cancelling also ends the open question, which is no answer to it.
                         tokio::select! {
                             biased;
@@ -2111,6 +2127,7 @@ impl ServerHandler for Server {
                     .with_ttl_ms(SCRIPT_TTL_MS)
                     .with_status_message(script.id());
                 options.poll_interval_ms = Some(TASK_POLL_MS);
+                let started = is_new.then(|| Arc::clone(&script));
                 let task = self.tasks.spawn(options, move |task| {
                     Box::pin(async move {
                         let client = client(&task);
@@ -2127,6 +2144,9 @@ impl ServerHandler for Server {
                         }
                     })
                 });
+                if let Some(script) = started {
+                    let _ = script.task.set(task.task_id.clone());
+                }
                 Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
             }
             other => Err(ErrorData::invalid_params(
@@ -2170,6 +2190,7 @@ impl ServerHandler for Server {
         request: CancelTaskParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.agents.cancel_task(&request.task_id);
         self.tasks.cancel_task(&request.task_id)
     }
 }

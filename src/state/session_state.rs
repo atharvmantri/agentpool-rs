@@ -770,7 +770,13 @@ impl ConnectionState {
         );
     }
 
-    pub fn send(&self, req: AgentRequest) {
+    pub fn send(&self, mut req: AgentRequest) {
+        // What the profile has by now can be something else.
+        if let AgentRequest::Connect { target, setup, .. } = &mut req
+            && let Some(hooks) = &mut setup.hooks
+        {
+            hooks.target = Some(target.clone());
+        }
         let _ = self.request_tx.try_send(req);
     }
 
