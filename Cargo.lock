@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-mcp"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "agentpool-core",
  "anyhow",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "agentpool-rs"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "agentpool-core",
  "anyhow",
