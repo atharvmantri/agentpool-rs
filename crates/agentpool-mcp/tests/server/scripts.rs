@@ -287,7 +287,8 @@ fn cancelling_a_script_cancels_its_prompts_and_removes_their_worktrees() {
     let state = client.wait(&task);
     let (text, about) = texts(&state["result"]);
     assert_eq!(text, "The script was cancelled.");
-    assert!(about.ends_with("log:\nstarts"), "{about}");
+    // After it there may be a line about the prompt, if the script went before its prompt did.
+    assert!(about.contains("log:\nstarts"), "{about}");
     let again = client.call("cancel_prompt", json!({ "script": script["id"] }));
     assert!(texts(&again).0.contains("has ended already"), "{again}");
 }
