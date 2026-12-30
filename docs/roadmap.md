@@ -121,6 +121,20 @@ What is agreed or waits for something, for `agentpool-mcp`. Next first.
   size, cost, running total; `TokenUsage`), the server drops it. `running_prompts` could tell for each session context used and size, tokens and
   cost so far, and `ask_agent` the same with its answer, so that a caller knows whether a session has room for a follow-up. An agent that
   tells nothing has no such fields. `agent_info` keeps what belongs to the account: the quota.
+- [ ] **Permissions answered by the server** *(idea of the owner, 2026-12-30: rather allow all by default; the shape is a proposal, to be confirmed)*. In a review, Gemini asked for every small command:
+  the user allowed 16 of 16, and the 17th question never got to them. `agy acp` has no mode for that among its session modes (`default`, `accept-edits`, `plan`), only the flag
+  `--dangerously-skip-permissions`; Claude Code runs in `auto` and Codex in "Auto review" here.
+  - `"permissions": "allow" | "ask"` for each agent in `agents.json`, and the same as an argument of `ask_agent` and of `ask` in `run_script`, which wins. The server answers a permission itself with
+    the agent's own "allow" option, so it works for every agent and needs no flag of theirs. Forms and links still go to the user: they are questions, not permissions.
+  - **Hooks come first**: what a hook refuses stays refused, so "all but `rm -rf`" is a hook and no third value.
+  - **To see it afterwards**: the answer says how many were allowed by themselves; `past_sessions` has the commands.
+  - **The default**: `allow` on the owner's computer, by the file. For the published package rather `ask`, as otherwise a stranger's agents run commands unasked after an installation. Open.
+  - **What it means**: an agent then does all that the user's account may, outside of its folder, too. A `worktree` keeps the repository clean, it is no sandbox.
+  - `services/agent/auto_approve.rs` in the core has the startup flags of registry agents for the app's switch: the same wish, one level lower. Look whether one setting can serve both.
+  - Until then: the flag in the `args` of Gemini in `agents.json`, not done yet.
+- [ ] **A question that didn't reach the user** *(seen once, 2026-12-30, 15:32; server 0.13.0, Claude Code 2.1.358)*. A background `ask_agent` was `input_required` with a permission, the 17th of its
+  task. Claude Code showed that state but no dialog, and its log has no elicitation for it, after 16 that were asked and answered the same way. No fixed limit, it seems: another session had 18. Which side
+  lost it is not known. When it happens again: `tasks/get` by hand, whether `inputRequests` has the question. `cancel_prompt` and asking on in the session helped.
 - [ ] **Skills in a prompt** *(waits for an agent that takes them)*. ACP's `skill` block only names a skill the agent has, and is
   unstable. On 2026-12-30 neither Codex nor Claude Code nor Antigravity told `session.prompt.skill`. Then:
   - `skills: ["cross-review"]` in `ask_agent` and in `ask` of `run_script`; the core sends them for the app already (`prompt_content_blocks`);
