@@ -98,6 +98,22 @@ fn a_program_asks_agents_and_goes_on() {
 }
 
 #[test]
+fn a_program_gets_what_was_used() {
+    let mut client = Client::with_tasks();
+    let (usage, _) = client.script(
+        r#"const schema = { type: "object" };
+        const one = await ask({ agent: "fake", prompt: "use" });
+        const other = await ask({ agent: "fake", prompt: 'answer\n{}', schema });
+        return [one.usage, "usage" in other]"#,
+    );
+    let used = json!({
+        "context": 1500, "context_size": 10_000, "tokens": 2700, "session_cost": 0.3,
+        "currency": "USD",
+    });
+    assert_eq!(usage, json!([used, false]));
+}
+
+#[test]
 fn a_program_gets_the_files_of_pictures() {
     let mut client = Client::with_tasks();
     let (found, _) = client.script(

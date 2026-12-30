@@ -9,7 +9,7 @@ profiles of the agentpool-rs app.
 | `agent_info` | the agents, with their models, modes and other session options, the kinds of content they take, and the remaining quota where an agent tells it |
 | `ask_agent` | gives an agent a prompt in a folder, returns its answer and session ID |
 | `run_script` | runs a [program](#scripts) on the server that prompts agents, waits for events and decides |
-| `running_prompts` | the prompts that agents work on right now, the agents that have a process, and the scripts |
+| `running_prompts` | the prompts that agents work on right now, with [what they have used](#what-a-prompt-has-used), the agents that have a process, and the scripts |
 | `cancel_prompt` | cancels a prompt or a script, marked as destructive |
 | `past_sessions` | searches and queries the [conversations](#past-sessions) that agents have had on this computer |
 | `set_agent_enabled` | turns an agent on or off, marked as destructive |
@@ -182,6 +182,28 @@ media: /home/me/.local/state/agentpool-rs/media/261230-154233121-1.png (image/pn
 - The server removes files after a week, when it starts or saves another one. Copy what you want to keep.
 - It is only what the agent says in its answer, not what its tools return. Codex, for example, returns generated pictures
   as the result of a tool.
+
+## What a prompt has used
+
+An answer tells how full the context of its session is, so that you see whether there is room for a follow-up:
+
+```text
+session: 01a2b3
+used: context 37.4k of 1.0M (4 %), 71.9k tokens by this prompt, session cost 0.005593 USD
+```
+
+`running_prompts` has the same for each prompt that runs, and so do scripts and answers after a schema:
+
+```json
+{"usage": {"context": 37388, "context_size": 1000000, "tokens": 71875, "session_cost": 0.005593, "currency": "USD"}}
+```
+
+- `tokens` are those of all calls of the model for this prompt, without subagents. Each call has the whole context as its input
+  again, mostly from the cache, so they are many more than the context has.
+- `session_cost` is what the agent says the session has cost so far, at API prices also with a subscription.
+- What an agent doesn't tell is not there. Codex and Claude Code tell context and tokens after each call of the model,
+  Antigravity the context, and the tokens at the end of a turn. Only Claude Code tells the cost, also at the end.
+- What is left of the account's quota is in `agent_info`.
 
 ## Worktrees
 

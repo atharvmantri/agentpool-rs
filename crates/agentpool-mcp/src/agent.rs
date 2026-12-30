@@ -11,7 +11,7 @@ use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
     HookSetup, Hub, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
+    SessionSetupOptions, Start, Steered, ToolCallBlock, format_tokens, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -142,6 +142,81 @@ impl Prompt {
     }
 }
 
+/// What was used, as far as the agent has told it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Usage {
+    /// Tokens in the context of the session, and how many it can have.
+    context: Option<u64>,
+    context_size: Option<u64>,
+    /// By the prompt, of all calls of the model together.
+    tokens: Option<u64>,
+    /// Of the session, with its currency. Agents tell it at the end of a turn.
+    session_cost: Option<(f64, String)>,
+}
+
+impl Usage {
+    /// With the tokens of the turn if it `has_begun`: before that they are those of the last one.
+    fn of(thread: &AcpThread, has_begun: bool) -> Self {
+        // The core has a 0 for what was not told, and Antigravity tells one before the first prompt.
+        let known = |tokens: u64| (tokens > 0).then_some(tokens);
+        let usage = thread.usage();
+        let cost = usage.and_then(|usage| usage.cost.as_ref());
+        let turn = thread.turn_tokens().filter(|_| has_begun);
+        Self {
+            context: usage.and_then(|usage| known(usage.used)),
+            context_size: usage.and_then(|usage| known(usage.size)),
+            tokens: turn.and_then(|turn| known(turn.total_tokens)),
+            session_cost: cost.map(|cost| {
+                // Sums of prices are full of rounding errors.
+                let amount = (cost.amount * 1e6).round() / 1e6;
+                (amount, cost.currency.clone())
+            }),
+        }
+    }
+
+    /// `None` if the agent tells nothing.
+    pub fn describe(&self) -> Option<Value> {
+        let mut fields = Map::new();
+        for (name, tokens) in [
+            ("context", self.context),
+            ("context_size", self.context_size),
+            ("tokens", self.tokens),
+        ] {
+            if let Some(tokens) = tokens {
+                fields.insert(name.into(), json!(tokens));
+            }
+        }
+        if let Some((amount, currency)) = &self.session_cost {
+            fields.insert("session_cost".into(), json!(amount));
+            fields.insert("currency".into(), json!(currency));
+        }
+        (!fields.is_empty()).then_some(Value::Object(fields))
+    }
+}
+
+impl std::fmt::Display for Usage {
+    /// Nothing if the agent tells nothing.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        match (self.context, self.context_size) {
+            (Some(used), Some(size)) => {
+                let percent = (used as f64 / size as f64 * 100.0).round();
+                let (used, size) = (format_tokens(used), format_tokens(size));
+                parts.push(format!("context {used} of {size} ({percent} %)"));
+            }
+            (Some(used), None) => parts.push(format!("context {}", format_tokens(used))),
+            _ => {}
+        }
+        if let Some(tokens) = self.tokens {
+            parts.push(format!("{} tokens by this prompt", format_tokens(tokens)));
+        }
+        if let Some((amount, currency)) = &self.session_cost {
+            parts.push(format!("session cost {amount} {currency}"));
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
 /// What came of a [`Prompt`].
 #[derive(Debug)]
 pub struct Answer {
@@ -153,6 +228,7 @@ pub struct Answer {
     pub data: Option<Value>,
     /// The pictures and sound in what it has said.
     pub media: Vec<Medium>,
+    pub usage: Usage,
     /// Why the turn ended, unless it simply was done.
     pub stop_reason: Option<String>,
     pub failed: bool,
@@ -220,6 +296,9 @@ impl Answer {
                 "media".into(),
                 self.media.iter().map(Medium::describe).collect(),
             );
+        }
+        if let Some(usage) = self.usage.describe() {
+            fields.insert("usage".into(), usage);
         }
         if let Some(worktree) = &self.worktree {
             fields.insert("worktree".into(), worktree.describe());
@@ -664,6 +743,11 @@ impl Agent {
         .await
     }
 
+    /// What was used in `session`, and by the prompt that runs there.
+    pub fn usage(&self, session: &str) -> Usage {
+        self.lock().usage(session)
+    }
+
     /// Its answer to `initialize`, once it has started. All it says there is about itself.
     pub fn description(&self) -> Option<Value> {
         self.lock().conn.description.clone()
@@ -961,6 +1045,7 @@ impl Agent {
                     .into(),
             data: None,
             media: Vec::new(),
+            usage: Usage::default(),
             stop_reason: None,
             failed: false,
             worktree: None,
@@ -1132,9 +1217,12 @@ impl Agent {
             let reminder = answers::REMINDER.to_owned();
             let added = std::mem::take(&mut answer.added);
             let media = std::mem::take(&mut answer.media);
+            let tokens = answer.usage.tokens;
             answer = self.turn(session, reminder, Vec::new(), None, user).await?;
             answer.added.splice(..0, added);
             answer.media.splice(..0, media);
+            let both = tokens.zip(answer.usage.tokens);
+            answer.usage.tokens = both.map(|(first, second)| first + second);
             answer.text = format!("{text}\n\n{}", answer.text).trim().to_owned();
         }
         match waiting.end() {
@@ -1249,13 +1337,14 @@ impl Agent {
                 Step::Answer(question, reply) => self.lock().reply(session, question, reply),
             }
         };
-        let ((text, _, error), media) = {
+        let ((text, _, error), media, usage) = {
             let mut state = self.lock();
             let turn = state.turns.get_mut(session);
             added = turn.map(|turn| std::mem::take(&mut turn.added));
             let entries = state.thread(session).map_or(&[][..], |t| t.entries());
             let media = media::of(entries.get(before..).unwrap_or_default());
-            (extract_turn_outcome(entries, before, None), media)
+            let outcome = extract_turn_outcome(entries, before, None);
+            (outcome, media, state.usage(session))
         };
         let media = media::save(media).await;
 
@@ -1271,6 +1360,7 @@ impl Agent {
             session: session.to_owned(),
             data: None,
             media,
+            usage,
             text: match rejected.or(error) {
                 Some(error) if failed && text.is_empty() => error,
                 Some(error) if failed => format!("{text}\n\n{error}"),
@@ -1748,6 +1838,12 @@ fn find_call<'a>(thread: &'a AcpThread, id: &str) -> Option<&'a ToolCallEntry> {
 impl State {
     fn thread(&self, session: &str) -> Option<&AcpThread> {
         self.conn.sessions.get(session)
+    }
+
+    fn usage(&self, session: &str) -> Usage {
+        let has_begun = self.turns.get(session).is_some_and(|turn| turn.sent);
+        let thread = self.thread(session);
+        thread.map_or(Usage::default(), |thread| Usage::of(thread, has_begun))
     }
 
     fn next_request(&mut self) -> u64 {

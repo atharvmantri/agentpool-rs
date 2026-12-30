@@ -618,6 +618,13 @@ impl AcpThread {
         self.last_turn_tokens.as_ref()
     }
 
+    /// Tokens of the turn that runs or has just ended, `None` until it has reported some.
+    pub fn turn_tokens(&self) -> Option<&TokenUsageBreakdown> {
+        self.last_turn_tokens
+            .as_ref()
+            .filter(|_| self.turn_has_usage)
+    }
+
     /// Tokens of the session: the agent's own total, else the sum of what it reported.
     pub fn session_tokens(&self) -> Option<&TokenUsageBreakdown> {
         self.cumulative_tokens

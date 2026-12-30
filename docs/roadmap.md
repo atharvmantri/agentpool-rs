@@ -119,10 +119,9 @@ What is agreed or waits for something, for `agentpool-mcp`. Next first.
 - [ ] **Pictures that tools return** *(proposal)*. On 2026-12-30 neither Codex nor Claude Code nor Antigravity put a picture into its answer.
   Codex sends a generated one as content of the tool call (kind `other`, with the path of its own file as `uri`), Claude Code any image
   file it reads (kind `read`), Antigravity nothing. The core makes `[image: image/png]` of both. So: take those of calls that aren't a `read`.
-- [ ] **What a running prompt has used** *(agreed 2026-12-30, together with pictures and sound)*. The core hears it from the agents (`UsageUpdated`: context used and its
-  size, cost, running total; `TokenUsage`), the server drops it. `running_prompts` could tell for each session context used and size, tokens and
-  cost so far, and `ask_agent` the same with its answer, so that a caller knows whether a session has room for a follow-up. An agent that
-  tells nothing has no such fields. `agent_info` keeps what belongs to the account: the quota.
+- [x] **What a running prompt has used** *(2026-12-30)*. `running_prompts`, `ask_agent` and scripts tell the context of the session, the
+  tokens of the prompt and the cost of the session, as far as the agent does. `agent_info` keeps what belongs to the account: the quota.
+  The tokens of a whole session are left out: only Claude Code tells them, and what the core counts begins anew when a session is opened again.
 - [ ] **Permissions answered by the server** *(idea of the owner, 2026-12-30: rather allow all by default; the shape is a proposal, to be confirmed)*. In a review, Gemini asked for every small command:
   the user allowed 16 of 16, and the 17th question never got to them. `agy acp` has no mode for that among its session modes (`default`, `accept-edits`, `plan`), only the flag
   `--dangerously-skip-permissions`; Claude Code runs in `auto` and Codex in "Auto review" here.

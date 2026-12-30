@@ -14,6 +14,8 @@
 //! `media` says the words after it, of which `png`, `wav`, `svg` and `junk` are pictures and sound with a
 //! wrong type, `png:4000000` one of so many bytes. What is in a second line is handed in with the next prompt.
 //!
+//! `use` tells what two calls of a model have used, and at the end the cost; `use and hang` only the first one.
+//!
 //! How many prompts a session had is kept in a file of the user's, under the session's folder, so that
 //! another process can go on with it. It keeps neither the options nor the `_meta`.
 //!
@@ -95,6 +97,18 @@ fn say_word(session: &str, prompt: usize, word: &str) {
             "sessionUpdate": "agent_message_chunk",
             "messageId": format!("answer-{prompt}"), "content": content,
         }),
+    );
+}
+
+/// A call of a model, which has all before it as its input.
+fn use_model(session: &str, context: u64) {
+    update(
+        session,
+        json!({ "sessionUpdate": "token_usage", "usage": { "totalTokens": context } }),
+    );
+    update(
+        session,
+        json!({ "sessionUpdate": "usage_update", "used": context, "size": 10_000 }),
     );
 }
 
@@ -622,6 +636,21 @@ fn main() {
                     }
                     "hang" => {
                         hanging.insert(session);
+                    }
+                    "use and hang" => {
+                        use_model(&session, 1200);
+                        hanging.insert(session);
+                    }
+                    "use" => {
+                        use_model(&session, 1200);
+                        use_model(&session, 1500);
+                        let cost = json!({ "amount": 0.1 + 0.2, "currency": "USD" });
+                        update(
+                            &session,
+                            json!({ "sessionUpdate": "usage_update", "cost": cost }),
+                        );
+                        say(&session, prompt, "done");
+                        idle(&session, "end_turn");
                     }
                     _ => {
                         let about =

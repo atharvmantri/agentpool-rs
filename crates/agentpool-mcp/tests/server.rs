@@ -2041,6 +2041,39 @@ fn an_answer_after_a_schema_can_come_from_a_worktree() {
 }
 
 /// To ask the best `count` of the agents `fake`, `many` and `other`.
+#[test]
+fn an_answer_and_a_running_prompt_tell_what_was_used() {
+    let mut client = Client::with_tasks();
+    let (_, about) = client.finish("use", json!({}));
+    let expected = "session: session-1\nused: context 1.5k of 10.0k (15 %), 2.7k tokens by this \
+        prompt, session cost 0.3 USD";
+    assert_eq!(about, expected);
+    // What was used before is no more of the prompt.
+    let session = json!({ "session": "session-1" });
+    let (_, about) = client.finish("hello", session.clone());
+    let expected = "session: session-1\nused: context 1.5k of 10.0k (15 %), session cost 0.3 USD";
+    assert_eq!(about, expected);
+
+    client.start("use and hang", session);
+    let queued = json!({ "session": "session-1", "delivery": "queue" });
+    client.start("hello", queued);
+    let overview = client.overview_when(|overview| {
+        overview["prompts"][0]["usage"]["tokens"] == 1200
+            && overview["prompts"][1]["queued"] == true
+    });
+    let usage = json!({
+        "context": 1200, "context_size": 10_000, "tokens": 1200, "session_cost": 0.3,
+        "currency": "USD",
+    });
+    assert_eq!(overview["prompts"][0]["usage"], usage);
+    assert_eq!(overview["prompts"][1].get("usage"), None, "{overview}");
+
+    // Of one that tells nothing, nothing is said.
+    client.start("hang", json!({}));
+    let overview = client.overview_when(|overview| overview["prompts"][2]["session"].is_string());
+    assert_eq!(overview["prompts"][2].get("usage"), None, "{overview}");
+}
+
 /// What content there is besides text: kind, type and first bytes.
 fn media(result: &Value) -> Vec<(String, String, Vec<u8>)> {
     let content = result["content"].as_array().unwrap().iter();

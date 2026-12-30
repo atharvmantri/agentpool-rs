@@ -517,6 +517,16 @@ impl Agents {
             })
             .collect();
         let mut prompts = self.prompts.describe();
+        for prompt in &mut prompts {
+            let text = |name: &str| prompt.get(name).and_then(Value::as_str);
+            let agent = text("agent").and_then(|agent| running.get(agent));
+            // One that waits has used nothing yet.
+            let session = text("session").filter(|_| prompt.get("queued").is_none());
+            let usage = agent.zip(session).map(|(agent, id)| agent.usage(id));
+            if let Some(usage) = usage.and_then(|usage| usage.describe()) {
+                prompt["usage"] = usage;
+            }
+        }
         let sessions = self.lobby.list();
         for waiting in sessions
             .iter()
@@ -1802,6 +1812,10 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
     if let Some(reason) = &answer.stop_reason {
         about.push_str(&format!("\nstopped early: {reason}"));
     }
+    let used = answer.usage.to_string();
+    if !used.is_empty() {
+        about.push_str(&format!("\nused: {used}"));
+    }
     for added in &answer.added {
         about.push_str(&format!("\nthe user has added: {added}"));
     }
@@ -1894,7 +1908,8 @@ impl ServerHandler for Server {
              it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
              if the client supports tasks. Pictures and sound in the answer come after its text, \
              up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
-             the answer has. The agent can change files in `cwd` as far as its \
+             the answer has. Where the agent tells it, the answer also says how full the context of \
+             the session is and what was used. The agent can change files in `cwd` as far as its \
              mode allows; what it needs permission for goes to the user.",
             with_agents::<AskAgent>(&on),
         );
@@ -1916,7 +1931,9 @@ impl ServerHandler for Server {
             RUNNING_PROMPTS,
             "The prompts that agents work on right now, with the client they came from, and the \
              agents that have a process. One with `waits_for_answer` waits for its user, one that is \
-             `queued` for others in its session; `steered` is what came into the turn later. Also the \
+             `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
+             there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
+             used by the prompt so far, and the `session_cost` as of its last turn. Also the \
              scripts of `run_script`: those that run, with what they wait for, and those that have \
              ended in the last day.",
             schema_for_type::<RunningPrompts>(),
