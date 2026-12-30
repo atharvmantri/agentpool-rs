@@ -110,6 +110,24 @@ Prioritized plan for evolving `agentpool-rs` from its current ACP v2 foundation 
 
 ---
 
+## MCP Server Backlog *(Open, 2026-12-30)*
+
+What is agreed or waits for something, for `agentpool-mcp`. Next first.
+
+- [ ] **Pictures and sound in an answer** *(agreed, after 0.13.0)*. The core reads them (`AgentImageChunk`, `AgentAudioChunk`), but
+  `ask_agent` gives back only the text. MCP has content for both, so a chart or a screenshot could go straight to the caller. To decide
+  while building: a limit on the size (a file with a link above it), and what `run_script` gets (a file rather than base64).
+- [ ] **Skills in a prompt** *(waits for an agent that takes them)*. ACP's `skill` block only names a skill the agent has, and is
+  unstable. On 2026-12-30 neither Codex nor Claude Code nor Antigravity told `session.prompt.skill`. Then:
+  - `skills: ["cross-review"]` in `ask_agent` and in `ask` of `run_script`; the core sends them for the app already (`prompt_content_blocks`);
+  - `agent_info` lists the skills of an agent, with `search`. The list belongs to a session and its folder, so it takes a `cwd` and opens one;
+  - an unknown skill is an error with similar names before anything runs; so is an agent without the capability. The skill is never pasted
+    into the prompt quietly instead. More than one only with `skill.inline`.
+  - Until then: "use the skill cross-review" in the prompt.
+- [ ] **The app's own agents through the server** *(to be decided once the shared sessions are in use)*, so that they outlive the app.
+
+---
+
 ## Review Follow-Ups *(Proposals, 2026-11-30)*
 
 Outstanding ideas from the bugs/architecture/performance review whose fixes landed on
