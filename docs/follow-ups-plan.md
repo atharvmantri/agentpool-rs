@@ -1,7 +1,11 @@
 # Prompts to an agent that is working
 
-Status: steps 1, 2 and 4 are built (2026-12-30): `Agent::steer` and `Agent::queue` in `agentpool-mcp/src/agent.rs`, `steer` in
-`agentpool-core/src/services/agent/client/mod.rs`. Open: a try with each real agent, and the release.
+Status: built and in 0.12.0 (2026-12-30): `Agent::steer` and `Agent::queue` in `agentpool-mcp/src/agent.rs`, `steer` in
+`agentpool-core/src/services/agent/client/mod.rs`. Tried with the real agents, each told to sleep five times and say RED, then after
+14 s to stop and say BLUE: Codex and Claude Code did so within 3 to 4 s; Antigravity has only `queue`.
+
+Open, seen in that trial: a client that can't ask anyone refuses what an agent needs permission for, and if the agent says nothing
+after that, the answer is empty and no error. It should say what was refused, and that nobody could be asked.
 
 An agent that asks another one often learns something while that one works: "leave the good ones alone", "the other
 branch has changed that file". Today `ask_agent` answers `Session … is still busy with another prompt`, so the only way is to
@@ -17,7 +21,7 @@ what we need in one field of `session/prompt`, with a capability `session.prompt
 
 v2 as it is lets a client prompt during a turn, but leaves it to the agent whether that steers or waits
 ([prompts during active work](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#prompts-during-active-work)). The response means "inserted", `$/cancel_request` takes back what still waits. The schema crate (1.26.1) and the agents don't have it yet;
-aclientp has the types. What agents do today (asked with `initialize`, and read in their code, 2026-12-30; nothing sent into a running turn yet):
+aclientp has the types. What agents do today (asked with `initialize`, and read in their code, 2026-12-30):
 
 | Agent | Into the running turn |
 | --- | --- |
