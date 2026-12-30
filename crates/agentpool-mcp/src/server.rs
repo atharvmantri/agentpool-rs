@@ -1018,6 +1018,30 @@ fn find_profile(store: &AgentProfileStore, agent: &str) -> Result<AgentProfile> 
     })
 }
 
+/// The schema of a tool with the IDs there are as the values of its agents. Names are understood
+/// as well, but one spelling is enough to choose from.
+fn with_agents<T: schemars::JsonSchema + 'static>(ids: &[String]) -> Arc<JsonObject> {
+    let mut schema = Value::Object((*schema_for_type::<T>()).clone());
+    let pick = "/properties/pick/properties";
+    for place in [
+        "/properties/agent".to_owned(),
+        format!("{pick}/agents/items"),
+        format!("{pick}/not_agents/items"),
+    ] {
+        let Some(Value::Object(agent)) = schema.pointer_mut(&place) else {
+            continue;
+        };
+        let can_be_null = agent["type"].is_array();
+        let values = ids.iter().cloned().map(Value::from);
+        let null = can_be_null.then_some(Value::Null);
+        agent.insert("enum".to_owned(), values.chain(null).collect());
+    }
+    match schema {
+        Value::Object(schema) => Arc::new(schema),
+        _ => unreachable!("it was made of an object"),
+    }
+}
+
 fn is_remote(profile: &AgentProfile) -> bool {
     matches!(profile.source, AgentSource::Remote { .. })
 }
@@ -1692,6 +1716,9 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let store = self.agents.store();
+        let all: Vec<String> = store.profiles().iter().map(|p| p.id.clone()).collect();
+        let on: Vec<String> = store.enabled().map(|p| p.id.clone()).collect();
         let list = Tool::new(
             AGENT_INFO,
             "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
@@ -1699,7 +1726,7 @@ impl ServerHandler for Server {
              possible values, and the account's quota where the agent tells it. With `pick`: only the best models by a \
              score, in a few lines. Starts agents that are not running yet, so the first call can \
              take a while.",
-            schema_for_type::<AgentInfo>(),
+            with_agents::<AgentInfo>(&on),
         )
         .with_annotations(ToolAnnotations::new().read_only(true));
         let ask = Tool::new(
@@ -1708,7 +1735,7 @@ impl ServerHandler for Server {
              it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
              if the client supports tasks. The agent can change files in `cwd` as far as its \
              mode allows; what it needs permission for goes to the user.",
-            schema_for_type::<AskAgent>(),
+            with_agents::<AskAgent>(&on),
         );
         let set_enabled = Tool::new(
             SET_ENABLED,
@@ -1716,7 +1743,7 @@ impl ServerHandler for Server {
              also for other clients of this server, and is not offered any more until it is turned \
              on again. This is saved in the user's agents, so it also counts in other clients and, \
              after a restart, in the agentpool-rs app.",
-            schema_for_type::<SetEnabled>(),
+            with_agents::<SetEnabled>(&all),
         )
         .with_annotations(
             ToolAnnotations::new()
@@ -1795,6 +1822,11 @@ impl ServerHandler for Server {
             }
             ASK_AGENT => {
                 let ask: AskAgent = arguments(request.arguments)?;
+                // At once, and not as a task that fails a while later.
+                if let Some(Err(error)) = ask.agent.as_deref().map(|agent| self.agents.find(agent))
+                {
+                    return Ok(text_result(Err(error)).into());
+                }
                 let caller = Caller {
                     client: context.client_info().map(|client| client.name),
                     script: None,

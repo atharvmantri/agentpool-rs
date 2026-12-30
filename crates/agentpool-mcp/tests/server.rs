@@ -376,6 +376,43 @@ fn an_agent_that_is_turned_off_is_not_offered() {
 }
 
 #[test]
+fn the_tools_say_which_agents_there_are() {
+    let mut client = Client::with_tasks();
+    let tools = client.request("tools/list", json!({}))["tools"].clone();
+    let agents = |tool: &str, place: &str| {
+        let mut all = tools.as_array().unwrap().iter();
+        let tool = all.find(|one| one["name"] == tool).unwrap();
+        tool["inputSchema"].pointer(place).unwrap()["enum"].clone()
+    };
+    let has = |values: &Value, id: &str| values.as_array().unwrap().contains(&json!(id));
+    for tool in ["ask_agent", "agent_info"] {
+        for place in [
+            "/properties/agent",
+            "/properties/pick/properties/agents/items",
+        ] {
+            let values = agents(tool, place);
+            assert!(has(&values, "fake") && !has(&values, "off"), "{values}");
+        }
+    }
+    let values = agents("set_agent_enabled", "/properties/agent");
+    assert!(has(&values, "fake") && has(&values, "off"), "{values}");
+}
+
+#[test]
+fn an_unknown_agent_is_refused_at_once() {
+    let mut client = Client::with_tasks();
+    let folder = client.folder.path().to_owned();
+    let ask = json!({ "agent": "nobody", "prompt": "hello", "cwd": folder });
+    let answer = client.call("ask_agent", ask);
+    assert!(answer.get("taskId").is_none(), "{answer}");
+    let (text, _) = texts(&answer);
+    assert!(
+        text.contains("There is no agent `nobody`. Known: "),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_agent_can_be_turned_on_and_off() {
     let mut client = Client::with_tasks();
     let profiles = client.folder.path().join("agents.json");
