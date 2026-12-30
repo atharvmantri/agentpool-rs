@@ -29,6 +29,7 @@ impl AppState {
     // -------------------------------------------------------------------------
 
     pub fn create_new_session(&mut self) {
+        self.leave_shared_connection();
         let mut setup =
             self.session_setup_for_profile(self.active_connection().active_profile_id.as_deref());
         for (id, value) in &self.active_connection().model_defaults {

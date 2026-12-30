@@ -25,13 +25,15 @@ use agentpool_core::{
         ConfigSelectOption, ConnectionStatus, CostInfo, CursorAnchorUi, CursorCapabilitiesUi,
         CursorPositionUi, ElicitationChoice, ElicitationField, ElicitationFieldKind,
         ElicitationModeUi, FieldPatch, McpServerConfig, PendingElicitation, PendingPermission,
-        PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi, PlanSnapshot,
-        PromptCapabilitiesInfo, PromptSuggestionUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
-        SessionActivity, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi, TerminalExitInfo,
-        TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
+        PermissionCommand, PermissionOptionUi, PlanContentUi, PlanItemStatus, PlanItemUi,
+        PlanSnapshot, PromptCapabilitiesInfo, PromptSuggestionUi, QuotaMeterUi, QuotaPoolStateUi,
+        QuotaPoolUi, SessionActivity, SessionCapabilitiesInfo, SessionSummary, SlashCommandUi,
+        TerminalExitInfo, TokenUsageBreakdown, ToolCallBlock, ToolCallLocationUi,
     },
     settings::{AppSettingsStore, McpServerPreset, ThemePreference},
-    shared_server::{Overview, RunningAgent, RunningPrompt, Script, ScriptState},
+    shared_server::{
+        Overview, RunningAgent, RunningPrompt, Script, ScriptState, SharedSession, SharedState,
+    },
 };
 use async_channel::unbounded;
 use chrono::{Local, TimeDelta};
@@ -81,6 +83,9 @@ pub const SCENES: &[SceneEntry] = &[
     ("agents-edit", scene_agents_edit),
     ("shared-server", scene_shared_server),
     ("shared-server-none", scene_shared_server_none),
+    ("shared-sessions", scene_shared_sessions),
+    ("shared-sessions-light", scene_shared_sessions_light),
+    ("shared-sessions-list", scene_shared_sessions_list),
     ("hooks", scene_hooks),
     ("hooks-none", scene_hooks_none),
     ("setup", scene_setup),
@@ -1365,6 +1370,137 @@ pub fn scene_shared_server_none(s: &mut AppState) {
     scene_agents(s);
     s.agents_modal.tab = AgentsTab::SharedServer;
     s.agents_modal.shared_server.view = SharedServerView::None(Some("agentpool-mcp".into()));
+}
+
+fn seed_shared_sessions(s: &mut AppState, dark: bool) {
+    seed_rich_connected_workspace(s, dark);
+    let session = |agent: (&str, &str), id: &str, title: &str, minutes: i64, state| SharedSession {
+        agent: agent.0.into(),
+        agent_name: agent.1.into(),
+        session: id.into(),
+        cwd: "/workspace/agentpool-rs".into(),
+        title: title.into(),
+        updated_at: chrono::Utc::now() - TimeDelta::minutes(minutes),
+        client: Some("claude-code".into()),
+        script: None,
+        state,
+    };
+    let (codex, gemini) = (("codex", "Codex"), ("gemini", "Gemini"));
+    let mut asked_by_codex = session(
+        ("claude-acp", "Claude Code"),
+        "s3",
+        "Is the new cache safe with two writers?",
+        12,
+        SharedState::Idle,
+    );
+    asked_by_codex.client = Some("codex".into());
+    let mut of_script = session(
+        gemini,
+        "s4",
+        "Summarize the open issues",
+        95,
+        SharedState::Idle,
+    );
+    of_script.script = Some("script-5b1f09c2".into());
+    let mut sessions = vec![
+        session(
+            codex,
+            "s1",
+            "Fix the failing Windows build",
+            0,
+            SharedState::Waiting,
+        ),
+        session(
+            gemini,
+            "s2",
+            "Review the last commit. Look for races",
+            1,
+            SharedState::Running,
+        ),
+        asked_by_codex,
+        of_script,
+    ];
+    sessions.extend((5..10).map(|n| {
+        let title = format!("Check step {n} of the plan");
+        session(codex, &format!("s{n}"), &title, 60 * n, SharedState::Idle)
+    }));
+    s.shared_sessions_seen(sessions);
+}
+
+/// The sidebar with sessions of the shared server, none of them open.
+pub fn scene_shared_sessions_list(s: &mut AppState) {
+    seed_shared_sessions(s, true);
+}
+
+pub fn scene_shared_sessions_light(s: &mut AppState) {
+    seed_waiting_shared_session(s, false);
+}
+
+/// A session of the shared server that waits for an answer.
+pub fn scene_shared_sessions(s: &mut AppState) {
+    seed_waiting_shared_session(s, true);
+}
+
+fn seed_waiting_shared_session(s: &mut AppState, dark: bool) {
+    seed_shared_sessions(s, dark);
+    s.open_shared_session("codex", "s1", crate::state::Place::Here);
+    let in_session = |event| AgentEvent::SessionEvent {
+        session_id: "s1".into(),
+        event: Box::new(event),
+    };
+    let events =
+        vec![
+        AgentEvent::Initialized {
+            agent_name: "codex-acp".into(),
+            agent_version: Some("0.31.0".into()),
+            auth_methods: Vec::new(),
+            capabilities: SessionCapabilitiesInfo::default(),
+        },
+        in_session(AgentEvent::UserMessagePatch {
+            message_id: "u".into(),
+            content: FieldPatch::Set(
+                "The build fails on Windows since the last commit. Find out why and fix it.".into(),
+            ),
+        }),
+        in_session(AgentEvent::SessionState(SessionActivity::Running)),
+        in_session(AgentEvent::AgentMessagePatch {
+            message_id: "a".into(),
+            content: FieldPatch::Set(
+                "`worktree.rs` compares paths as text, and Windows returns them with `\\\\?\\` in \
+                 front. I compare the canonical paths instead, and run the tests now."
+                    .into(),
+            ),
+        }),
+        demo_tool(
+            "s1",
+            "edit",
+            "Edit crates/agentpool-mcp/src/worktree.rs",
+            "edit",
+            None,
+        ),
+        in_session(AgentEvent::PermissionRequested(PendingPermission {
+            request_id: 1,
+            title: "Run cargo test -p agentpool-mcp worktree?".into(),
+            description: None,
+            options: [("yes", "Allow once"), ("always", "Always allow"), ("no", "Reject")]
+                .map(|(id, name)| PermissionOptionUi {
+                    option_id: id.into(),
+                    name: name.into(),
+                    is_allow: id != "no",
+                    allows_once: id == "yes",
+                    refuses_once: id == "no",
+                })
+                .into(),
+            tool_call_id: None,
+            command: Some(PermissionCommand {
+                command: "cargo test -p agentpool-mcp worktree".into(),
+                cwd: Some("/workspace/agentpool-rs".into()),
+            }),
+        })),
+    ];
+    let conn_id = s.active_connection_id;
+    s.handle_agent_events_for(conn_id, events);
+    s.active_session_mut().view_mode = agentpool_core::settings::ChatViewMode::Transcript;
 }
 
 /// The agents dialog's tab about the user's hooks.

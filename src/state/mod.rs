@@ -12,6 +12,7 @@ mod modals;
 mod session_state;
 mod sessions;
 mod shared_server;
+mod shared_sessions;
 mod workspace;
 
 use std::collections::{BTreeMap, HashMap};
@@ -29,6 +30,7 @@ use agentpool_core::{
         workspace_mcp::{WorkspaceMcpAction, WorkspaceMcpHttpServer, WorkspaceMcpServer},
     },
     settings::{AppSettingsStore, ThemePreference},
+    shared_server::SharedSession,
     speech::merge_dictation_text,
     thread::GitChangesSnapshot,
 };
@@ -52,6 +54,7 @@ pub use session_state::{
     ConnectionState, OpenSessionState, TelemetryMetric, TraceViewMode, diff_state_key,
 };
 pub use shared_server::{SharedServerAction, SharedServerState, SharedServerView, act, look};
+pub use shared_sessions::Place;
 pub use workspace::{
     PaneGroup, PaneId, PaneTarget, WorkspaceDock, WorkspaceDragPayload, WorkspaceTab,
 };
@@ -120,6 +123,10 @@ pub struct AppState {
     /// Sidebar agent filter, independent of the composer target. `None` shows all agents.
     pub sidebar_connection_filter_id: Option<ConnectionId>,
     pub next_connection_id: ConnectionId,
+    /// Those of the shared server's agents, the last used first.
+    pub shared_sessions: Vec<SharedSession>,
+    /// Whether the sidebar shows all of them.
+    pub shared_sessions_expanded: bool,
     /// The folder of the last connection of the user that was closed, or the one the app started in.
     pub(crate) closed_own_cwd: PathBuf,
 
@@ -224,6 +231,8 @@ impl AppState {
             local_tools_trust_agent: false,
             secret_refs,
             hooks: None,
+            hub: None,
+            joins_only: false,
         };
         if settings.workspace_mcp_enabled {
             session_setup.workspace_mcp = Some(Box::new(WorkspaceMcpTarget {
@@ -271,6 +280,8 @@ impl AppState {
             active_connection_id: 1,
             sidebar_connection_filter_id: None,
             next_connection_id: 2,
+            shared_sessions: Vec::new(),
+            shared_sessions_expanded: false,
             closed_own_cwd,
             workspace: WorkspaceDock::new(1),
             sidebar_pane,
@@ -341,6 +352,7 @@ impl AppState {
         let cwd = state.connections[0].cwd.clone();
         runtime.scan_workspace(initial_id, cwd);
         runtime.watch_agent_profiles(state.agent_profiles.path().to_owned());
+        runtime.watch_shared_sessions(state.agent_profiles.path().to_owned());
         state.runtime = Some(runtime);
         state.refresh_agent_picker_icons();
         state.start_secrets_migration();
@@ -415,6 +427,7 @@ impl AppState {
                 UiInboxEvent::SharedServerActed(result, view) => {
                     state.shared_server_acted(result, view);
                 }
+                UiInboxEvent::SharedSessions(sessions) => state.shared_sessions_seen(sessions),
                 UiInboxEvent::AgentProfilesWritten => state.refresh_agent_profiles(),
                 UiInboxEvent::HooksSeen(view) => state.hooks_seen(view),
                 UiInboxEvent::HookChanged(result, view) => state.hook_changed(result, view),

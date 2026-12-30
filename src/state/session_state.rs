@@ -469,6 +469,9 @@ pub struct ConnectionState {
     pub stderr_tail: VecDeque<String>,
     pub delegated: bool,
     pub delegated_sessions: HashSet<String>,
+    /// The ID of its agent if that is one of the shared server. Then it is also `delegated`: others have
+    /// begun its sessions.
+    pub shared: Option<String>,
 }
 
 impl OpenSessionState {
@@ -492,7 +495,7 @@ impl OpenSessionState {
         self.has_no_messages() && !self.has_draft()
     }
 
-    fn has_draft(&self) -> bool {
+    pub(super) fn has_draft(&self) -> bool {
         !self.composer.text.trim().is_empty() || !self.attached_files.is_empty()
     }
 
@@ -655,6 +658,7 @@ impl ConnectionState {
             stderr_tail: VecDeque::new(),
             delegated: false,
             delegated_sessions: HashSet::new(),
+            shared: None,
         }
     }
 
@@ -699,6 +703,9 @@ impl ConnectionState {
     }
 
     pub fn display_name(&self) -> String {
+        if self.shared.is_some() {
+            return self.label.clone();
+        }
         match &self.status {
             ConnectionStatus::Connected { agent_name, .. }
             | ConnectionStatus::AuthRequired { agent_name, .. } => agent_name.clone(),

@@ -33,6 +33,19 @@ agents that have a process. You can cancel a prompt or a script, stop the server
 `agentpool-mcp` is next to the app or on your `PATH`. A server started there goes on when you close the app,
 and its agents run with the app's environment.
 
+While a shared server runs, the sidebar also lists the sessions its agents were asked in, under **Shared server**: what each
+is about, for which program, and whether it runs or needs an answer. Click one to load it, and follow it live
+like your own:
+
+- **Answer** what the agent asks. It is asked here and in the program that has begun the session, and the first answer
+  counts. If that program can't ask you, the agent waits for your answer here.
+- **Prompt, steer or cancel.** The program that waits for the answer is told what you have added to its turn,
+  or that you have cancelled it.
+- **Close the tab or the app** whenever you like: the session goes on. One that has ended stays in the list as long as the
+  server keeps it, up to 100 for each agent, and goes on with your next prompt.
+
+A new session is always one of the app's own agents.
+
 ## Hooks
 
 The **Hooks** tab shows your [hooks](hooks.md), which look at the messages between the app and its agents.

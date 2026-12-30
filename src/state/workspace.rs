@@ -1202,6 +1202,7 @@ impl AppState {
         let changed = self.workspace.close_tab(pane_id, index);
         if changed {
             self.sync_active_from_focused_pane();
+            self.leave_unseen_shared_sessions();
             self.save_workspace_layout();
         }
         changed
@@ -1228,6 +1229,7 @@ impl AppState {
         let changed = self.workspace.close_pane(pane_id);
         if changed {
             self.sync_active_from_focused_pane();
+            self.leave_unseen_shared_sessions();
             self.save_workspace_layout();
         }
         changed
@@ -1260,6 +1262,7 @@ impl AppState {
     /// Opens a side-by-side split pane with a fresh session tab and starts a new session
     /// when the active connection is connected.
     pub fn create_new_session_in_split(&mut self) -> PaneId {
+        self.leave_shared_connection();
         let focused = self.workspace.focused_pane;
         let conn_id = self.active_connection_id;
         let new_id = self.workspace.split_pane(
@@ -1278,6 +1281,7 @@ impl AppState {
     /// Appends a fresh session tab to `pane_id` and starts a new session when connected.
     pub fn create_new_session_in_tab(&mut self, pane_id: PaneId) {
         self.focus_pane(pane_id);
+        self.leave_shared_connection();
         let conn_id = self.active_connection_id;
         let tab_id = self.workspace.alloc_tab_id();
         if let Some(group) = self.workspace.pane_mut(pane_id) {
@@ -1860,6 +1864,10 @@ impl AppState {
                         ..
                     } => {
                         let conn = self.connections.iter().find(|c| c.id == *connection_id);
+                        // Its session is the server's, which can be another one the next time.
+                        if conn.is_some_and(|conn| conn.shared.is_some()) {
+                            continue;
+                        }
                         let summary = conn
                             .zip(session_id.as_deref())
                             .and_then(|(c, sid)| c.session_list.find(sid));

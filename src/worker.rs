@@ -26,6 +26,7 @@ use agentpool_core::{
         workspace_mcp::{WorkspaceMcpAction, WorkspaceMcpServer},
     },
     settings::{AppSettings, SpeechSettings},
+    shared_server::{SharedServer, SharedSession},
     speech::{
         SPEECH_CHANNELS, SPEECH_SAMPLE_RATE, encode_wav_pcm16, save_voice_clip_wav,
         transcribe_openai_compatible, voice_clip_temp_dir,
@@ -81,6 +82,8 @@ pub enum UiInboxEvent {
         result: Result<(Vec<ServerResponse>, Option<String>), String>,
     },
     SharedServerSeen(SharedServerView),
+    /// The sessions of the shared server; none if it is gone.
+    SharedSessions(Vec<SharedSession>),
     /// What came of an action, and the server after it.
     SharedServerActed(Result<(), String>, SharedServerView),
     HooksSeen(HooksView),
@@ -371,6 +374,37 @@ impl WorkerRuntime {
 
     pub fn act_on_shared_server(&self, agents: PathBuf, action: SharedServerAction) {
         self.unblock(move || UiInboxEvent::SharedServerActed(act(&agents, action), look(&agents)));
+    }
+
+    /// Follow the sessions of the shared server for the profile file `agents`, whenever there is one.
+    pub fn watch_shared_sessions(&self, agents: PathBuf) {
+        let inbox_tx = self.inbox_tx.clone();
+        let waker = self.waker.clone();
+        let tell = move |sessions| {
+            let told = inbox_tx.send_blocking(UiInboxEvent::SharedSessions(sessions));
+            waker();
+            told.is_ok()
+        };
+        let inbox_tx = self.inbox_tx.clone();
+        let follow = move || {
+            while !inbox_tx.is_closed() {
+                if let Some(server) = SharedServer::find(&agents) {
+                    let mut was_there = false;
+                    let _ = server.follow_sessions(|sessions| {
+                        was_there = true;
+                        tell(sessions)
+                    });
+                    if was_there {
+                        tell(Vec::new());
+                    }
+                }
+                std::thread::sleep(LOOK_AGAIN);
+            }
+        };
+        // It waits for the server most of the time.
+        let _ = std::thread::Builder::new()
+            .name("agentpool-shared-sessions".into())
+            .spawn(follow);
     }
 
     /// Look at the hooks of `file` until `watch` is dropped.

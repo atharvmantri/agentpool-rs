@@ -143,7 +143,7 @@ impl AppState {
 
 /// With real commands of `sh` as hooks and a process as the agent.
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
 
@@ -158,9 +158,9 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(30);
 
     /// The whole app without a window, in a folder of its own.
-    struct App {
-        rt: Runtime<AppState>,
-        folder: PathBuf,
+    pub(in crate::state) struct App {
+        pub rt: Runtime<AppState>,
+        pub folder: PathBuf,
     }
 
     /// `cargo test` builds the examples too, somewhere above the program of the tests.
@@ -181,7 +181,7 @@ mod tests {
 
     impl App {
         /// With a session of the fake agent.
-        fn start(name: &str, hooks: Value) -> Self {
+        pub fn start(name: &str, hooks: Value) -> Self {
             let folder = format!("agentpool-hooks-{name}-{}", std::process::id());
             let folder = std::env::temp_dir().join(folder);
             std::fs::create_dir_all(&folder).unwrap();
@@ -212,7 +212,7 @@ mod tests {
         }
 
         /// The last things in the conversation, as they were said.
-        fn talk(&self) -> Vec<String> {
+        pub fn talk(&self) -> Vec<String> {
             let thread = &self.rt.state.active_session().thread;
             let text = |entry: &ThreadEntry| match entry {
                 ThreadEntry::User(message) => format!("user: {}", message.content),
@@ -248,7 +248,7 @@ mod tests {
             self.rt.frame(1.0 / 60.0);
         }
 
-        fn until(&mut self, what: &str, is_so: impl Fn(&AppState) -> bool) {
+        pub fn until(&mut self, what: &str, is_so: impl Fn(&AppState) -> bool) {
             let start = Instant::now();
             loop {
                 self.frame();
@@ -263,7 +263,7 @@ mod tests {
         }
 
         /// Prompt the agent and wait until its turn is over. Returns what was new.
-        fn prompt(&mut self, text: &str) -> Vec<String> {
+        pub fn prompt(&mut self, text: &str) -> Vec<String> {
             let before = self.talk().len();
             let target = self.rt.state.focused_pane_target();
             self.rt.update(|s, _| {

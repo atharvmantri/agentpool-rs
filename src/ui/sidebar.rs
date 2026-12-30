@@ -78,6 +78,7 @@ fn sidebar_version(s: &AppState, dark: bool) -> u64 {
         c.display_name().hash(&mut h);
     }
     s.sidebar_search.hash(&mut h);
+    super::shared_sessions::version(s).hash(&mut h);
     s.renaming_session_id.hash(&mut h);
     if s.renaming_session_id.is_some() {
         s.rename_input.hash(&mut h);
@@ -190,7 +191,7 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
             .build(k)
             .key("conn-filter-option-all"),
         );
-        for c in &s.connections {
+        for c in s.connections.iter().filter(|c| c.shared.is_none()) {
             let cid = c.id;
             let selected = Some(cid) == s.sidebar_connection_filter_id;
             let label = c.display_name();
@@ -359,9 +360,11 @@ fn render_sidebar_inner(s: &AppState, k: &Kit) -> El {
     }
 
     let query = s.sidebar_search.text.trim();
-    let show_agent_names = s.sidebar_connection_filter_id.is_none() && s.connections.len() > 1;
-    let mut any_visible = false;
-    for conn in &s.connections {
+    let own = || s.connections.iter().filter(|c| c.shared.is_none());
+    let show_agent_names = s.sidebar_connection_filter_id.is_none() && own().count() > 1;
+    let (next_sidebar, mut any_visible) = super::shared_sessions::add(sidebar, s, k);
+    sidebar = next_sidebar;
+    for conn in own() {
         if s.sidebar_connection_filter_id
             .is_some_and(|id| id != conn.id)
         {

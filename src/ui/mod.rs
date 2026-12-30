@@ -9,6 +9,7 @@ pub mod modals;
 pub mod overlays;
 pub mod overview;
 pub mod row_height;
+pub mod shared_sessions;
 pub mod sidebar;
 pub mod sketch;
 pub mod status_bar;
@@ -51,6 +52,10 @@ fn build_toolbar(s: &AppState, k: &Kit) -> Toolbar {
             let base = match agent_version {
                 Some(v) => format!("{agent_name} v{v}"),
                 None => agent_name.clone(),
+            };
+            let base = match conn.shared {
+                Some(_) => format!("{base} on the shared server"),
+                None => base,
             };
             match active_title {
                 Some(t) if !t.trim().is_empty() => format!("{base} — {t}"),
