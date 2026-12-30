@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 #[path = "server/scripts.rs"]
 mod scripts;
+#[path = "server/viewers.rs"]
+mod viewers;
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -1354,8 +1356,13 @@ struct Shared {
 
 impl Shared {
     fn start(folder: &Folder) -> Self {
+        Self::start_with(folder, &[])
+    }
+
+    fn start_with(folder: &Folder, arguments: &[&str]) -> Self {
         let mut process = server(folder)
             .arg("serve")
+            .args(arguments)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -2116,10 +2123,18 @@ fn several_ask_the_user_at_once() {
         let prompts = overview["prompts"].as_array().unwrap();
         prompts.len() == 3 && prompts.iter().all(|p| p["waits_for_answer"] == true)
     });
+    // An agent waits a moment before the client is asked.
+    let start = Instant::now();
+    let state = loop {
+        let state = client.wait(&task);
+        if state["inputRequests"].as_object().unwrap().len() == 3 {
+            break state;
+        }
+        assert!(start.elapsed() < PATIENCE, "{state}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
     // Only one gets a yes.
-    let state = client.wait(&task);
     let questions = state["inputRequests"].as_object().unwrap();
-    assert_eq!(questions.len(), 3, "{state}");
     let answers = questions.iter().map(|(key, question)| {
         let message = question["params"]["message"].as_str().unwrap();
         let is_tiny = message.starts_with("The other (tiny) asks for permission: Run command?");

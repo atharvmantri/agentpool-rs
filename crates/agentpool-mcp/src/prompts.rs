@@ -42,6 +42,8 @@ struct Entry {
     steered: Vec<(DateTime<Local>, String)>,
     start: String,
     cancel: Arc<Notify>,
+    /// Who has cancelled it, if not a client of the tools.
+    cancelled_by: Option<String>,
 }
 
 impl Prompts {
@@ -67,6 +69,7 @@ impl Prompts {
             steered: Vec::new(),
             start: start_of(prompt),
             cancel: Arc::clone(&cancel),
+            cancelled_by: None,
         };
         let mut running = self.lock();
         running.0 += 1;
@@ -122,17 +125,20 @@ impl Prompts {
         entries.collect()
     }
 
-    /// Cancel the one that runs, or else the first that waits. Whether there was one.
-    pub fn cancel(&self, agent: &str, session: &str) -> bool {
-        let running = self.lock();
-        let entries = running.1.values();
+    /// Cancel the one that runs, or else the first that waits. Whether there was one. `by` whom, if it
+    /// was a user who looks at the session.
+    pub fn cancel(&self, agent: &str, session: &str, by: Option<String>) -> bool {
+        let mut running = self.lock();
+        let entries = running.1.values_mut();
         let found = entries
             .filter(|entry| entry.agent == agent && entry.session.as_deref() == Some(session))
             .min_by_key(|entry| entry.queued);
-        if let Some(entry) = found {
-            entry.cancel.notify_one();
-        }
-        found.is_some()
+        let Some(entry) = found else {
+            return false;
+        };
+        entry.cancelled_by = by;
+        entry.cancel.notify_one();
+        true
     }
 }
 
@@ -156,9 +162,10 @@ pub struct Listed<'a, U> {
 }
 
 impl<U> Listed<'_, U> {
-    /// Returns when somebody cancels it.
-    pub async fn cancelled(&self) {
+    /// Returns when somebody cancels it: who, as in [`Prompts::cancel`].
+    pub async fn cancelled(&self) -> Option<String> {
         self.cancel.notified().await;
+        self.prompts.lock().1.get(&self.id)?.cancelled_by.clone()
     }
 
     pub fn session(&self) -> Option<String> {

@@ -260,6 +260,10 @@ case.
   cancelled; the agents stay for the others. `running_prompts` and `cancel_prompt` are about all clients.
 - The agentpool-rs app shows what the shared server is doing, and can start and stop it: **Shared server**
   in its Agents Manager.
+- The app also lists the sessions of the agents in its sidebar. You can open one, watch it live, answer what the
+  agent asks, prompt, steer and cancel. The first answer counts, in the app or in the client. A client that
+  can't ask its user leaves the question to the app if that is open; without it the answer is no, as before.
+  What you add to a turn from there is named after the answer (`the user has added: …`).
 - The agents run with the environment of the shared server, not with that of the client: `PATH`, API keys
   and proxies are those of the shell or program that started it. `--idle` also counts there.
 - A shared server is for one file of agents (`--agents`) and one version. Clients with another file or

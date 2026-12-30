@@ -10,9 +10,10 @@ use std::time::Duration;
 use agentpool_core::hooks::{FILE_NAME, Recent};
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
-    ConfigOptionUi, ConfigSelectOption, HookSetup, PromptCapabilitiesInfo, QuotaMeterStatusUi,
-    QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi,
+    ConfigOptionUi, ConfigSelectOption, Demand, HookSetup, Lobby, PromptCapabilitiesInfo,
+    QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi, Wanted,
 };
+use agentpool_core::shared_server::SharedState;
 use anyhow::{Context as _, Result, anyhow, bail};
 use model_scores::Scores;
 use models_dev::{Catalog, Model};
@@ -23,10 +24,10 @@ use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler, schemars};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 use crate::agent::{
-    Agent, Answer, Asker, Delivery, InUse, Offer, Prompt, Sessions, User, category_name,
+    Agent, Answer, Asker, Delivery, InUse, Offer, Prompt, Sessions, User, Viewed, category_name,
     find_option,
 };
 use crate::answers::{Answers, Schema};
@@ -227,6 +228,8 @@ pub struct Agents {
     sessions: std::sync::Mutex<HashMap<String, Sessions>>,
     /// The last messages, by agent as well.
     recent: std::sync::Mutex<HashMap<String, Recent>>,
+    /// Who looks at the sessions and takes part in them.
+    lobby: Lobby,
     prompts: Prompts,
     scripts: Scripts,
     events: Arc<Events>,
@@ -237,8 +240,10 @@ pub struct Agents {
 impl Agents {
     /// With an `idle` time of 0, agents run until the server ends.
     pub fn start(profiles: PathBuf, idle: Duration) -> Arc<Self> {
+        let (lobby, demands) = Lobby::new();
         let agents = Arc::new(Self {
             profiles,
+            lobby,
             running: Mutex::default(),
             sessions: std::sync::Mutex::default(),
             recent: std::sync::Mutex::default(),
@@ -247,6 +252,12 @@ impl Agents {
             events: Arc::default(),
             answers: Answers::new(),
             models: Models::default(),
+        });
+        let weak = Arc::downgrade(&agents);
+        tokio::spawn(async move {
+            while let (Ok(demand), Some(agents)) = (demands.recv().await, weak.upgrade()) {
+                tokio::spawn(async move { agents.fulfil(demand).await });
+            }
         });
         if !idle.is_zero() {
             tokio::spawn(Self::end_idle(Arc::downgrade(&agents), idle));
@@ -349,13 +360,98 @@ impl Agents {
         };
         let mut hooks = HookSetup::new(&self.profiles, Some(&profile));
         hooks.recent = Some(self.recent(&id));
+        let hub = self.lobby.hub(&id, &profile.name);
         let events = Arc::clone(&self.events);
-        let agent = Arc::new(Agent::start(profile, cwd, sessions, hooks, events).await?);
+        let agent = Agent::start(profile, cwd, sessions, hooks, hub, events).await?;
+        let agent = Arc::new(agent);
         let in_use = InUse::new(&agent);
         if let Some(old) = running.insert(id, agent) {
             old.tell_end("its profile was changed");
         }
         Ok(in_use)
+    }
+
+    pub fn lobby(&self) -> &Lobby {
+        &self.lobby
+    }
+
+    /// Do what somebody wants who looks at a session.
+    async fn fulfil(&self, demand: Demand) {
+        let (agent, session) = (demand.agent.clone(), demand.session.clone());
+        match demand.what.clone() {
+            Wanted::Cancel => {
+                let is_listed = self
+                    .prompts
+                    .cancel(&agent, &session, Some(demand.client.clone()));
+                if !is_listed && let Some(agent) = self.running.lock().await.get(&agent) {
+                    agent.cancel(&session);
+                }
+            }
+            Wanted::SetOption { id, value } => {
+                let cwd = self.folder_of(&agent, &session);
+                let set = async {
+                    let agent = self.running(self.find(&agent)?, &cwd).await?;
+                    agent.configure(&session, cwd.clone(), (id, value)).await
+                };
+                match set.await {
+                    Ok(()) => demand.done(None),
+                    Err(error) => demand.refuse(&format!("{error:#}")),
+                }
+            }
+            Wanted::Prompt(blocks) => self.prompt_viewed(demand, blocks).await,
+        }
+    }
+
+    /// A prompt from somebody who looks at the session. They see there what comes of it.
+    async fn prompt_viewed(&self, demand: Demand, blocks: Vec<Value>) {
+        let profile = match self.find(&demand.agent) {
+            Ok(profile) => profile,
+            Err(error) => return demand.refuse(&format!("{error:#}")),
+        };
+        let text = blocks.iter().filter_map(|block| block["text"].as_str());
+        let (taken, mut has_taken) = mpsc::unbounded_channel();
+        let prompt = Prompt {
+            text: text.collect(),
+            files: Vec::new(),
+            cwd: self.folder_of(&demand.agent, &demand.session),
+            worktree: None,
+            session: Some(demand.session.clone()),
+            delivery: None,
+            options: BTreeMap::new(),
+            meta: None,
+            tool: None,
+            caller: Caller {
+                client: Some(demand.client.clone()),
+                script: None,
+            },
+            viewed: Some(Viewed { blocks, taken }),
+        };
+        let asking = self.ask_one(profile, None, prompt, &Nobody);
+        tokio::pin!(asking);
+        tokio::select! {
+            biased;
+            Some(message) = has_taken.recv() => demand.done(message),
+            (answer, _) = &mut asking => {
+                return match answer {
+                    Ok(answer) if !answer.is_failure() => demand.done(None),
+                    Ok(answer) => demand.refuse(answer.error()),
+                    Err(error) => demand.refuse(&format!("{error:#}")),
+                };
+            }
+            () = demand.withdrawn() => return demand.refuse("The prompt was taken back."),
+        }
+        let _ = asking.await;
+    }
+
+    /// Where `session` works, or its repository while its worktree is not there.
+    fn folder_of(&self, agent: &str, session: &str) -> PathBuf {
+        let worktree = self.worktree(agent, session);
+        let worktree = worktree.filter(|worktree| !worktree.exists());
+        let hub = self.lobby.find(agent);
+        match worktree {
+            Some(worktree) => worktree.repository().to_owned(),
+            None => hub.and_then(|hub| hub.cwd(session)).unwrap_or_default(),
+        }
     }
 
     pub fn events(&self) -> &Events {
@@ -404,7 +500,23 @@ impl Agents {
                 about
             })
             .collect();
-        let mut overview = json!({ "prompts": self.prompts.describe(), "agents": agents });
+        let mut prompts = self.prompts.describe();
+        let sessions = self.lobby.list();
+        for waiting in sessions
+            .iter()
+            .filter(|it| it.state == SharedState::Waiting)
+        {
+            // Also if its own user can't answer, but others can.
+            let of = |prompt: &&mut Value| {
+                prompt["agent"] == waiting.agent
+                    && prompt["session"] == waiting.session
+                    && prompt.get("queued").is_none()
+            };
+            if let Some(prompt) = prompts.iter_mut().find(of) {
+                prompt["waits_for_answer"] = json!(true);
+            }
+        }
+        let mut overview = json!({ "prompts": prompts, "agents": agents });
         let scripts = self.scripts.describe();
         if !scripts.is_empty() {
             overview["scripts"] = json!(scripts);
@@ -427,7 +539,7 @@ impl Agents {
         };
         // Its profile can be gone while it still works.
         let id = find_profile(&self.store(), agent).map_or_else(|_| agent.clone(), |p| p.id);
-        if !self.prompts.cancel(&id, session) {
+        if !self.prompts.cancel(&id, session, None) {
             bail!("No prompt runs in the session `{session}` of `{id}`, see `{RUNNING_PROMPTS}`.");
         }
         Ok(format!("Cancelled the prompt of `{id}` in `{session}`."))
@@ -863,15 +975,19 @@ impl Agents {
         };
         tokio::select! {
             biased;
-            () = user.cancelled() => {
+            by = user.cancelled() => {
                 let session = user.session().unwrap_or_default();
                 let worktree = self.worktree(&id, &session);
                 let worktree = worktree.map_or(String::new(), |worktree| {
                     let folder = worktree.folder().display();
                     format!("\nworktree: {folder} (removed if nothing was changed)")
                 });
+                let how = match by {
+                    Some(client) => format!("by the user, in {client}"),
+                    None => format!("with `{CANCEL_PROMPT}`"),
+                };
                 let error = anyhow!(
-                    "The prompt was cancelled with `{CANCEL_PROMPT}`. Its session `{session}` can \
+                    "The prompt was cancelled {how}. Its session `{session}` can \
                      still be asked.{worktree}"
                 );
                 let trace = Trace {
@@ -928,6 +1044,7 @@ impl Task {
                 None => None,
             },
             caller: self.caller.clone(),
+            viewed: None,
         })
     }
 }
@@ -1377,7 +1494,8 @@ fn without_nulls(mut value: Value) -> Value {
 /// The client's user, and what they can be asked.
 struct Client {
     way: Way,
-    can: ElicitationCapability,
+    /// `None` if the client can't ask anything.
+    can: Option<ElicitationCapability>,
     /// Questions so far.
     asked: AtomicU64,
 }
@@ -1388,26 +1506,17 @@ enum Way {
     Task(TaskContext),
     /// During a normal call: a request to the client (which MCP 2026-07-28 has no more).
     Call(Peer<RoleServer>),
-    /// The client can't ask anyone.
-    Nobody,
 }
 
 impl Client {
-    fn new(context: &RequestContext<RoleServer>, way: Way) -> Self {
-        let capabilities = context.client_capabilities().unwrap_or_default();
-        let (way, can) = match capabilities.elicitation {
-            Some(can) => (way, can),
-            None => (Way::Nobody, ElicitationCapability::default()),
-        };
-        Self {
-            way,
-            can,
-            asked: AtomicU64::new(0),
-        }
+    fn new(can: Option<ElicitationCapability>, way: Way) -> Self {
+        let asked = AtomicU64::new(0);
+        Self { way, can, asked }
     }
 
     fn in_call(context: &RequestContext<RoleServer>) -> Self {
-        Self::new(context, Way::Call(context.peer.clone()))
+        let capabilities = context.client_capabilities().unwrap_or_default();
+        Self::new(capabilities.elicitation, Way::Call(context.peer.clone()))
     }
 
     /// If the client supports tasks.
@@ -1415,22 +1524,20 @@ impl Client {
         context: &RequestContext<RoleServer>,
     ) -> Option<impl FnOnce(&TaskContext) -> Self + use<>> {
         let capabilities = context.client_capabilities().unwrap_or_default();
-        let mut client = Self::new(context, Way::Nobody);
-        capabilities
-            .supports_tasks()
-            .then_some(move |task: &TaskContext| {
-                client.way = Way::Task(task.clone());
-                client
-            })
+        let has_tasks = capabilities.supports_tasks();
+        has_tasks.then_some(move |task: &TaskContext| {
+            Self::new(capabilities.elicitation, Way::Task(task.clone()))
+        })
     }
 }
 
 impl User for Client {
     async fn ask(&self, asker: &Asker, question: &Question) -> Option<Value> {
+        let can = self.can.as_ref()?;
         let can_answer = if question.is_link() {
-            self.can.supports_url()
+            can.supports_url()
         } else {
-            self.can.supports_form()
+            can.supports_form()
         };
         if !can_answer {
             return None;
@@ -1452,7 +1559,6 @@ impl User for Client {
                 let result = peer.create_elicitation(params).await.ok()?;
                 serde_json::to_value(result).ok()
             }
-            Way::Nobody => None,
         }
     }
 
@@ -1461,6 +1567,17 @@ impl User for Client {
             task.set_status_message(message);
         }
     }
+}
+
+/// For the prompts of those who look at a session: they are asked there.
+struct Nobody;
+
+impl User for Nobody {
+    async fn ask(&self, _asker: &Asker, _question: &Question) -> Option<Value> {
+        None
+    }
+
+    fn progress(&self, _message: &str) {}
 }
 
 fn text_result(result: Result<String>) -> CallToolResult {
@@ -1645,6 +1762,9 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
     }
     if let Some(reason) = &answer.stop_reason {
         about.push_str(&format!("\nstopped early: {reason}"));
+    }
+    for added in &answer.added {
+        about.push_str(&format!("\nthe user has added: {added}"));
     }
     if let Some(worktree) = &answer.worktree {
         about.push_str(&format!("\n{worktree}"));

@@ -10,15 +10,15 @@ use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
-    HookSetup, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
-    SessionSetupOptions, Steered, ToolCallBlock, run_acp_worker,
+    HookSetup, Hub, McpServerConfig, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
+    SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
@@ -122,6 +122,23 @@ pub struct Prompt {
     /// Have the answer handed in with this.
     pub tool: Option<Arc<AnswerTool>>,
     pub caller: Caller,
+    /// If it comes from a client that looks at the session.
+    pub viewed: Option<Viewed>,
+}
+
+/// What a prompt from somebody who looks at the session has besides.
+pub struct Viewed {
+    /// Its content, in place of the text and files.
+    pub blocks: Vec<Value>,
+    /// Gets the ID of its message once the agent has it, or `None` if the agent has not told that.
+    pub taken: mpsc::UnboundedSender<Option<String>>,
+}
+
+impl Prompt {
+    fn blocks(&self) -> Vec<Value> {
+        let viewed = self.viewed.as_ref();
+        viewed.map_or(Vec::new(), |viewed| viewed.blocks.clone())
+    }
 }
 
 /// What came of a [`Prompt`].
@@ -139,6 +156,8 @@ pub struct Answer {
     pub worktree: Option<Report>,
     /// It is no answer: the prompt is in the turn that runs.
     pub steered: bool,
+    /// The first words of what the user has added during the turn.
+    pub added: Vec<String>,
 }
 
 impl Answer {
@@ -189,6 +208,9 @@ impl Answer {
         }
         if let Some(reason) = &self.stop_reason {
             fields.insert("stopped_early".into(), json!(reason));
+        }
+        if !self.added.is_empty() {
+            fields.insert("user_added".into(), json!(self.added));
         }
         if let Some(worktree) = &self.worktree {
             fields.insert("worktree".into(), worktree.describe());
@@ -272,6 +294,8 @@ struct State {
     is_there: bool,
     last_used: Instant,
     known: Sessions,
+    /// Who looks at them.
+    hub: Hub,
     /// Sessions that were opened again and may not have their options yet.
     unset: HashSet<String>,
     /// Sessions asked for, by request.
@@ -379,6 +403,10 @@ struct Turn {
     about: Map<String, Value>,
     /// See [`Asker`].
     works: String,
+    /// See [`Viewed`].
+    taken: Option<mpsc::UnboundedSender<Option<String>>>,
+    /// See [`Answer`].
+    added: Vec<String>,
 }
 
 /// Tells the end of a prompt, also if nobody waits for it any more.
@@ -453,6 +481,7 @@ impl Agent {
         cwd: &Path,
         known: Sessions,
         hooks: HookSetup,
+        hub: Hub,
         events: Arc<Events>,
     ) -> Result<Self> {
         let request = AgentRequest::Connect {
@@ -462,6 +491,7 @@ impl Agent {
                 defer_initial_session: true,
                 secret_refs: profile.secret_refs(),
                 hooks: Some(Box::new(hooks)),
+                hub: Some(hub.clone()),
                 ..Default::default()
             },
         };
@@ -483,6 +513,7 @@ impl Agent {
             is_there: false,
             last_used: Instant::now(),
             known,
+            hub,
             unset: HashSet::new(),
             created: HashMap::new(),
             requests: 0,
@@ -744,6 +775,15 @@ impl Agent {
         self.connected().await?;
         let claimed = match (&prompt.session, prompt.delivery) {
             (None, _) => None,
+            (Some(session), _) if prompt.viewed.is_some() => {
+                // As ACP leaves it to the agent: what can't come into the turn waits for its end.
+                if self.can_steer()
+                    && let Ok(Some(answer)) = self.steer(session, &prompt, user).await
+                {
+                    return Ok(answer);
+                }
+                Some(self.queue(session, user).await?)
+            }
             (Some(session), None) => Some(RunningTurn::claim(self, session)?),
             (Some(session), Some(delivery)) => {
                 if delivery == Delivery::Steer
@@ -769,6 +809,53 @@ impl Agent {
         };
         ending.tell(&answer);
         answer
+    }
+
+    fn can_steer(&self) -> bool {
+        self.lock().conn.capabilities.steering.is_some()
+    }
+
+    /// Set an option of `session` for somebody who looks at it, whether it is open or not.
+    pub async fn configure(
+        self: &Arc<Self>,
+        session: &str,
+        cwd: PathBuf,
+        option: (String, Value),
+    ) -> Result<()> {
+        self.connected().await?;
+        let (key, value) = option.clone();
+        let Ok(claimed) = RunningTurn::claim(self, session) else {
+            // The agent decides what that means for the turn.
+            return self.set_option(session, &key, &value).await;
+        };
+        let prompt = Prompt {
+            text: String::new(),
+            files: Vec::new(),
+            cwd,
+            worktree: None,
+            session: Some(session.to_owned()),
+            delivery: None,
+            options: BTreeMap::from([option]),
+            meta: None,
+            tool: None,
+            caller: Caller::default(),
+            viewed: None,
+        };
+        let entering = tokio::spawn(InUse::new(self).enter(Some(claimed), prompt));
+        let (running, prompt) = entering.await??;
+        let done = match self.set_again(session, &prompt.options).await {
+            Ok(()) => self.set_option(session, &key, &value).await,
+            error => error,
+        };
+        tokio::spawn(running.leave()).await?;
+        done
+    }
+
+    /// Cancel what `session` does although nobody has asked for it here.
+    pub fn cancel(&self, session: &str) {
+        self.lock().conn.send(AgentRequest::Cancel {
+            session_id: Some(session.to_owned()),
+        });
     }
 
     /// Wait until all prompts before this one are done in `session`.
@@ -815,7 +902,7 @@ impl Agent {
             let id = state.next_request();
             let (text, files) = (prompt.text.clone(), prompt.files.clone());
             state.steers.insert(id, Steer::new(session));
-            state.conn.steer(session, id, text, files);
+            state.conn.steer(session, id, text, files, prompt.blocks());
             Some(Ok(Some((Waiting { agent: self, id }, turn))))
         });
         let Some((waiting, turn)) = sent.await?? else {
@@ -843,6 +930,12 @@ impl Agent {
             }
             Err(error) => bail!("{}: {error}", self.profile.name),
         }
+        if let Some(viewed) = &prompt.viewed {
+            let _ = viewed.taken.send(None);
+            if let Some(turn) = self.lock().turns.get_mut(session) {
+                turn.added.push(start_of(&prompt.text));
+            }
+        }
         user.steered(session);
         Ok(Some(Answer {
             agent: self.profile.id.clone(),
@@ -856,6 +949,7 @@ impl Agent {
             failed: false,
             worktree: None,
             steered: true,
+            added: Vec::new(),
         }))
     }
 
@@ -1011,15 +1105,18 @@ impl Agent {
             self.set_option(session, key, value).await?;
         }
         let Some(tool) = prompt.tool else {
-            return self.turn(session, prompt.text, prompt.files, user).await;
+            let Prompt { text, files, .. } = prompt;
+            return self.turn(session, text, files, prompt.viewed, user).await;
         };
         let waiting = tool.wait();
         let text = format!("{}\n\n{}", prompt.text, answers::REQUEST);
-        let mut answer = self.turn(session, text, prompt.files, user).await?;
+        let mut answer = self.turn(session, text, prompt.files, None, user).await?;
         if !waiting.is_answered() && !answer.failed && answer.stop_reason.is_none() {
             let text = std::mem::take(&mut answer.text);
             let reminder = answers::REMINDER.to_owned();
-            answer = self.turn(session, reminder, Vec::new(), user).await?;
+            let added = std::mem::take(&mut answer.added);
+            answer = self.turn(session, reminder, Vec::new(), None, user).await?;
+            answer.added.splice(..0, added);
             answer.text = format!("{text}\n\n{}", answer.text).trim().to_owned();
         }
         match waiting.end() {
@@ -1046,8 +1143,10 @@ impl Agent {
         session: &str,
         text: String,
         files: Vec<PathBuf>,
+        viewed: Option<Viewed>,
         user: &impl User,
     ) -> Result<Answer> {
+        let (blocks, taken) = viewed.map(|it| (it.blocks, it.taken)).unzip();
         let before = {
             let mut state = self.lock();
             let before = state.thread(session).map_or(0, |t| t.entries().len());
@@ -1059,12 +1158,17 @@ impl Agent {
                     sent: true,
                     about: std::mem::take(&mut turn.about),
                     works: std::mem::take(&mut turn.works),
+                    taken,
                     ..Turn::default()
                 };
             }
-            state
-                .conn
-                .prompt(Some(session.to_owned()), text, files, Vec::new());
+            match blocks {
+                Some(blocks) => state.conn.prompt_blocks(session, &text, blocks),
+                None => {
+                    let session = Some(session.to_owned());
+                    state.conn.prompt(session, text, files, Vec::new());
+                }
+            }
             before
         };
         self.follow(session, before, user).await
@@ -1073,6 +1177,7 @@ impl Agent {
     /// The end of the turn that runs in `session`, whose entries begin at `before`.
     async fn follow(&self, session: &str, before: usize, user: &impl User) -> Result<Answer> {
         let mut doing = String::new();
+        let added;
         let end = loop {
             let step = self
                 .until(|state| {
@@ -1127,7 +1232,9 @@ impl Agent {
             }
         };
         let (text, _, error) = {
-            let state = self.lock();
+            let mut state = self.lock();
+            let turn = state.turns.get_mut(session);
+            added = turn.map(|turn| std::mem::take(&mut turn.added));
             let entries = state.thread(session).map_or(&[][..], |t| t.entries());
             extract_turn_outcome(entries, before, None)
         };
@@ -1152,6 +1259,7 @@ impl Agent {
             failed,
             worktree: None,
             steered: false,
+            added: added.unwrap_or_default(),
         })
     }
 
@@ -1376,8 +1484,12 @@ impl Agent {
             withdrawn = withdrawn => return withdrawn,
             result = user.ask(&asker, question) => result,
         };
-        let reply = result.map_or_else(|| question.refusal(), |result| question.reply(&result));
-        self.lock().reply(session, question.id(), reply);
+        let mut state = self.lock();
+        match result {
+            Some(result) => state.reply(session, question.id(), question.reply(&result)),
+            // It stays with those who look at the session, or is refused if nobody does.
+            None => state.leave_open(session, question.id()),
+        }
         Ok(())
     }
 }
@@ -1682,6 +1794,14 @@ impl State {
         self.respond(question, reply);
     }
 
+    /// Leave a question to others: nobody can be asked here.
+    fn leave_open(&mut self, session: &str, question: u64) {
+        if let Some(turn) = self.turns.get_mut(session) {
+            turn.questions.retain(|open| open.id() != question);
+        }
+        self.conn.cannot_answer(question);
+    }
+
     fn respond(&mut self, id: u64, reply: Reply) {
         match reply {
             Reply::Permission(decision) => self.conn.respond_permission(id, decision),
@@ -1701,6 +1821,12 @@ impl State {
         let works = format!("In {}, for: {}", cwd.display(), start_of(&prompt.text));
         drop(known);
         let Caller { client, script } = &prompt.caller;
+        let start = Start {
+            client: client.clone(),
+            script: script.clone(),
+            title: start_of(&prompt.text),
+        };
+        self.hub.started(session, start);
         for (name, value) in [("client", client), ("script", script)] {
             if let Some(value) = value {
                 about.insert(name.into(), json!(value));
@@ -1869,7 +1995,7 @@ impl State {
             });
         }
         if let Some(question) = unasked {
-            self.respond(question.id(), question.refusal());
+            self.conn.cannot_answer(question.id());
         }
         if let Some(reason) = over {
             let why = self.why_over(reason);
@@ -1947,6 +2073,12 @@ impl State {
                     turn.follow(event);
                 }
                 match event {
+                    AgentEvent::PromptAccepted { message_id }
+                        if let Some(turn) = self.turns.get_mut(session)
+                            && let Some(taken) = turn.taken.take() =>
+                    {
+                        let _ = taken.send(Some(message_id.clone()));
+                    }
                     AgentEvent::Error(error) => {
                         self.errors.insert(session.to_owned(), error.clone());
                     }

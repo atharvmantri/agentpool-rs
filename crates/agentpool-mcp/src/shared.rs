@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agentpool_core::shared_server::{Hello, MAX_HELLO, SharedServer};
+use agentpool_core::services::agent::{Channel, TransportFrame};
+use agentpool_core::shared_server::{Hello, MAX_HELLO, SharedServer, Wants};
 use anyhow::{Context as _, Result, bail};
+use futures_util::StreamExt as _;
 use rmcp::ServiceExt as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
@@ -23,6 +25,8 @@ use crate::server::{Agents, Server};
 const HELLO_LIMIT: Duration = Duration::from_secs(5);
 /// How long a server may take to let go of a client that has ended, or to end itself.
 const LEAVE_LIMIT: Duration = Duration::from_secs(10);
+/// A client that takes nothing for so long is not there any more.
+const WRITE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Serve the agents of `profiles` to all clients that come, until Ctrl-C, SIGTERM or a client that
 /// says stop.
@@ -131,6 +135,28 @@ async fn serve_client(
     if hello.version != me.version {
         return Ok(());
     }
+    let acp = match hello.wants {
+        Wants::Tools => None,
+        Wants::Sessions => Some(None),
+        Wants::Agent(agent) => match agents.lobby().find(&agent) {
+            Some(hub) => Some(Some(hub)),
+            None => return Ok(()),
+        },
+    };
+    if let Some(hub) = acp {
+        let (ours, theirs) = Channel::duplex();
+        let served = async {
+            match hub {
+                Some(hub) => hub.serve(theirs).await,
+                None => agents.lobby().serve(theirs).await,
+            }
+        };
+        return tokio::select! {
+            () = served => Ok(()),
+            carried = carry_lines(read, write, ours) => carried,
+            _ = ending.wait_for(|ending| *ending) => Ok(()),
+        };
+    }
     let server = Server::new(agents, hello.cwd);
     let served = async {
         server.clone().serve((read, write)).await?.waiting().await?;
@@ -142,6 +168,36 @@ async fn serve_client(
     };
     server.leave();
     served
+}
+
+/// Carry ACP between a connection and `channel` until one of them is closed.
+async fn carry_lines(
+    read: impl tokio::io::AsyncBufRead + Unpin,
+    mut write: impl tokio::io::AsyncWrite + Unpin,
+    mut channel: Channel,
+) -> Result<()> {
+    let reading = async {
+        let mut lines = read.lines();
+        while let Some(line) = lines.next_line().await? {
+            if let Ok(message) = serde_json::from_str(&line) {
+                channel.tx.unbounded_send(TransportFrame::Single(message))?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let writing = async {
+        while let Some(frame) = channel.rx.next().await {
+            if let TransportFrame::Single(message) = frame {
+                let line = serde_json::to_string(&message)? + "\n";
+                tokio::time::timeout(WRITE_LIMIT, write.write_all(line.as_bytes())).await??;
+            }
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        read = reading => read,
+        written = writing => written,
+    }
 }
 
 /// The client's first line, if it may come in.
