@@ -59,7 +59,7 @@ There are no files, network or processes: agents have those.
 | `text` | the answer |
 | `value` | with a `schema`: the data |
 | `worktree` | with `worktree`: its `folder`, and the `commits` and `diff` in it, or `removed` if nothing was changed |
-| `media` | pictures and sound in the answer, a list of `{type, bytes, file}`. The [files](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pictures-and-sound) stay for a week; `files` of another `ask` takes them |
+| `media` | pictures and sound in the answer, a list of `{type, bytes, file}`, and then the last 10 that tools have returned, with the title of the call as `from`. `media_left_out` is how many more there were. The [files](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#pictures-and-sound) stay for a week; `files` of another `ask` takes them |
 | `usage` | what the agent tells of it: `context` and `context_size` of the session in tokens, `tokens` used by this prompt, `session_cost` and its `currency`. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#what-a-prompt-has-used) |
 | `picked` | with a `pick`: who was picked and why |
 | `stopped_early` | why, if the agent has stopped before it was done |

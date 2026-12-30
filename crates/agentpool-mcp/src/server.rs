@@ -1816,6 +1816,12 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
     if !used.is_empty() {
         about.push_str(&format!("\nused: {used}"));
     }
+    if answer.media_left_out > 0 {
+        about.push_str(&format!(
+            "\nmedia left out: {} that tools have returned earlier",
+            answer.media_left_out
+        ));
+    }
     for added in &answer.added {
         about.push_str(&format!("\nthe user has added: {added}"));
     }
@@ -1908,7 +1914,8 @@ impl ServerHandler for Server {
              it chosen with `pick`, which needs no `agent_info` first. Runs in the background \
              if the client supports tasks. Pictures and sound in the answer come after its text, \
              up to 3.5 MB each and 8 MB in all; each is also in a file, kept for a week, whose path \
-             the answer has. Where the agent tells it, the answer also says how full the context of \
+             the answer has. Of those that tools have returned (screenshots, generated pictures) it only \
+             names the files, of the last 10. Where the agent tells it, the answer also says how full the context of \
              the session is and what was used. The agent can change files in `cwd` as far as its \
              mode allows; what it needs permission for goes to the user.",
             with_agents::<AskAgent>(&on),

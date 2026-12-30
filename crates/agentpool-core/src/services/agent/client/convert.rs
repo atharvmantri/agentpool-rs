@@ -579,6 +579,7 @@ pub(super) fn handle_session_update(
                     block,
                 });
             }
+            emit_tool_call_media(chunk.tool_call_id.to_string(), vec![chunk.content], emit);
         }
         SessionUpdate::TerminalUpdate(upd) => {
             let command = match upd.command {
@@ -1094,7 +1095,58 @@ fn format_json_value(val: serde_json::Value) -> Option<String> {
     serde_json::to_string_pretty(&val).ok()
 }
 
+fn emit_tool_call_media(
+    id: String,
+    content: Vec<ToolCallContent>,
+    emit: &mut impl FnMut(AgentEvent),
+) {
+    let data = content.into_iter().filter_map(|item| match item {
+        ToolCallContent::Content(content) => match content.content {
+            ContentBlock::Image(image) => Some(image.data),
+            ContentBlock::Audio(audio) => Some(audio.data),
+            _ => None,
+        },
+        _ => None,
+    });
+    let data: Vec<String> = data.collect();
+    if !data.is_empty() {
+        emit(AgentEvent::ToolCallMedia { id, data });
+    }
+}
+
+/// Agents repeat an image of the content in the raw output, which a thread keeps: only name it there.
+fn without_media(raw: &mut serde_json::Value, content: &[ToolCallContent]) {
+    match raw {
+        serde_json::Value::String(text) => {
+            let same = content.iter().find_map(|item| match item {
+                ToolCallContent::Content(content) => match &content.content {
+                    ContentBlock::Image(image) if image.data == *text => {
+                        content_block_to_markdown(&content.content)
+                    }
+                    ContentBlock::Audio(audio) if audio.data == *text => {
+                        content_block_to_markdown(&content.content)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(name) = same.filter(|_| !text.is_empty()) {
+                *text = name;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|v| without_media(v, content));
+        }
+        serde_json::Value::Object(fields) => {
+            fields.values_mut().for_each(|v| without_media(v, content));
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(AgentEvent)) {
+    let id = tc.tool_call_id.to_string();
+    let mut content = Vec::new();
     let title = match tc.title {
         MaybeUndefined::Value(t) => FieldPatch::Set(t),
         MaybeUndefined::Null => FieldPatch::Clear,
@@ -1117,6 +1169,7 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
     let blocks = match tc.content {
         MaybeUndefined::Value(items) => {
             let converted = convert_tool_call_content(&items);
+            content = items;
             if converted.is_empty() {
                 FieldPatch::Clear
             } else {
@@ -1147,10 +1200,13 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
         MaybeUndefined::Undefined => FieldPatch::Unchanged,
     };
     let raw_output = match tc.raw_output {
-        MaybeUndefined::Value(v) => match format_json_value(v) {
-            Some(s) => FieldPatch::Set(s),
-            None => FieldPatch::Clear,
-        },
+        MaybeUndefined::Value(mut v) => {
+            without_media(&mut v, &content);
+            match format_json_value(v) {
+                Some(s) => FieldPatch::Set(s),
+                None => FieldPatch::Clear,
+            }
+        }
         MaybeUndefined::Null => FieldPatch::Clear,
         MaybeUndefined::Undefined => FieldPatch::Unchanged,
     };
@@ -1161,7 +1217,7 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
     };
 
     emit(AgentEvent::ToolCallUpdate {
-        id: tc.tool_call_id.to_string(),
+        id: id.clone(),
         title,
         name,
         kind,
@@ -1172,6 +1228,7 @@ pub(super) fn emit_tool_call_update(tc: ToolCallUpdate, emit: &mut impl FnMut(Ag
         raw_output,
         cancellable,
     });
+    emit_tool_call_media(id, content, emit);
 }
 
 /// What a `session/request_permission` subject contributes to the prompt.

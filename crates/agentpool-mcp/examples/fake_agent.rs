@@ -13,6 +13,7 @@
 //!
 //! `media` says the words after it, of which `png`, `wav`, `svg` and `junk` are pictures and sound with a
 //! wrong type, `png:4000000` one of so many bytes. What is in a second line is handed in with the next prompt.
+//! `shots 12` has a tool return so many pictures, reads another one, has a subagent make one, and shows the last.
 //!
 //! `use` tells what two calls of a model have used, and at the end the cost; `use and hang` only the first one.
 //!
@@ -74,6 +75,27 @@ fn say(session: &str, prompt: usize, text: &str) {
             "content": { "type": "text", "text": text },
         }),
     );
+}
+
+/// A tool call that returns a picture of so many bytes, told twice as real agents do.
+fn shoot(session: &str, call: &str, kind: &str, size: usize) {
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(size, 0);
+    let data = BASE64.encode(bytes);
+    let content = json!([{
+        "type": "content",
+        "content": { "type": "image", "mimeType": "image/png", "data": data },
+    }]);
+    for _ in 0..2 {
+        update(
+            session,
+            json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": call, "kind": kind,
+                "title": format!("Shot\n../../{call}"), "status": "completed", "content": content,
+                "rawOutput": { "result": data },
+            }),
+        );
+    }
 }
 
 /// One of the words after `media`.
@@ -560,6 +582,20 @@ fn main() {
                             say_word(&session, prompt, word);
                         }
                         open.later = later.map(|later| format!("answer\n{later}"));
+                        idle(&session, "end_turn");
+                    }
+                    _ if text.starts_with("shots ") => {
+                        let count: usize = text[6..].parse().unwrap();
+                        for number in 1..=count {
+                            shoot(&session, &format!("{number}"), "other", 100 + number);
+                        }
+                        shoot(&session, "read", "read", 50);
+                        update(
+                            &session,
+                            json!({ "sessionUpdate": "subagent_update", "sessionId": "child" }),
+                        );
+                        shoot("child", "sub", "other", 60);
+                        say_word(&session, prompt, &format!("png:{}", 100 + count));
                         idle(&session, "end_turn");
                     }
                     _ if text.starts_with("answer later\n") => {

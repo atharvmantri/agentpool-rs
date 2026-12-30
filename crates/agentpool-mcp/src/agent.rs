@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, watch};
 use crate::answers::{self, AnswerTool, is_the_tool};
 use crate::antigravity;
 use crate::events::{self, Events};
-use crate::media::{self, Medium};
+use crate::media::{self, Medium, OfTools};
 use crate::prompts::{Caller, start_of};
 use crate::questions::{Question, Reply};
 use crate::worktree::{Fresh, Origin, Report, Worktree};
@@ -226,8 +226,10 @@ pub struct Answer {
     pub text: String,
     /// What was handed in with the prompt's tool.
     pub data: Option<Value>,
-    /// The pictures and sound in what it has said.
+    /// The pictures and sound in what it has said, and then those its tools have returned.
     pub media: Vec<Medium>,
+    /// So many more its tools have returned before.
+    pub media_left_out: usize,
     pub usage: Usage,
     /// Why the turn ended, unless it simply was done.
     pub stop_reason: Option<String>,
@@ -296,6 +298,9 @@ impl Answer {
                 "media".into(),
                 self.media.iter().map(Medium::describe).collect(),
             );
+        }
+        if self.media_left_out > 0 {
+            fields.insert("media_left_out".into(), json!(self.media_left_out));
         }
         if let Some(usage) = self.usage.describe() {
             fields.insert("usage".into(), usage);
@@ -491,6 +496,7 @@ struct Turn {
     about: Map<String, Value>,
     /// See [`Asker`].
     works: String,
+    of_tools: OfTools,
     /// See [`Viewed`].
     taken: Option<mpsc::UnboundedSender<Option<String>>>,
     /// See [`Answer`].
@@ -893,7 +899,13 @@ impl Agent {
         let (running, prompt) = entering.await??;
         user.session(&running.session);
         let ending = self.lock().begin(&running.session, &prompt);
-        let answer = self.run(&running.session, prompt, user).await;
+        let mut answer = self.run(&running.session, prompt, user).await;
+        if let Ok(answer) = &mut answer {
+            let of_tools = self.lock().take_media(&running.session);
+            let (media, left_out) = of_tools.save(&answer.media).await;
+            answer.media.extend(media);
+            answer.media_left_out = left_out;
+        }
         let worktree = tokio::spawn(running.leave()).await.ok().flatten();
         let answer = match (answer, worktree) {
             (Ok(answer), worktree) => Ok(Answer { worktree, ..answer }),
@@ -1045,6 +1057,7 @@ impl Agent {
                     .into(),
             data: None,
             media: Vec::new(),
+            media_left_out: 0,
             usage: Usage::default(),
             stop_reason: None,
             failed: false,
@@ -1264,6 +1277,8 @@ impl Agent {
                     sent: true,
                     about: std::mem::take(&mut turn.about),
                     works: std::mem::take(&mut turn.works),
+                    // This may be the second turn for the prompt.
+                    of_tools: std::mem::take(&mut turn.of_tools),
                     taken,
                     ..Turn::default()
                 };
@@ -1360,6 +1375,7 @@ impl Agent {
             session: session.to_owned(),
             data: None,
             media,
+            media_left_out: 0,
             usage,
             text: match rejected.or(error) {
                 Some(error) if failed && text.is_empty() => error,
@@ -1840,6 +1856,28 @@ impl State {
         self.conn.sessions.get(session)
     }
 
+    /// Note the images and audio that a tool call of the turn in `session` has returned. Of a file
+    /// that was only read, the caller can have the file.
+    fn add_media(&mut self, session: &str, call: &str, data: &[String]) {
+        let call = self
+            .thread(session)
+            .and_then(|thread| thread.tool_call(call));
+        let call = call.filter(|call| call.kind.as_deref() != Some("read"));
+        let title = call.map(|call| call.title.clone());
+        // What comes outside a turn is history.
+        let turn = self.turns.get_mut(session).filter(|turn| turn.sent);
+        if let (Some(title), Some(turn)) = (title, turn) {
+            turn.of_tools.add(&title, data);
+        }
+    }
+
+    fn take_media(&mut self, session: &str) -> OfTools {
+        let turn = self.turns.get_mut(session);
+        turn.map_or(OfTools::default(), |turn| {
+            std::mem::take(&mut turn.of_tools)
+        })
+    }
+
     fn usage(&self, session: &str) -> Usage {
         let has_begun = self.turns.get(session).is_some_and(|turn| turn.sent);
         let thread = self.thread(session);
@@ -2091,6 +2129,9 @@ impl State {
                     AgentEvent::SubagentEvent { .. } | AgentEvent::SubagentUpdated { .. }
                 ) {
                     self.with_subagents.insert(session_id.clone());
+                }
+                if let AgentEvent::ToolCallMedia { id, data } = &**event {
+                    self.add_media(session_id, id, data);
                 }
                 unasked = self.note(session_id, event);
             }

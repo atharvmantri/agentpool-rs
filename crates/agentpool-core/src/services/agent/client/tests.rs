@@ -445,6 +445,44 @@ fn test_whole_agent_message_keeps_the_order_of_text_and_images() {
 }
 
 #[test]
+fn an_image_of_a_tool_call_comes_beside_it_and_is_only_named_in_it() {
+    use serde_json::json;
+
+    use crate::services::agent::ToolCallBlock;
+    use crate::thread::AcpThread;
+
+    let image = json!({ "type": "image", "data": "AAAA", "mimeType": "image/png" });
+    let content = json!({ "type": "content", "content": image });
+    let whole = json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "c", "content": [content],
+        "rawOutput": { "result": "AAAA", "path": "/a.png" },
+    });
+    let chunk = json!({
+        "sessionUpdate": "tool_call_content_chunk", "toolCallId": "c", "content": content,
+    });
+    let mut thread = AcpThread::new();
+    let mut found = Vec::new();
+    for update in [whole, chunk] {
+        let update: SessionUpdate = serde_json::from_value(update).unwrap();
+        handle_session_update("s", update, &mut |event| {
+            thread.apply_event(&event);
+            if let AgentEvent::ToolCallMedia { id, data } = event {
+                found.push((id, data));
+            }
+        });
+    }
+    let expected = ("c".to_owned(), vec!["AAAA".to_owned()]);
+    assert_eq!(found, [expected.clone(), expected]);
+    let call = thread.tool_call("c").unwrap();
+    let ToolCallBlock::Text(text) = &call.blocks[0] else {
+        panic!("{call:?}");
+    };
+    assert!(text.starts_with("[image: image/png]"), "{text}");
+    let raw = call.raw_output.as_deref().unwrap();
+    assert!(!raw.contains("AAAA") && raw.contains("/a.png"), "{raw}");
+}
+
+#[test]
 fn token_usage_and_the_cumulative_total_are_converted() {
     use agent_client_protocol::v2::schema::{CumulativeUsage, TokenUsage, Usage, UsageUpdate};
 

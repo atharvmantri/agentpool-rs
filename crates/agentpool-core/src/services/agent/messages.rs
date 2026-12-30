@@ -560,6 +560,9 @@ pub enum AgentEvent {
     },
     /// Streamed tool call content chunk (`tool_call_content_chunk`).
     ToolCallContentChunk { id: String, block: ToolCallBlock },
+    /// The images and audio (base64) in the content that the tool call has just got. Its blocks only
+    /// name their type, and no thread keeps the data: it is for those who want it now.
+    ToolCallMedia { id: String, data: Vec<String> },
     /// Agent-owned terminal state upsert (`terminal_update`).
     TerminalUpdated {
         terminal_id: String,

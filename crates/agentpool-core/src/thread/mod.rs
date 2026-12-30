@@ -1651,7 +1651,9 @@ impl AcpThread {
                     ThreadChange::StateOnly
                 }
             }
-            AgentEvent::McpMessageHandled { .. } | AgentEvent::AgentStderr(_) => ThreadChange::None,
+            AgentEvent::McpMessageHandled { .. }
+            | AgentEvent::AgentStderr(_)
+            | AgentEvent::ToolCallMedia { .. } => ThreadChange::None,
             AgentEvent::Notice(msg) => {
                 let ix = self.entries.len();
                 self.entries

@@ -44,6 +44,7 @@ pub fn is_transcript_content_event(event: &AgentEvent) -> bool {
         | AgentEvent::AgentThoughtPatch { .. }
         | AgentEvent::ToolCallUpdate { .. }
         | AgentEvent::ToolCallContentChunk { .. }
+        | AgentEvent::ToolCallMedia { .. }
         | AgentEvent::TerminalUpdated { .. }
         | AgentEvent::TerminalOutputChunk { .. }
         | AgentEvent::CompactionUpdate { .. }
@@ -382,6 +383,9 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
             "tool_call_content_chunk",
             id.clone(),
         ),
+        AgentEvent::ToolCallMedia { id, .. } => {
+            (DebugDirection::Incoming, "tool_call_media", id.clone())
+        }
         AgentEvent::TerminalUpdated { terminal_id, .. } => (
             DebugDirection::Incoming,
             "terminal_update",
@@ -559,6 +563,7 @@ pub fn summarize_subagent_event(event: &AgentEvent) -> &'static str {
         AgentEvent::AgentThoughtPatch { .. } => "agent_thought",
         AgentEvent::ToolCallUpdate { .. } => "tool_call_update",
         AgentEvent::ToolCallContentChunk { .. } => "tool_call_content_chunk",
+        AgentEvent::ToolCallMedia { .. } => "tool_call_media",
         AgentEvent::TerminalUpdated { .. } => "terminal_update",
         AgentEvent::TerminalOutputChunk { .. } => "terminal_output_chunk",
         AgentEvent::SessionState(_) => "state_update",

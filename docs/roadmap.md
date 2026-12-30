@@ -116,9 +116,10 @@ What is agreed or waits for something, for `agentpool-mcp`. Next first.
 
 - [x] **Pictures and sound in an answer** *(2026-12-30)*. They come as MCP content after the text, up to 3.5 MB each and 8 MB in all, and
   each is a file for a week, which is all that `run_script` gets (`media.rs`).
-- [ ] **Pictures that tools return** *(proposal)*. On 2026-12-30 neither Codex nor Claude Code nor Antigravity put a picture into its answer.
-  Codex sends a generated one as content of the tool call (kind `other`, with the path of its own file as `uri`), Claude Code any image
-  file it reads (kind `read`), Antigravity nothing. The core makes `[image: image/png]` of both. So: take those of calls that aren't a `read`.
+- [x] **Pictures that tools return** *(2026-12-30)*. The last 10 of a prompt are files too, but only named, never content. That is what comes from
+  real agents: on that day none of Codex, Claude Code and Antigravity put a picture into its answer. Codex sends a generated one as content
+  of the tool call. Those of kind `read` don't count (Claude Code sends each image it looks at). The core passes the data on as an event
+  (`ToolCallMedia`); no thread keeps it, and the app shows `[image: image/png]` as before.
 - [x] **What a running prompt has used** *(2026-12-30)*. `running_prompts`, `ask_agent` and scripts tell the context of the session, the
   tokens of the prompt and the cost of the session, as far as the agent does. `agent_info` keeps what belongs to the account: the quota.
   The tokens of a whole session are left out: only Claude Code tells them, and what the core counts begins anew when a session is opened again.

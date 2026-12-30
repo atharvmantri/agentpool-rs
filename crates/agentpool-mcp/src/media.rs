@@ -1,5 +1,9 @@
-//! Pictures and sound of an answer: each is kept in a file, and small ones also go to the client itself.
+//! Pictures and sound of an answer and of the tools before it: each is kept in a file. Small ones of the
+//! answer also go to the client itself, while those of tools are only named: an agent can look at
+//! dozens of screenshots.
 
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,11 +18,15 @@ use chrono::Local;
 use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 
+use crate::prompts::start_of;
+
 /// So many bytes of one go to the client: as base64 it is a third more, and Anthropic's API takes 5 MB.
 const MAX_ONE: usize = 3_500_000;
 /// And so many of all in a result, as some APIs take 20 MB for a whole conversation, and the result
 /// of a task stays in memory for a day.
 pub const MAX_ALL: usize = 8_000_000;
+/// So many are kept of what the tools have returned for a prompt, the last ones.
+const OF_TOOLS: usize = 10;
 /// The files are removed after this time.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -27,6 +35,55 @@ const KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub struct Medium {
     bytes: Arc<[u8]>,
     file: Result<PathBuf, String>,
+    /// The title of the tool call that has returned it. Without, the agent has said it.
+    from: Option<String>,
+}
+
+/// The bytes, and what a [`Medium`] is `from`.
+type Unsaved = (Arc<[u8]>, Option<String>);
+
+/// What the tools have returned for a prompt so far, the newest last.
+#[derive(Default)]
+pub struct OfTools {
+    media: VecDeque<(Arc<[u8]>, String)>,
+    /// The hashes of all, also of those that are gone.
+    seen: HashSet<u64>,
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl OfTools {
+    /// Add what a tool call has returned as base64, if it is not there yet.
+    pub fn add(&mut self, title: &str, data: &[String]) {
+        for data in data {
+            let Some(bytes) = BASE64.decode(data).ok().filter(|b| !b.is_empty()) else {
+                continue;
+            };
+            if self.seen.insert(hash(&bytes)) {
+                let title = start_of(&title.replace(char::is_control, " "));
+                self.media.push_back((bytes.into(), title));
+                if self.media.len() > OF_TOOLS {
+                    self.media.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Those that the agent does not show in its `answer`, in files, and how many more there were.
+    pub async fn save(mut self, answer: &[Medium]) -> (Vec<Medium>, usize) {
+        for shown in answer {
+            self.seen.remove(&hash(&shown.bytes));
+            self.media.retain(|(bytes, _)| *bytes != shown.bytes);
+        }
+        let left_out = self.seen.len() - self.media.len();
+        let media = self.media.into_iter();
+        let media = media.map(|(bytes, title)| (bytes, Some(title))).collect();
+        (save(media).await, left_out)
+    }
 }
 
 /// The type and the extension that `bytes` have. What an agent says of them can be wrong, and a
@@ -57,9 +114,10 @@ impl Medium {
         kind(&self.bytes).unwrap_or(("application/octet-stream", "bin"))
     }
 
-    /// For the client itself, if it can be shown there.
+    /// For the client itself, if the agent has said it and it can be shown there.
     fn content(&self) -> Option<ContentBlock> {
-        let (mime, _) = kind(&self.bytes).filter(|_| self.bytes.len() <= MAX_ONE)?;
+        let is_small = self.bytes.len() <= MAX_ONE;
+        let (mime, _) = kind(&self.bytes).filter(|_| is_small && self.from.is_none())?;
         let data = || BASE64.encode(&self.bytes);
         if mime.starts_with("audio/") {
             Some(ContentBlock::audio(data(), mime))
@@ -76,12 +134,15 @@ impl Medium {
             Ok(file) => about["file"] = json!(file),
             Err(error) => about["error"] = json!(error),
         }
+        if let Some(from) = &self.from {
+            about["from"] = json!(from);
+        }
         about
     }
 }
 
 /// What the agent has said in `entries` besides text, in that order.
-pub fn of(entries: &[ThreadEntry]) -> Vec<Arc<[u8]>> {
+pub fn of(entries: &[ThreadEntry]) -> Vec<Unsaved> {
     let messages = entries.iter().filter_map(|entry| match entry {
         ThreadEntry::Assistant(message) => Some(&message.chunks),
         _ => None,
@@ -89,7 +150,7 @@ pub fn of(entries: &[ThreadEntry]) -> Vec<Arc<[u8]>> {
     let media = messages.flatten().filter_map(|chunk| match chunk {
         AssistantChunk::Image { decoded_bytes, .. }
         | AssistantChunk::Audio { decoded_bytes, .. } => {
-            Some(decoded_bytes.clone().unwrap_or_default())
+            Some((decoded_bytes.clone().unwrap_or_default(), None))
         }
         _ => None,
     });
@@ -97,15 +158,16 @@ pub fn of(entries: &[ThreadEntry]) -> Vec<Arc<[u8]>> {
 }
 
 /// Write each to a file, for as long as they are [`KEPT`].
-pub async fn save(media: Vec<Arc<[u8]>>) -> Vec<Medium> {
+pub async fn save(media: Vec<Unsaved>) -> Vec<Medium> {
     if media.is_empty() {
         return Vec::new();
     }
     let saving = tokio::task::spawn_blocking(|| {
         tidy();
-        let saved = media.into_iter().map(|bytes| Medium {
+        let saved = media.into_iter().map(|(bytes, from)| Medium {
             file: write(&bytes).map_err(|error| format!("{error:#}")),
             bytes,
+            from,
         });
         saved.collect()
     });
@@ -179,10 +241,10 @@ pub fn show(media: &[Medium], left: &mut usize) -> (String, Vec<ContentBlock>) {
             Ok(file) => file.display().to_string(),
             Err(error) => format!("not saved, {error}"),
         };
-        let only = if shown.is_some() || medium.file.is_err() {
-            ""
-        } else {
-            ", only in the file"
+        let only = match &medium.from {
+            Some(from) => format!(", from the tool call: {from}"),
+            None if shown.is_some() || medium.file.is_err() => String::new(),
+            None => ", only in the file".into(),
         };
         about.push_str(&format!(
             "\nmedia: {file} ({}, {size}{only})",

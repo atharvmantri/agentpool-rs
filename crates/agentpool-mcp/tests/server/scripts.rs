@@ -125,6 +125,15 @@ fn a_program_gets_the_files_of_pictures() {
     assert_eq!(std::fs::read(file).unwrap().len(), 8);
     let media = json!([{ "type": "image/png", "bytes": 8, "file": file }]);
     assert_eq!(found, json!({ "text": "a", "media": media, "same": true }));
+
+    let (found, _) = client.script(
+        r#"const call = event("tool_call_ended");
+        const { media, media_left_out } = await ask({ agent: "fake", prompt: "shots 12" });
+        return [media.map(it => it.from ?? null).slice(0, 2), media_left_out, (await call).output]"#,
+    );
+    let output = json!({ "result": "[image: image/png]" });
+    let expected = json!([[null, "Shot ../../3"], 2, output]);
+    assert_eq!(found, expected);
 }
 
 #[test]

@@ -2141,6 +2141,27 @@ fn pictures_and_sound_come_after_the_text_and_in_files() {
 }
 
 #[test]
+fn pictures_of_tools_are_only_named() {
+    let mut client = Client::with_tasks();
+    let task = client.start("shots 12", json!({}));
+    let result = client.wait(&task)["result"].clone();
+    // The one in the answer.
+    assert_eq!(media(&result).len(), 1, "{result}");
+    let about = result["content"][0]["text"].as_str().unwrap();
+    let files = media_files(about);
+    let sizes = files
+        .iter()
+        .map(|(file, _)| std::fs::metadata(file).unwrap().len());
+    let expected = [112, 103, 104, 105, 106, 107, 108, 109, 110, 111];
+    assert_eq!(sizes.collect::<Vec<_>>(), expected, "{about}");
+    assert_eq!(files[0].1, "image/png, 1 KB");
+    let said = "image/png, 1 KB, from the tool call: Shot ../../3";
+    assert_eq!(files[1].1, said);
+    let left_out = "media left out: 2 that tools have returned earlier";
+    assert!(about.lines().any(|line| line == left_out), "{about}");
+}
+
+#[test]
 fn all_media_of_several_answers_count_together() {
     let mut client = Client::with_tasks();
     let task = client.start("media a png:3000000 png:3000000 png", several(2, false));
