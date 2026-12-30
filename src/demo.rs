@@ -176,6 +176,7 @@ fn demo_capabilities() -> SessionCapabilitiesInfo {
         can_mcp_stdio: true,
         can_mcp_http: true,
         can_mcp_acp: true,
+        steering: None,
         prompt: PromptCapabilitiesInfo {
             image: true,
             audio: true,

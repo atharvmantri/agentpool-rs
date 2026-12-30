@@ -36,6 +36,10 @@ struct Entry {
     since: DateTime<Local>,
     started: Instant,
     waits: bool,
+    /// Whether it waits for others in its session.
+    queued: bool,
+    /// What was brought into its turn later, and when.
+    steered: Vec<(DateTime<Local>, String)>,
     start: String,
     cancel: Arc<Notify>,
 }
@@ -59,6 +63,8 @@ impl Prompts {
             since: Local::now(),
             started: Instant::now(),
             waits: false,
+            queued: false,
+            steered: Vec::new(),
             start: start_of(prompt),
             cancel: Arc::clone(&cancel),
         };
@@ -101,17 +107,28 @@ impl Prompts {
             if entry.waits {
                 about["waits_for_answer"] = json!(true);
             }
+            if entry.queued {
+                about["queued"] = json!(true);
+            }
+            if !entry.steered.is_empty() {
+                let steered = entry.steered.iter().map(|(at, start)| {
+                    let at = at.to_rfc3339_opts(SecondsFormat::Secs, false);
+                    json!({ "at": at, "prompt": start })
+                });
+                about["steered"] = steered.collect();
+            }
             about
         });
         entries.collect()
     }
 
-    /// Whether there was one.
+    /// Cancel the one that runs, or else the first that waits. Whether there was one.
     pub fn cancel(&self, agent: &str, session: &str) -> bool {
         let running = self.lock();
-        let mut entries = running.1.values();
-        let found =
-            entries.find(|entry| entry.agent == agent && entry.session.as_deref() == Some(session));
+        let entries = running.1.values();
+        let found = entries
+            .filter(|entry| entry.agent == agent && entry.session.as_deref() == Some(session))
+            .min_by_key(|entry| entry.queued);
         if let Some(entry) = found {
             entry.cancel.notify_one();
         }
@@ -184,6 +201,33 @@ impl<U: User> User for Listed<'_, U> {
     }
 
     fn session(&self, session: &str) {
-        self.change(|entry| entry.session = Some(session.to_owned()));
+        self.change(|entry| {
+            entry.session = Some(session.to_owned());
+            entry.queued = false;
+        });
+    }
+
+    fn queued(&self, session: &str) {
+        self.change(|entry| {
+            entry.session = Some(session.to_owned());
+            entry.queued = true;
+        });
+    }
+
+    fn steered(&self, session: &str) {
+        let mut running = self.prompts.lock();
+        let Some((agent, start)) = running
+            .1
+            .get(&self.id)
+            .map(|own| (own.agent.clone(), own.start.clone()))
+        else {
+            return;
+        };
+        let mut others = running.1.values_mut().filter(|entry| !entry.queued);
+        let of_turn =
+            others.find(|entry| entry.agent == agent && entry.session.as_deref() == Some(session));
+        if let Some(entry) = of_turn {
+            entry.steered.push((Local::now(), start));
+        }
     }
 }

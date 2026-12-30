@@ -58,7 +58,7 @@ Enabled in `crates/agentpool-core/Cargo.toml` on `agent-client-protocol 5.10.0`:
 `V1Compat` (`client/v1_compat/`) wraps every transport and translates for agents that answer `initialize` with v1. v2 agents pass unchanged. What v1 does not have:
 
 - `session/rewind`, `tool_call/cancel`, `terminal/cancel` and skills in a prompt are refused, as is everything else the agent does not advertise.
-- One turn at a time: a prompt sent while a turn runs waits for its end.
+- One turn at a time: a prompt sent while a turn runs waits for its end. The extension `_session/steering` goes to the agent as it is, and a prompt that it injects is repeated as `user_message`.
 - Without `session/options`, the options come from a session that is opened for them, then closed and deleted if the agent can.
 - Without `session/load`, an earlier session goes on without showing its messages.
 - The client offers no file system and no terminals to the agent.

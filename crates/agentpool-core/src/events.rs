@@ -323,6 +323,11 @@ pub fn describe_incoming_event(event: &AgentEvent) -> (DebugDirection, &'static 
         AgentEvent::PromptRejected { error, .. } => {
             (DebugDirection::Incoming, "prompt_rejected", error.clone())
         }
+        AgentEvent::SteerAnswered { result, .. } => (
+            DebugDirection::Incoming,
+            "steer_answered",
+            format!("{result:?}"),
+        ),
         AgentEvent::UserMessageChunk { message_id, text } => (
             DebugDirection::Incoming,
             "user_message_chunk",

@@ -224,6 +224,15 @@ pub enum AgentRequest {
         /// When `None`, the worker generates a fresh key automatically.
         idempotency_key: Option<String>,
     },
+    /// Bring a prompt into the turn that runs in a session, as [`SessionCapabilitiesInfo::steering`]
+    /// tells how. Answered with [`AgentEvent::SteerAnswered`].
+    Steer {
+        session_id: String,
+        /// Of the caller's choice, to know the answer by.
+        id: u64,
+        content: String,
+        files: Vec<PathBuf>,
+    },
     /// Cancel the currently running foreground work (`session/cancel`).
     Cancel { session_id: Option<String> },
     /// Cancel a specific cancellable child subagent session (`session/cancel`).
@@ -484,6 +493,12 @@ pub enum AgentEvent {
         idempotency_key: String,
         fallback_content: String,
         raw_blocks: Vec<serde_json::Value>,
+    },
+    /// What came of an [`AgentRequest::Steer`].
+    SteerAnswered {
+        id: u64,
+        content: String,
+        result: Result<Steered, String>,
     },
     /// Streamed user message chunk (`user_message_chunk`, e.g. echo or replay).
     UserMessageChunk { message_id: String, text: String },
@@ -1014,7 +1029,27 @@ pub struct SessionCapabilitiesInfo {
     pub can_mcp_stdio: bool,
     pub can_mcp_http: bool,
     pub can_mcp_acp: bool,
+    /// How a prompt gets into a running turn, if the agent can do that.
+    pub steering: Option<Steering>,
     pub prompt: PromptCapabilitiesInfo,
+}
+
+/// How an agent takes a prompt into the turn that runs. ACP has no word for it yet
+/// (<https://github.com/agentclientprotocol/agent-client-protocol/pull/1261>).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steering {
+    /// The extension `_session/steering`, told in `_meta.steering`. It starts no turn by mistake.
+    Extension,
+    /// Any `session/prompt` during a turn. One that comes too late has a turn of its own.
+    Prompt,
+}
+
+/// What an agent did with a prompt for its running turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steered {
+    Injected,
+    /// None runs, or one that takes no prompts. The agent has dropped the prompt.
+    NoTurn,
 }
 
 /// A provider allowance. Each update replaces the previous snapshot for a connection.

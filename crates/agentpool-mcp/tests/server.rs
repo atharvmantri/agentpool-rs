@@ -63,6 +63,7 @@ fn folder() -> Folder {
         profile("other", example("fake_agent"), &["other"]),
         profile("slow", example("fake_agent"), &["slow"]),
         profile("early", example("fake_agent"), &["early"]),
+        profile("claude", example("fake_agent"), &["claude"]),
     ] });
     std::fs::write(&profiles, agents.to_string()).unwrap();
     // Recent copies of the model catalog and the scores, so that no test needs the network.
@@ -421,6 +422,8 @@ fn lists_models_modes_and_quota_and_says_what_is_broken() {
     assert_eq!(v1_echo["options"], options, "{v1_echo}");
     assert_eq!(fake["accepts"], json!(["text", "image"]));
     assert_eq!(v1["accepts"], json!(["text"]));
+    assert_eq!(fake["delivery"], json!(["steer", "queue"]));
+    assert_eq!(v1["delivery"], json!(["queue"]));
     assert!(fake.get("initialize").is_none());
     assert_eq!(fake["quota"][0]["meters"][0]["used_percent"], 42.0);
     assert_eq!(broken["id"], "broken");
@@ -953,6 +956,108 @@ fn a_cancelled_task_cancels_the_turn_and_leaves_the_session() {
         assert!(start.elapsed() < PATIENCE, "{answer}");
     };
     assert_eq!(answer, "still there? (prompt 3, small, edit)");
+}
+
+/// A turn of `agent` that hangs in a session, and what a prompt needs to get there.
+fn hang(client: &mut Client, agent: &str) -> (String, Value) {
+    let task = client.start("hang", json!({ "agent": agent }));
+    client.overview_when(|overview| overview["prompts"][0]["session"].is_string());
+    let session = client.overview()["prompts"][0]["session"].clone();
+    (task, json!({ "agent": agent, "session": session }))
+}
+
+fn with_delivery(more: &Value, delivery: &str) -> Value {
+    let mut more = more.clone();
+    more["delivery"] = json!(delivery);
+    more
+}
+
+#[test]
+fn an_agent_can_be_steered_while_it_works() {
+    // One with the extension for it, and one that takes any prompt.
+    for agent in ["fake", "claude"] {
+        let mut client = Client::with_tasks();
+        let (task, more) = hang(&mut client, agent);
+        let steer = with_delivery(&more, "steer");
+        for prompt in ["mind the tests", "wrap up"] {
+            let (said, about) = client.finish(prompt, steer.clone());
+            assert!(said.contains("in the turn that runs"), "{said}");
+            assert_eq!(about, "session: session-1\ndelivered: steered");
+            if prompt == "mind the tests" {
+                let prompts = client.overview()["prompts"].clone();
+                assert_eq!(prompts[0]["steered"][0]["prompt"], prompt, "{prompts}");
+                assert_eq!(prompts.as_array().unwrap().len(), 1, "{prompts}");
+            }
+        }
+        let answer = texts(&client.wait(&task)["result"]).0;
+        assert_eq!(answer, "Heard: mind the tests. Heard: wrap up.", "{agent}");
+        // Nothing runs: a prompt like any other.
+        let (answer, _) = client.finish("hello", steer);
+        assert_eq!(answer, "hello (prompt 2, small, edit)", "{agent}");
+    }
+}
+
+#[test]
+fn a_steer_that_comes_too_late_has_a_turn_and_an_answer() {
+    let mut client = Client::with_tasks();
+    let (task, more) = hang(&mut client, "claude");
+    let (answer, about) = client.finish("too late", with_delivery(&more, "steer"));
+    assert_eq!(answer, "too late (prompt 2, small, edit)");
+    assert_eq!(about, "session: session-1");
+    assert_eq!(client.wait(&task)["status"], "completed");
+    let (answer, _) = client.finish("hello", more);
+    assert_eq!(answer, "hello (prompt 3, small, edit)");
+}
+
+#[test]
+fn prompts_wait_for_a_session_in_order() {
+    let mut client = Client::with_tasks();
+    // Also for an agent that can't be steered.
+    let (task, more) = hang(&mut client, "v1");
+    let steer = with_delivery(&more, "steer");
+    let refused = client.failure("wrap up", steer.clone());
+    assert!(refused.contains("The v1 takes no prompts"), "{refused}");
+    assert!(client.failure("hello", more.clone()).contains("`delivery"));
+
+    let queue = with_delivery(&more, "queue");
+    let mut waiting = Vec::new();
+    for (index, prompt) in ["one", "two", "three"].iter().enumerate() {
+        waiting.push(client.start(prompt, queue.clone()));
+        let overview =
+            client.overview_when(|overview| overview["prompts"][index + 1]["queued"] == true);
+        assert_eq!(overview["prompts"][index + 1]["prompt"], *prompt);
+    }
+    // One is taken back; the end of the first is the next one's turn.
+    client.request("tasks/cancel", json!({ "taskId": waiting[1] }));
+    assert_eq!(client.wait(&waiting[1])["status"], "cancelled");
+    let session = more["session"].clone();
+    let cancel = json!({ "agent": "v1", "session": session });
+    client.call("cancel_prompt", cancel);
+    assert!(texts(&client.wait(&task)["result"]).0.contains("cancelled"));
+    let one = texts(&client.wait(&waiting[0])["result"]).0;
+    let three = texts(&client.wait(&waiting[2])["result"]).0;
+    assert!(one.starts_with("one (prompt 2"), "{one}");
+    assert!(three.starts_with("three (prompt 3"), "{three}");
+}
+
+#[test]
+fn delivery_has_to_fit() {
+    let mut client = Client::with_tasks();
+    let steer = json!({ "delivery": "steer" });
+    assert!(client.failure("hello", steer).contains("for a `session`"));
+    let (_, about) = client.finish("hello", json!({}));
+    assert_eq!(about, "session: session-1");
+    for (name, value) in [
+        ("options", json!({ "mode": "edit" })),
+        ("schema", json!({ "type": "string" })),
+        ("meta", json!({ "a": 1 })),
+        ("worktree", json!(true)),
+    ] {
+        let mut more = json!({ "session": "session-1", "delivery": "steer" });
+        more[name] = value;
+        let error = client.failure("hello", more);
+        assert!(error.contains("no turn of its own"), "{error}");
+    }
 }
 
 #[test]

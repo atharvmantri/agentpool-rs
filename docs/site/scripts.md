@@ -37,7 +37,7 @@ session: 01a2b3
 
 | | |
 |---|---|
-| `ask({agent, prompt, …})` | prompts an agent, with the parameters of `ask_agent`: also `pick`, `session`, `schema`, `worktree`, `files`, `options`, `meta`. Gives [an answer](#answers), throws if it fails |
+| `ask({agent, prompt, …})` | prompts an agent, with the parameters of `ask_agent`: also `pick`, `session`, `delivery`, `schema`, `worktree`, `files`, `options`, `meta`. Gives [an answer](#answers), throws if it fails |
 | `event(names, filter, {timeout})` | waits for the next [event](#events) that fits |
 | `emit(name, data)` | sends an event to all scripts |
 | `agents({…})` | what `agent_info` says, as an object |

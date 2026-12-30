@@ -139,6 +139,11 @@ enum Pending {
     Prompt {
         session: String,
     },
+    /// A prompt for the turn that runs.
+    Steer {
+        session: String,
+        content: Option<Value>,
+    },
     /// `session/close` or `session/delete`.
     Forget {
         session: String,
@@ -376,6 +381,12 @@ impl Adapter {
                 self.set_option(id, &session, &Value::Object(params));
             }
             "session/prompt" => self.prompt(id, session, params),
+            super::STEERING_METHOD => {
+                let content = params.get("prompt").cloned();
+                self.pending
+                    .insert(id.clone(), Pending::Steer { session, content });
+                self.request(id, method, params);
+            }
             "session/close" => self.close(id, session, params),
             "session/delete" => {
                 let pending = Pending::Forget { session };
@@ -706,6 +717,17 @@ impl Adapter {
             }
             (Pending::Prompt { session }, answer) => self.end_turn(&session, &id, answer),
             (Pending::Ignore, _) => {}
+            (Pending::Steer { session, content }, Ok(result)) => {
+                // v2 repeats each prompt that it has taken.
+                if field(&result, "outcome").is_some_and(|outcome| outcome == "injected") {
+                    let message = self.make_id();
+                    let update = json!({
+                        "sessionUpdate": "user_message", "messageId": message, "content": content,
+                    });
+                    self.update(&session, update);
+                }
+                self.answer(Side::Client, id, result);
+            }
             (Pending::Open { initial }, Ok(result)) => {
                 let Some(session) = field(&result, "sessionId").and_then(Value::as_str) else {
                     let message = "The agent opened a session without saying its ID";
@@ -772,6 +794,7 @@ impl Adapter {
             (
                 Pending::Open { .. }
                 | Pending::Reopen { .. }
+                | Pending::Steer { .. }
                 | Pending::SetOption { .. }
                 | Pending::Forget { .. },
                 Err(error),

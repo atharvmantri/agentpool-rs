@@ -29,6 +29,8 @@ There are no roles and no built-in prompts: the caller writes the prompt.
   [below](#answers-after-a-schema).
 - **Follow-ups.** Pass the `session` of an answer back to go on in the same context, also after a
   restart if the agent stores its sessions.
+- **Something to say while it works.** With `delivery`, a prompt also gets to a session that is busy. See
+  [below](#steer-and-queue).
 - **Permissions and questions** of the agent go to the client's user as elicitations, one per
   request. A client that can't ask anyone refuses them. In Claude Code, an `Elicitation` hook can
   answer instead of the user.
@@ -371,6 +373,23 @@ narrower filter, such as `[.messages[]][50:][] | …`.
 - Zed only tells what a thread has used in all; it counts where the thread was last active.
 - The tokens of one session or folder are in `.usage` for `jq`.
 
+## Steer and queue
+
+A session has one turn at a time. A prompt for one that works already needs a `delivery`, or is an error:
+
+- **`steer`** brings it into the running turn: "leave the good ones alone", "that file has changed". The agent
+  reads it at its next step. The call returns as soon as the agent has it, with `delivered: steered`, and what the
+  agent makes of it comes with the answer of the prompt that runs. `options`, `schema`, `meta` and
+  `worktree` belong to a turn, so they can't come with it.
+- **`queue`** waits until the turn is over, however it ends, and then has a turn and an answer of its own.
+  Several wait in order. Cancelling the call takes it back.
+
+If nothing runs, both are ordinary prompts. It doesn't matter who has asked what runs: all clients of a shared server can steer
+it. `delivery` in `agent_info` tells what an agent can have. `queue` always works, as the server holds the prompt. Steering
+has no word in ACP yet ([a draft](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) has
+these two); Codex and Claude Code have ways of their own for it, Antigravity has none. Then `steer` is an error:
+nothing is cancelled for it, and it is not queued instead.
+
 ## Running prompts
 
 `running_prompts` shows what is going on, oldest first:
@@ -386,7 +405,8 @@ narrower filter, such as `[.messages[]][50:][] | …`.
 }
 ```
 
-`waits_for_answer` means that the agent has asked the client's user something. A prompt without a
+`waits_for_answer` means that the agent has asked the client's user something, `queued` that the prompt waits
+for others in its session, and `steered` lists what has come into its turn since, with the time. A prompt without a
 `session` is still being started. `cancel_prompt` takes the `agent` and the `session`; whoever asked
 gets an error that says so, and can go on in the session.
 

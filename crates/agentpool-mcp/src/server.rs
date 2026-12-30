@@ -26,7 +26,8 @@ use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::agent::{
-    Agent, Answer, Asker, InUse, Offer, Prompt, Sessions, User, category_name, find_option,
+    Agent, Answer, Asker, Delivery, InUse, Offer, Prompt, Sessions, User, category_name,
+    find_option,
 };
 use crate::answers::{Answers, Schema};
 use crate::events::Events;
@@ -199,6 +200,11 @@ pub struct AskAgent {
     files: Vec<PathBuf>,
     /// The session of an earlier answer of this agent, to go on in the same context.
     session: Option<String>,
+    /// For a `session` that still works on another prompt, whoever asked it: "steer" brings this
+    /// one into the running turn, for a correction or news, and returns as soon as the agent has
+    /// it; the answer comes with the prompt that runs. "queue" waits for the end of that turn and
+    /// has a turn and an answer of its own. If nothing runs, both are an ordinary prompt.
+    delivery: Option<Delivery>,
     /// Session options to set first, e.g. {"model": "...", "mode": "..."}: IDs and values as in
     /// `agent_info`. Without: the agent's own defaults, or the session's current values.
     #[serde(default)]
@@ -671,6 +677,21 @@ impl Agents {
         if !request.cwd.is_absolute() {
             bail!("`cwd` has to be an absolute path.");
         }
+        if request.delivery.is_some() && request.session.is_none() {
+            bail!(
+                "`delivery` is about a prompt for a `session`: name it, or leave `delivery` out."
+            );
+        }
+        let is_for_a_turn = request.worktree
+            || request.meta.is_some()
+            || request.schema.is_some()
+            || !request.options.is_empty();
+        if request.delivery == Some(Delivery::Steer) && is_for_a_turn {
+            bail!(
+                "With `delivery: \"steer\"` the prompt gets no turn of its own: leave out `options`, \
+                 `schema`, `meta` and `worktree`, or use \"queue\"."
+            );
+        }
         let own = request.session.as_ref();
         let own = own.and_then(|session| self.worktree(&profiles.first()?.id, session));
         if !profiles.iter().all(is_remote) && !request.cwd.is_dir() {
@@ -748,6 +769,7 @@ impl Agents {
             cwd: request.cwd,
             worktree,
             session: request.session,
+            delivery: request.delivery,
             options: request.options,
             meta: request.meta,
             schema,
@@ -878,6 +900,7 @@ struct Task {
     cwd: PathBuf,
     worktree: Option<Origin>,
     session: Option<String>,
+    delivery: Option<Delivery>,
     options: BTreeMap<String, Value>,
     meta: Option<Map<String, Value>>,
     schema: Option<Arc<Schema>>,
@@ -896,6 +919,7 @@ impl Task {
             cwd: self.cwd.clone(),
             worktree: self.worktree.clone(),
             session: self.session.clone(),
+            delivery: self.delivery,
             options,
             meta: self.meta.clone(),
             tool: match &self.schema {
@@ -1146,6 +1170,12 @@ fn describe_agent(asked: &Asked, selection: &Selection) -> Value {
     match &asked.offer {
         Ok(offer) => {
             entry["accepts"] = accepts(&offer.prompt);
+            let delivery: &[_] = if offer.can_steer {
+                &["steer", "queue"]
+            } else {
+                &["queue"]
+            };
+            entry["delivery"] = json!(delivery);
             let options = offer.options.iter();
             let options: Vec<Value> = options.filter_map(|o| describe(o, selection)).collect();
             if options.iter().any(|o| o.get("more_values").is_some()) {
@@ -1585,6 +1615,9 @@ fn about(answer: &Answer, picked: Option<&str>) -> String {
     if let Some(picked) = picked {
         about.push_str(&format!("\n{picked}"));
     }
+    if answer.steered {
+        about.push_str("\ndelivered: steered");
+    }
     if let Some(reason) = &answer.stop_reason {
         about.push_str(&format!("\nstopped early: {reason}"));
     }
@@ -1661,8 +1694,8 @@ impl ServerHandler for Server {
         let list = Tool::new(
             AGENT_INFO,
             "Without `agent`: which agents can be asked. For each the kinds of content it accepts, \
-             its session options (models, modes, ...) with the default and possible values, and the \
-             account's quota where the agent tells it. With `pick`: only the best models by a \
+             what `delivery` it can have, its session options (models, modes, ...) with the default and \
+             possible values, and the account's quota where the agent tells it. With `pick`: only the best models by a \
              score, in a few lines. Starts agents that are not running yet, so the first call can \
              take a while.",
             schema_for_type::<AgentInfo>(),
@@ -1693,7 +1726,8 @@ impl ServerHandler for Server {
         let running = Tool::new(
             RUNNING_PROMPTS,
             "The prompts that agents work on right now, with the client they came from, and the \
-             agents that have a process. One with `waits_for_answer` waits for its user. Also the \
+             agents that have a process. One with `waits_for_answer` waits for its user, one that is \
+             `queued` for others in its session; `steered` is what came into the turn later. Also the \
              scripts of `run_script`: those that run, with what they wait for, and those that have \
              ended in the last day.",
             schema_for_type::<RunningPrompts>(),
@@ -1702,7 +1736,9 @@ impl ServerHandler for Server {
         let cancel = Tool::new(
             CANCEL_PROMPT,
             "Cancel one of the `running_prompts`, whoever asked it, or a script. What the agent has \
-             done so far stays, and so does the session.",
+             done so far stays, and so does the session. Of several in a session that is the one \
+             that runs, and the next in the queue begins. To correct an agent, rather steer it: \
+             `ask_agent` with `delivery`.",
             schema_for_type::<CancelPrompt>(),
         )
         .with_annotations(ToolAnnotations::new().read_only(false).destructive(true));

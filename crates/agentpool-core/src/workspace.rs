@@ -259,6 +259,21 @@ impl HeadlessConnection {
         });
     }
 
+    /// Bring a prompt into the turn that runs in `session`. What came of it is told as
+    /// [`AgentEvent::SteerAnswered`] with `id`.
+    pub fn steer(&mut self, session: &str, id: u64, content: String, files: Vec<PathBuf>) {
+        if let Some(thread) = self.sessions.get_mut(session) {
+            thread.push_steering_message(&content, files.clone());
+        }
+        self.record_outgoing("steer", truncate_prompt_summary(&content));
+        self.send(AgentRequest::Steer {
+            session_id: session.to_owned(),
+            id,
+            content,
+            files,
+        });
+    }
+
     /// Request a new session in `cwd` (or the connection's default `cwd`).
     pub fn new_session(&mut self, cwd: Option<PathBuf>, setup: SessionSetupOptions) {
         let dir = cwd.unwrap_or_else(|| self.cwd.clone());

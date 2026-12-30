@@ -692,6 +692,29 @@ fn a_session_made_for_its_options_can_be_opened() {
 }
 
 #[test]
+fn a_prompt_for_the_running_turn_is_repeated_like_any_other() {
+    let mut wire = Wire::with_session(json!({}), json!({}));
+    wire.prompt(2, "a");
+    let steer = |wire: &mut Wire, id: u64, outcome: &str| {
+        wire.clear();
+        let content = json!([{ "type": "text", "text": "b" }]);
+        wire.client(json!({ "id": id, "method": "_session/steering", "params": {
+            "sessionId": "s", "prompt": content,
+        } }));
+        assert_eq!(wire.to_agent[0]["method"], "_session/steering");
+        wire.agent(json!({ "id": id, "result": { "outcome": outcome } }));
+        assert_eq!(wire.answer(id)["result"]["outcome"], outcome);
+        wire.updates()
+    };
+    let updates = steer(&mut wire, 3, "injected");
+    assert!(
+        matches!(&updates[..], [SessionUpdate::UserMessage(_)]),
+        "{updates:?}"
+    );
+    assert!(steer(&mut wire, 4, "promptRequired").is_empty());
+}
+
+#[test]
 fn a_prompt_that_comes_again_does_not_run_again() {
     let mut wire = Wire::with_session(json!({}), json!({}));
     wire.prompt(2, "a");

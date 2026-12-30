@@ -53,7 +53,7 @@ use agent_client_protocol::v2::schema::{
 use agent_client_protocol::v2::{
     ActiveSession, ConnectionTo, InitializeOutcome, Responder, SessionSetup,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo, SentRequest, V2};
+use agent_client_protocol::{Agent, Client, ConnectTo, SentRequest, UntypedMessage, V2};
 use async_channel::{Receiver, Sender};
 
 use super::config::file_to_content_block_async;
@@ -62,7 +62,8 @@ use super::messages::{
     AgentEvent, AgentRequest, AuthMethodUi, ConfigOptionUi, ConfigOptionValueUi,
     ElicitationDecision, FieldPatch, PendingPermission, PermissionCommand, PermissionDecision,
     PermissionOptionUi, PromptCapabilitiesInfo, QuotaPoolUi, SessionCapabilitiesInfo,
-    SessionSetupOptions, SessionSummary, SlashCommandUi, generate_idempotency_key,
+    SessionSetupOptions, SessionSummary, SlashCommandUi, Steered, Steering,
+    generate_idempotency_key,
 };
 use super::profiles::AgentLaunchTarget;
 #[cfg(feature = "registry")]
@@ -579,6 +580,9 @@ fn permission_request_events(
     events
 }
 
+/// An extension of ACP that several agents share.
+const STEERING_METHOD: &str = "_session/steering";
+
 const NOT_CONNECTED: &str =
     "Not connected to an ACP v2 agent. Select an agent or enter a command and click Connect.";
 
@@ -699,6 +703,52 @@ async fn dispatch_prompt_blocks_with_idempotency(
             );
         }
     }
+}
+
+/// Bring `blocks` into the turn of `active` in the way the agent has for it.
+async fn steer(
+    ctx: &ConnectionCtx,
+    active: &ActiveSession<Agent>,
+    blocks: Vec<ContentBlock>,
+) -> Result<Steered, String> {
+    match ctx.capabilities.steering {
+        None => Err(format!(
+            "{} takes no prompts into a running turn",
+            ctx.agent_name
+        )),
+        Some(Steering::Extension) => {
+            let params = serde_json::json!({
+                "sessionId": active.session_id(),
+                "prompt": blocks,
+                "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+            });
+            let request = UntypedMessage::new(STEERING_METHOD, params);
+            let request = request.map_err(|err| err.to_string())?;
+            let sent = ctx.connection.send_request(request);
+            let answer = sent.block_task().await.map_err(|err| err.to_string())?;
+            match answer["outcome"].as_str() {
+                Some("injected") => Ok(Steered::Injected),
+                Some("promptRequired") => Ok(Steered::NoTurn),
+                _ => Err(format!("the agent answered {answer}")),
+            }
+        }
+        Some(Steering::Prompt) => {
+            // Answered once the prompt is in the turn, or has begun one of its own.
+            let sent = active.send_prompt_blocks(blocks).block_task().await;
+            let steered = sent.map(|_| Steered::Injected);
+            steered.map_err(|err| err.to_string())
+        }
+    }
+}
+
+/// How the agent that answered `initialize` takes prompts into a running turn.
+fn steering_of(answer: &serde_json::Value) -> Option<Steering> {
+    // Tells nothing in v2, where any prompt during a turn steers.
+    const CLAUDE: &str = "@agentclientprotocol/claude-agent-acp";
+    if answer["_meta"]["steering"]["supported"] == true {
+        return Some(Steering::Extension);
+    }
+    (answer["info"]["name"] == CLAUDE).then_some(Steering::Prompt)
 }
 
 fn emit_for_session(tx: &Sender<AgentEvent>, root_sid: Option<&str>, event: AgentEvent) {
@@ -832,6 +882,7 @@ async fn wait_for_connect(
             | AgentRequest::ListProviders
             | AgentRequest::SetProvider { .. }
             | AgentRequest::DisableProvider { .. }
+            | AgentRequest::Steer { .. }
             | AgentRequest::Cancel { .. }
             | AgentRequest::CancelSubagent { .. }
             | AgentRequest::CancelToolCall { .. }
@@ -1506,7 +1557,9 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                 return Err(agent_client_protocol::Error::invalid_params()
                     .data("agent supports neither ACP v2 nor v1"));
             };
+            let mut steering = None;
             if let Ok(answer) = serde_json::to_value(&init_resp) {
+                steering = steering_of(&answer);
                 let _ = cmd_tx.try_send(AgentEvent::Described(answer));
             }
 
@@ -1554,6 +1607,7 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                     .as_ref()
                     .and_then(|m| m.acp.as_ref())
                     .is_some(),
+                steering,
                 prompt: PromptCapabilitiesInfo {
                     image: session_caps
                         .prompt
@@ -1967,6 +2021,37 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                     idempotency_key,
                                 )
                                 .await;
+                                Ok(())
+                            });
+                        }
+                        AgentRequest::Steer {
+                            session_id,
+                            id,
+                            content,
+                            files,
+                        } => {
+                            let handle = {
+                                let st = ctx.lock_state();
+                                st.sessions.get(&session_id).map(|m| m.handle.clone())
+                            };
+                            let task_ctx = ctx.clone();
+                            let _ = connection.spawn(async move {
+                                let caps = &task_ctx.capabilities.prompt;
+                                let blocks =
+                                    prompt_content_blocks(&content, files, Vec::new(), caps).await;
+                                let result = match &handle {
+                                    Some(active) => steer(&task_ctx, active, blocks).await,
+                                    None => Err("This session is not open.".to_string()),
+                                };
+                                emit_for_session(
+                                    &task_ctx.event_tx,
+                                    Some(&session_id),
+                                    AgentEvent::SteerAnswered {
+                                        id,
+                                        content,
+                                        result,
+                                    },
+                                );
                                 Ok(())
                             });
                         }

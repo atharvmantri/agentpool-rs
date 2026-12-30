@@ -19,6 +19,8 @@
 //! servers only `over-acp`, is `slow` to open a session again and to set an option,
 //! tells its options only in a session that is opened `early`, is the `other` one, with models of another maker,
 //! or is Antigravity (`acp`), which tells its quota only to who runs it with `-p /usage`,
+//! or, as `claude` in v2, takes any prompt into a running turn and does not tell so (the others have the
+//! extension for it): of a turn that hangs, `wrap up` is the end, and `too late` comes after it,
 //! or hands in an answer whenever there is a tool for it, `says-yes` or, at first, `says-no`.
 
 mod tool;
@@ -80,6 +82,23 @@ fn fail(session: &str) {
             "error": { "code": -32603, "message": "out of quota" },
         }),
     );
+}
+
+/// Take a prompt into a turn that hangs. Whether the turn is over then.
+fn steer(session: &str, prompt: &Value) -> bool {
+    let text = prompt[0]["text"].as_str().unwrap_or_default();
+    update(
+        session,
+        json!({
+            "sessionUpdate": "user_message", "messageId": format!("steered-{text}"), "content": prompt,
+        }),
+    );
+    say(session, 0, &format!("Heard: {text}. "));
+    let is_over = text == "wrap up";
+    if is_over {
+        idle(session, "end_turn");
+    }
+    is_over
 }
 
 fn is(kind: &str) -> bool {
@@ -227,8 +246,12 @@ fn main() {
                         "session": { "options": {}, "prompt": { "image": {} }, "mcp": mcp },
                         "quota": {},
                     },
-                    "_meta": { "fake": { "steering": true } },
+                    "_meta": { "fake": { "steering": true }, "steering": { "supported": true } },
                 });
+                if is("claude") {
+                    about["info"]["name"] = json!("@agentclientprotocol/claude-agent-acp");
+                    about.as_object_mut().unwrap().remove("_meta");
+                }
                 if is("acp") {
                     let can = about["capabilities"].as_object_mut();
                     can.unwrap().remove("quota");
@@ -300,7 +323,32 @@ fn main() {
                 }
                 respond(json!({ "configOptions": options(&open.model, &open.mode) }));
             }
+            "_session/steering" => {
+                let is_running = hanging.contains(&session);
+                let outcome = if is_running {
+                    "injected"
+                } else {
+                    "promptRequired"
+                };
+                respond(json!({ "outcome": outcome }));
+                if is_running && steer(&session, &params["prompt"]) {
+                    hanging.remove(&session);
+                }
+            }
+            "session/prompt"
+                if is("claude")
+                    && hanging.contains(&session)
+                    && params["prompt"][0]["text"] != "too late" =>
+            {
+                respond(json!({ "messageId": "steered" }));
+                if steer(&session, &params["prompt"]) {
+                    hanging.remove(&session);
+                }
+            }
             "session/prompt" => {
+                if hanging.remove(&session) {
+                    idle(&session, "end_turn");
+                }
                 let open = sessions.get_mut(&session).unwrap();
                 open.prompts += 1;
                 let prompt = open.prompts;
