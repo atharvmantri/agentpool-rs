@@ -25,9 +25,10 @@ beside it over any `Channel`. The server gives each agent a hub that outlives it
   the app asks for the list again. What ACP has no field for (agent, who has asked, state) is in `_meta.agentpool`.
   Sessions without a prompt, such as those opened to learn the quota, are not in it.
 - **A replay** is what the hub has kept of the updates: chunks joined to their message, updates merged into their
-  tool call, at most 8 MB for a session and 64 MB or 100 sessions for an agent (the oldest go first). Everything is
-  done under one lock and only queued, so a viewer gets each update once: in the replay or live. When the server
-  opens a session again in a new process, the agent repeats its past only to the host.
+  tool call, at most 8 MB for a session and 64 MB or 100 sessions for an agent. The oldest go first, and are in the
+  list again with their next prompt. Everything is done under one lock and only queued, so a viewer gets each update once:
+  in the replay or live. When the server opens a session again in a new process, the agent repeats its past only to the
+  host; what follows is for all.
 - **A viewer is told only what it can do**: prompt, steer, cancel, options, close. New sessions, forks, deleting,
   logins and quota are refused; the app has its own connection to the agent for those.
 
@@ -40,7 +41,11 @@ beside it over any `Channel`. The server gives each agent a hub that outlives it
   `ask_agent` gets what the agent has said in its turn, and is told what the user has added (`user_added`). After the turn it
   is one of its own, and the caller has its answer already. The app itself queues what is written during a turn, as with
   its own agents, and sends it at the end or on *Steer*.
-- **Cancel** ends the prompt of the caller with an error that says that the user did it, so that no other agent is asked instead.
+- **Cancel** ends the prompt of the caller with an error that says that the user did it, so that no other agent is asked instead. It
+  also takes back what the same client has waiting for the session, and so does closing it. What others have waiting stays, and
+  after a lost connection everything does.
+- **A prompt sent again** with the same `idempotencyKey`, as after a lost connection, is answered here. The agent would only repeat its
+  answer, and the server wait for a turn that never begins.
 - **Questions** go to the host and all viewers of the session. If the MCP client can't ask its user, the host answers with an error, and
   the question stays open as long as somebody could answer: a viewer of the session, or an app that has the list, as
   its user sees there that the session waits. With nobody, it is refused at once, as before. There is no time limit: whoever
@@ -50,7 +55,8 @@ beside it over any `Channel`. The server gives each agent a hub that outlives it
 - **MCP servers** are the host's: `mcp/message` goes only there, and those a viewer offers are ignored. So a session with a
   `schema` works, and permission to use the answer tool is given by the host as before.
 - **Subagents** belong to their session: their updates and questions go where it goes.
-- **A viewer that takes nothing for 60 seconds** is disconnected. Until then its messages wait in a queue of its own.
+- **A viewer that takes nothing for 60 seconds**, or for which more than 64 MB wait, is disconnected. Until then its messages
+  wait in a queue of its own.
 
 ## In the app
 

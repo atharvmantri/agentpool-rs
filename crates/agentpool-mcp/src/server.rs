@@ -11,7 +11,7 @@ use agentpool_core::hooks::{FILE_NAME, Recent};
 use agentpool_core::services::agent::{
     AgentProfile, AgentProfileStore, AgentSource, ConfigCategoryUi, ConfigOptionKindUi,
     ConfigOptionUi, ConfigSelectOption, Demand, HookSetup, Lobby, PromptCapabilitiesInfo,
-    QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi, Wanted,
+    QuotaMeterStatusUi, QuotaMeterUi, QuotaPoolStateUi, QuotaPoolUi, Wanted, Withdrawn,
 };
 use agentpool_core::shared_server::SharedState;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -24,7 +24,7 @@ use rmcp::task_manager::{TaskContext, TaskExit, TaskManager, TaskOptions};
 use rmcp::{ErrorData, ServerHandler, schemars};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::agent::{
     Agent, Answer, Asker, Delivery, InUse, Offer, Prompt, Sessions, User, Viewed, category_name,
@@ -296,7 +296,13 @@ impl Agents {
     }
 
     fn find(&self, agent: &str) -> Result<AgentProfile> {
-        let profile = find_profile(&self.store(), agent)?;
+        self.with_id(&find_profile(&self.store(), agent)?.id)
+    }
+
+    /// Not by name: an agent that is gone must not be mistaken for one that is called like it.
+    fn with_id(&self, id: &str) -> Result<AgentProfile> {
+        let profile = self.store().find(id).cloned();
+        let profile = profile.with_context(|| format!("There is no agent `{id}` any more."))?;
         if profile.disabled {
             bail!("`{}` is turned off, see `{SET_ENABLED}`.", profile.id);
         }
@@ -346,7 +352,7 @@ impl Agents {
     async fn running(&self, profile: AgentProfile, cwd: &Path) -> Result<InUse> {
         let mut running = self.running.lock().await;
         // It may have been turned off since `profile` was read.
-        self.find(&profile.id)?;
+        self.with_id(&profile.id)?;
         if let Some(agent) = running.get(&profile.id)
             && !agent.is_over()
             && *agent.profile() == profile
@@ -390,7 +396,7 @@ impl Agents {
             Wanted::SetOption { id, value } => {
                 let cwd = self.folder_of(&agent, &session);
                 let set = async {
-                    let agent = self.running(self.find(&agent)?, &cwd).await?;
+                    let agent = self.running(self.with_id(&agent)?, &cwd).await?;
                     agent.configure(&session, cwd.clone(), (id, value)).await
                 };
                 match set.await {
@@ -404,7 +410,7 @@ impl Agents {
 
     /// A prompt from somebody who looks at the session. They see there what comes of it.
     async fn prompt_viewed(&self, demand: Demand, blocks: Vec<Value>) {
-        let profile = match self.find(&demand.agent) {
+        let profile = match self.with_id(&demand.agent) {
             Ok(profile) => profile,
             Err(error) => return demand.refuse(&format!("{error:#}")),
         };
@@ -426,10 +432,19 @@ impl Agents {
             },
             viewed: Some(Viewed { blocks, taken }),
         };
-        let asking = self.ask_one(profile, None, prompt, &Nobody);
+        let user = Looking::default();
+        let asking = self.ask_one(profile, None, prompt, &user);
         tokio::pin!(asking);
+        let withdrawn = async {
+            if demand.withdrawn().await == Withdrawn::Closed {
+                // Its turn goes on if it has begun.
+                let _ = user.waits.subscribe().wait_for(|waits| *waits).await;
+            }
+        };
         tokio::select! {
             biased;
+            // First: what it waits for may have been cancelled with it.
+            () = withdrawn => return demand.drop_it(),
             Some(message) = has_taken.recv() => demand.done(message),
             (answer, _) = &mut asking => {
                 return match answer {
@@ -438,7 +453,6 @@ impl Agents {
                     Err(error) => demand.refuse(&format!("{error:#}")),
                 };
             }
-            () = demand.withdrawn() => return demand.refuse("The prompt was taken back."),
         }
         let _ = asking.await;
     }
@@ -1570,14 +1584,26 @@ impl User for Client {
 }
 
 /// For the prompts of those who look at a session: they are asked there.
-struct Nobody;
+#[derive(Default)]
+struct Looking {
+    /// Whether the prompt waits for the turns before it.
+    waits: watch::Sender<bool>,
+}
 
-impl User for Nobody {
+impl User for Looking {
     async fn ask(&self, _asker: &Asker, _question: &Question) -> Option<Value> {
         None
     }
 
     fn progress(&self, _message: &str) {}
+
+    fn session(&self, _session: &str) {
+        self.waits.send_replace(false);
+    }
+
+    fn queued(&self, _session: &str) {
+        self.waits.send_replace(true);
+    }
 }
 
 fn text_result(result: Result<String>) -> CallToolResult {

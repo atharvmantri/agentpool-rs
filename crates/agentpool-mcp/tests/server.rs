@@ -66,6 +66,7 @@ fn folder() -> Folder {
         profile("slow", example("fake_agent"), &["slow"]),
         profile("early", example("fake_agent"), &["early"]),
         profile("claude", example("fake_agent"), &["claude"]),
+        profile("queues", example("fake_agent"), &["queues"]),
     ] });
     std::fs::write(&profiles, agents.to_string()).unwrap();
     // Recent copies of the model catalog and the scores, so that no test needs the network.

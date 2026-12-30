@@ -42,7 +42,7 @@ impl Watchers {
 /// The hubs of all agents of a server.
 pub struct Lobby {
     hubs: Mutex<BTreeMap<String, Hub>>,
-    watchers: Watchers,
+    pub(super) watchers: Watchers,
     demands: Sender<Demand>,
 }
 

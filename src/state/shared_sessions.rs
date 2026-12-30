@@ -183,6 +183,29 @@ impl AppState {
         }
     }
 
+    /// As [`Self::leave_shared_connection`], for another agent than those that are connected: the user's
+    /// connections with something on them stay as they are.
+    pub(super) fn leave_shared_for_another_agent(&mut self) {
+        if self.active_connection().shared.is_none() {
+            return;
+        }
+        let is_unused = |conn: &&ConnectionState| {
+            !conn.delegated
+                && conn.status == ConnectionStatus::Disconnected
+                && conn.active_profile_id.is_none()
+                && conn.open_sessions.is_empty()
+        };
+        match self.connections.iter().find(is_unused).map(|conn| conn.id) {
+            Some(id) => {
+                self.active_connection_id = id;
+                self.sync_focused_pane_from_active();
+            }
+            None => {
+                self.add_connection();
+            }
+        }
+    }
+
     /// Leave the sessions of the server that no tab shows any more. They go on there.
     pub(super) fn leave_unseen_shared_sessions(&mut self) {
         let tabs = self.workspace.panes.values().flat_map(|group| &group.tabs);
@@ -298,6 +321,39 @@ mod tests {
         };
         assert!(matches!(target, AgentLaunchTarget::Shared { .. }));
         assert_eq!(setup, SessionSetupOptions::default());
+    }
+
+    #[test]
+    fn another_agent_takes_no_connection_that_is_used() {
+        let connect: [fn(&mut AppState); 2] = [
+            |s| s.connect_quick_command("other-agent"),
+            |s| {
+                let ids = s.agent_profiles.enabled().map(|it| it.id.clone());
+                let has_none = |id: &String| {
+                    let mut own = s.connections.iter();
+                    !own.any(|it| it.active_profile_id.as_ref() == Some(id))
+                };
+                let id = ids.into_iter().find(has_none).unwrap();
+                s.connect_profile_by_id(&id);
+            },
+        ];
+        for connect in connect {
+            let (mut s, shared, _sent) = open();
+            // Also when the server is gone, and the connect bar is there.
+            s.shared_sessions_seen(Vec::new());
+            s.connection_mut(shared).unwrap().status = ConnectionStatus::Disconnected;
+            let own = s.connection_mut(1).unwrap();
+            assert!(own.is_connected());
+            let open: Vec<_> = own.open_sessions.keys().cloned().collect();
+            assert!(!open.is_empty());
+            connect(&mut s);
+            let own = s.connection_mut(1).unwrap();
+            assert!(own.is_connected());
+            assert_eq!(own.open_sessions.keys().cloned().collect::<Vec<_>>(), open);
+            let new = s.active_connection();
+            assert!(![1, shared].contains(&new.id));
+            assert!(matches!(new.status, ConnectionStatus::Connecting(_)));
+        }
     }
 
     #[test]

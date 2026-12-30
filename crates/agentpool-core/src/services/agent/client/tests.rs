@@ -5925,6 +5925,21 @@ fn test_sessions_the_worker_lost_are_closed_and_prompts_to_them_rejected() {
         .await;
 
         req_tx
+            .send(AgentRequest::PromptBlocks {
+                session_id: Some("s-new".into()),
+                fallback_content: String::new(),
+                raw_blocks: vec![serde_json::json!(1)],
+                idempotency_key: None,
+            })
+            .await
+            .unwrap();
+        wait_for("rejected blocks", &|ev| {
+            matches!(ev, AgentEvent::SessionEvent { session_id, event } if session_id == "s-new"
+                && matches!(&**event, AgentEvent::PromptRejected { .. }))
+        })
+        .await;
+
+        req_tx
             .send(AgentRequest::DeleteSession {
                 session_id: "s-new".into(),
             })

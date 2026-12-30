@@ -534,12 +534,9 @@ fn what_viewers_want_goes_to_the_host() {
             &looker.channel,
             json!({ "method": "$/cancel_request", "params": params }),
         );
-        demand.withdrawn().await;
-        demand.refuse("taken back");
-        assert_eq!(
-            next(&mut looker.channel).await["error"]["message"],
-            "taken back"
-        );
+        assert_eq!(demand.withdrawn().await, Withdrawn::Cancelled);
+        demand.drop_it();
+        assert_eq!(next(&mut looker.channel).await["error"]["code"], -32800);
 
         send(
             &looker.channel,
@@ -617,7 +614,7 @@ fn what_was_shown_outlives_the_process() {
         assert_eq!(refused.1["error"]["message"], "The agent has ended.");
 
         // The next process repeats what is known, which only the host needs.
-        let params = json!({ "sessionId": "s", "cwd": "/work" });
+        let params = json!({ "sessionId": "s", "cwd": "/work", "replayFrom": { "type": "start" } });
         send(
             &wire.host,
             json!({ "id": 1, "method": "session/resume", "params": params }),
@@ -647,6 +644,252 @@ fn what_was_shown_outlives_the_process() {
         assert_eq!(sessions[0].session, "old");
         assert_eq!(sessions[1].client.as_deref(), Some("claude-code"));
         assert_eq!(sessions[1].title, "Look at it");
+    });
+}
+
+/// Whether its viewer takes `demand` back.
+async fn is_withdrawn(demand: &Demand) -> bool {
+    or(
+        async {
+            demand.withdrawn().await;
+            true
+        },
+        async {
+            smol::Timer::after(Duration::from_millis(200)).await;
+            false
+        },
+    )
+    .await
+}
+
+#[test]
+fn a_session_that_had_to_make_room_comes_back() {
+    smol::block_on(async {
+        let mut wire = Wire::new().await;
+        for number in 0..MAX_SESSIONS {
+            let id = format!("other-{number}");
+            let opened = json!({ "sessionId": id });
+            let params = json!({ "cwd": "/work" });
+            wire.host_asks(100 + number as u64, "session/new", params, opened)
+                .await;
+            wire.hub.started(&id, Start::default());
+        }
+        let is_listed = |wire: &Wire| wire.lobby.list().iter().any(|it| it.session == "s");
+        assert!(!is_listed(&wire));
+        assert_eq!(wire.lobby.list().len(), MAX_SESSIONS);
+        // Nobody can find it, so nobody can answer.
+        let (watcher, inside) = Channel::duplex();
+        let lobby = Arc::clone(&wire.lobby);
+        let _watching = smol::spawn(async move { lobby.serve(inside).await });
+        while !wire.lobby.watchers.are_there() {
+            smol::Timer::after(Duration::from_millis(1)).await;
+        }
+        wire.ask(1, "s").await;
+        wire.host_cannot(1);
+        let refused = json!({ "id": 1, "result": chosen("no") });
+        assert_eq!(next(&mut wire.agent).await, refused);
+        // The host still has it open.
+        wire.hub.started("s", Start::default());
+        assert!(is_listed(&wire));
+        wire.hear("p", "Go on").await;
+        let mut looker = wire.look().await;
+        assert_eq!(transcript(&looker.open().await), ["p: Go on"]);
+        drop(watcher);
+    });
+}
+
+#[test]
+fn a_cancel_settles_a_question_that_the_host_is_about_to_leave() {
+    smol::block_on(async {
+        let mut wire = Wire::new().await;
+        let mut looker = wire.look().await;
+        looker.open().await;
+        wire.ask(1, "s").await;
+        let cancel = json!({ "method": "session/cancel", "params": { "sessionId": "s" } });
+        send(&wire.host, cancel.clone());
+        // Too late, as the cancel was faster.
+        wire.host_cannot(1);
+        let mut got = [next(&mut wire.agent).await, next(&mut wire.agent).await];
+        got.sort_by_key(|it| it["method"].is_string());
+        let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
+        assert_eq!(got, [json!({ "id": 1, "result": cancelled }), cancel]);
+    });
+}
+
+#[test]
+fn a_prompt_that_is_sent_again_is_one() {
+    smol::block_on(async {
+        let wire = Wire::new().await;
+        let prompt = json!({
+            "sessionId": "s", "prompt": [{ "type": "text", "text": "Go" }], "idempotencyKey": "k",
+        });
+        let mut one = wire.look().await;
+        one.open().await;
+        one.request("session/prompt", prompt.clone());
+        let demand = wire.demands.recv().await.unwrap();
+        // Its connection is lost.
+        drop(one);
+        let mut two = wire.look().await;
+        two.open().await;
+        let id = two.request("session/prompt", prompt.clone());
+        assert!(two.ask("session/list", json!({})).await.0.is_empty());
+        assert!(wire.demands.try_recv().is_err());
+        demand.done(Some("p".into()));
+        let taken = json!({ "messageId": "p" });
+        let answer = json!({ "id": id, "result": taken });
+        assert_eq!(next(&mut two.channel).await, answer);
+        let again = two.ask("session/prompt", prompt.clone()).await;
+        assert_eq!(again.1["result"], taken);
+        assert!(wire.demands.try_recv().is_err());
+
+        // One that was refused can be tried again.
+        let mut other = prompt;
+        other["idempotencyKey"] = json!("other");
+        for _ in 0..2 {
+            two.request("session/prompt", other.clone());
+            wire.demands.recv().await.unwrap().refuse("not now");
+            let refused = next(&mut two.channel).await;
+            assert_eq!(refused["error"]["message"], "not now");
+        }
+    });
+}
+
+#[test]
+fn who_cancels_or_closes_takes_back_own_prompts() {
+    smol::block_on(async {
+        let wire = Wire::new().await;
+        let (mut one, mut two) = (wire.look().await, wire.look().await);
+        one.open().await;
+        two.open().await;
+        for method in ["session/cancel", "session/close"] {
+            one.prompt("Mine");
+            let mine = wire.demands.recv().await.unwrap();
+            two.prompt("Theirs");
+            let theirs = wire.demands.recv().await.unwrap();
+            let params = json!({ "sessionId": "s" });
+            if method == "session/close" {
+                one.request(method, params);
+            } else {
+                send(&one.channel, json!({ "method": method, "params": params }));
+                assert_eq!(wire.demands.recv().await.unwrap().what, Wanted::Cancel);
+            }
+            assert!(is_withdrawn(&mine).await, "{method}");
+            assert!(!is_withdrawn(&theirs).await, "{method}");
+        }
+        // A connection that is lost takes nothing back.
+        two.prompt("Still");
+        let still = wire.demands.recv().await.unwrap();
+        drop(two);
+        assert!(!is_withdrawn(&still).await);
+    });
+}
+
+#[test]
+fn a_prompt_that_nobody_can_read_is_refused() {
+    smol::block_on(async {
+        let wire = Wire::new().await;
+        let mut looker = wire.look().await;
+        looker.open().await;
+        let text = json!({ "type": "text", "text": "Go" });
+        for (prompt, key) in [
+            (json!([1]), json!("k")),
+            (json!([text, 1]), json!("k")),
+            (json!([]), json!("k")),
+            (json!([text]), json!("x".repeat(256))),
+        ] {
+            let params = json!({ "sessionId": "s", "prompt": prompt, "idempotencyKey": key });
+            let refused = looker.ask("session/prompt", params).await;
+            assert_eq!(refused.1["error"]["code"], -32602, "{prompt}");
+        }
+        assert!(wire.demands.try_recv().is_err());
+    });
+}
+
+#[test]
+fn who_takes_too_little_is_disconnected() {
+    smol::block_on(async {
+        let mut wire = Wire::new().await;
+        for id in 0..7 {
+            wire.say("s", &id.to_string(), &"x".repeat(1_000_000)).await;
+        }
+        let mut looker = wire.look().await;
+        let params = json!({ "sessionId": "s", "cwd": "/", "replayFrom": { "type": "start" } });
+        for _ in 0..5 {
+            looker.open().await;
+        }
+        assert!(!looker._serving.is_finished(), "it reads");
+        for _ in 0..20 {
+            looker.request("session/resume", params.clone());
+        }
+        let ended = async {
+            looker._serving.await;
+            true
+        };
+        let waited = async {
+            smol::Timer::after(PATIENCE).await;
+            false
+        };
+        assert!(or(ended, waited).await);
+    });
+}
+
+#[test]
+fn what_follows_a_repeated_past_is_new() {
+    smol::block_on(async {
+        let mut wire = Wire::new().await;
+        wire.hear("p", "Go").await;
+        let mut looker = wire.look().await;
+        looker.open().await;
+        let (host, agent, process) = Wire::process(&wire.hub);
+        (wire.host, wire.agent, wire._process) = (host, agent, process);
+        let params = json!({ "sessionId": "s", "cwd": "/work", "replayFrom": { "type": "start" } });
+        send(
+            &wire.host,
+            json!({ "id": 1, "method": "session/resume", "params": params }),
+        );
+        next(&mut wire.agent).await;
+        wire.hear("other", "Go").await;
+        wire.update("s", json!({ "sessionUpdate": "replay_complete" }))
+            .await;
+        wire.state("running").await;
+        wire.say("s", "n", "On its own").await;
+        let mut seen = vec![next(&mut looker.channel).await];
+        assert_eq!(seen[0]["params"]["update"]["state"], "running");
+        seen.push(next(&mut looker.channel).await);
+        send(&wire.agent, json!({ "id": 1, "result": {} }));
+        next(&mut wire.host).await;
+        assert_eq!(transcript(&seen), ["n: On its own"]);
+        let mut later = wire.look().await;
+        let seen = later.open().await;
+        assert_eq!(transcript(&seen), ["p: Go", "n: On its own"]);
+        assert_eq!(seen.last().unwrap()["params"]["update"]["state"], "running");
+    });
+}
+
+#[test]
+fn what_a_question_says_of_its_tool_call_is_kept() {
+    smol::block_on(async {
+        let mut wire = Wire::new().await;
+        let call =
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "kind": "execute" });
+        wire.update("s", call).await;
+        // Antigravity names the kind of an update in it, that of v1.
+        let call =
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "rm -rf build" });
+        let ask = json!({ "id": 1, "method": "session/request_permission", "params": {
+            "sessionId": "s", "options": [], "subject": { "type": "tool_call", "toolCall": call },
+        } });
+        send(&wire.agent, ask);
+        next(&mut wire.host).await;
+        wire.host_says(1, "yes");
+        next(&mut wire.agent).await;
+        let mut later = wire.look().await;
+        let seen = later.open().await;
+        let known = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "t", "kind": "execute",
+            "title": "rm -rf build",
+        });
+        assert_eq!(seen[0]["params"]["update"], known);
     });
 }
 

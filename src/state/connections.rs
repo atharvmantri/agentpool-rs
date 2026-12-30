@@ -351,7 +351,7 @@ impl AppState {
                 Some("Enter an ACP v2 agent command or ws:// / https:// URL.".to_string());
             return;
         }
-        self.leave_shared_connection();
+        self.leave_shared_for_another_agent();
         let setup = self.session_setup_for_profile(None);
         let target = AgentLaunchTarget::from_quick_input(command);
         let conn = self.active_connection_mut();
@@ -390,7 +390,7 @@ impl AppState {
             }
             return;
         }
-        self.leave_shared_connection();
+        self.leave_shared_for_another_agent();
         let mut setup = self.connect_setup_for_profile(Some(&profile.id));
         setup.defer_initial_session = self.active_modal == Some(ActiveModal::AgentPicker);
         match profile.to_launch_target() {

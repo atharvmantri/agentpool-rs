@@ -212,6 +212,7 @@ impl<U: User> User for Listed<'_, U> {
             entry.session = Some(session.to_owned());
             entry.queued = false;
         });
+        self.user.session(session);
     }
 
     fn queued(&self, session: &str) {
@@ -219,6 +220,7 @@ impl<U: User> User for Listed<'_, U> {
             entry.session = Some(session.to_owned());
             entry.queued = true;
         });
+        self.user.queued(session);
     }
 
     fn steered(&self, session: &str) {

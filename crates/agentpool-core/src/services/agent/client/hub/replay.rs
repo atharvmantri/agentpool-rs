@@ -49,7 +49,7 @@ impl Replay {
     pub(super) fn prompt_after(&self, count: usize, text: &str) -> Option<String> {
         let entries = self.entries.iter().rev();
         let prompts = entries.filter(|entry| entry.update["sessionUpdate"] == "user_message");
-        let mut new = prompts.take(self.turns - count);
+        let mut new = prompts.take(self.turns.saturating_sub(count));
         let found = new.find(|entry| {
             let blocks = entry.update.get("content").and_then(Value::as_array);
             blocks.is_some_and(|blocks| super::text_of(blocks) == text)
@@ -187,7 +187,7 @@ fn is_plain_text(block: &Value) -> bool {
 }
 
 /// About as many bytes as it takes.
-fn size(value: &Value) -> usize {
+pub(super) fn size(value: &Value) -> usize {
     match value {
         Value::String(text) => text.len() + 24,
         Value::Array(items) => items.iter().map(size).sum::<usize>() + 24,

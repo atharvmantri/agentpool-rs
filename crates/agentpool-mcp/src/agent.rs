@@ -860,16 +860,22 @@ impl Agent {
 
     /// Wait until all prompts before this one are done in `session`.
     async fn queue(self: &Arc<Self>, session: &str, user: &impl User) -> Result<RunningTurn> {
-        let place = Place::new(self, session);
-        user.queued(session);
-        self.until(|state| {
-            let first = state.queues.get(session)?.front()?;
-            if *first != place.number {
-                return None;
-            }
-            RunningTurn::claim_in(state, self, session).ok()
-        })
-        .await
+        let running = if let Ok(running) = RunningTurn::claim(self, session) {
+            running
+        } else {
+            let place = Place::new(self, session);
+            user.queued(session);
+            let claimed = self.until(|state| {
+                let first = state.queues.get(session)?.front()?;
+                if *first != place.number {
+                    return None;
+                }
+                RunningTurn::claim_in(state, self, session).ok()
+            });
+            claimed.await?
+        };
+        user.session(session);
+        Ok(running)
     }
 
     /// Bring `prompt` into the turn that runs in `session`. `None` if there is none any more: it

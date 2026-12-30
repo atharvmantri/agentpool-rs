@@ -22,6 +22,7 @@
 //! or, as `claude` in v2, takes any prompt into a running turn and does not tell so (the others have the
 //! extension for it): of a turn that hangs, `wrap up` is the end. `too late` and `barely late` come after it,
 //! and the end is told before or after they are taken,
+//! or `queues`, as it takes no prompt into a running turn,
 //! or hands in an answer whenever there is a tool for it, `says-yes` or, at first, `says-no`.
 
 mod tool;
@@ -252,6 +253,9 @@ fn main() {
                 if is("claude") {
                     about["info"]["name"] = json!("@agentclientprotocol/claude-agent-acp");
                     about.as_object_mut().unwrap().remove("_meta");
+                }
+                if is("queues") {
+                    about["_meta"]["steering"]["supported"] = json!(false);
                 }
                 if is("acp") {
                     let can = about["capabilities"].as_object_mut();

@@ -57,7 +57,11 @@ fn is(state: SharedState) -> impl Fn(&[SharedSession]) -> bool {
 impl Viewer {
     /// Look at a session of the fake agent.
     fn new(shared: &Shared, session: &str) -> Self {
-        let mut viewer = Self::unread(shared);
+        Self::of(shared, "fake", session)
+    }
+
+    fn of(shared: &Shared, agent: &str, session: &str) -> Self {
+        let mut viewer = Self::unread(shared, agent);
         let params = json!({
             "sessionId": session, "cwd": "/", "replayFrom": { "type": "start" },
         });
@@ -66,10 +70,8 @@ impl Viewer {
         viewer
     }
 
-    fn unread(shared: &Shared) -> Self {
-        let stream = app(shared)
-            .connect_for(Wants::Agent("fake".into()))
-            .unwrap();
+    fn unread(shared: &Shared, agent: &str) -> Self {
+        let stream = app(shared).connect_for(Wants::Agent(agent.into())).unwrap();
         let lines = BufReader::new(stream.try_clone().unwrap()).lines();
         let (tx, messages) = channel();
         std::thread::spawn(move || {
@@ -121,6 +123,14 @@ impl Viewer {
                 self.early.push_back(message);
             }
         }
+    }
+
+    /// Without waiting for the answer. Returns its ID.
+    fn send_prompt(&mut self, session: &str, text: &str) -> u64 {
+        self.requests += 1;
+        let params = json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] });
+        self.send(json!({ "id": self.requests, "method": "session/prompt", "params": params }));
+        self.requests
     }
 
     fn prompt(&mut self, session: &str, text: &str) -> Value {
@@ -358,6 +368,12 @@ fn a_viewer_can_cancel_and_the_caller_is_told() {
     viewer.read_until("go on (prompt 2, small, edit)");
     let (answer, _) = finish_when_free(&mut client, "and now", &more);
     assert_eq!(answer, "and now (prompt 3, small, edit)");
+    // One that can't be read does not block the session.
+    let params = json!({ "sessionId": "session-1", "prompt": [1] });
+    let refused = viewer.ask("session/prompt", params);
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    let (answer, _) = finish_when_free(&mut client, "still there", &more);
+    assert_eq!(answer, "still there (prompt 4, small, edit)");
 }
 
 #[test]
@@ -422,4 +438,77 @@ fn who_stops_reading_holds_up_nobody() {
     }
     let nothing = viewer.messages.recv_timeout(Duration::from_millis(10));
     assert!(matches!(nothing, Ok(_) | Err(RecvTimeoutError::Timeout)));
+}
+
+/// How many prompts wait in the queue.
+fn waiting(overview: &Value) -> usize {
+    let prompts = overview["prompts"].as_array().unwrap();
+    prompts.iter().filter(|it| it["queued"] == true).count()
+}
+
+#[test]
+fn who_cancels_or_closes_takes_back_what_waits() {
+    let shared = Shared::start(&folder());
+    let mut client = shared.client("one");
+    for way in ["session/cancel", "session/close", "lost"] {
+        let task = client.start("hang", json!({ "agent": "queues" }));
+        let overview = client.overview_when(|it| it["prompts"][0]["session"].is_string());
+        let session = overview["prompts"][0]["session"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut one = Viewer::of(&shared, "queues", &session);
+        let mut other = Viewer::of(&shared, "queues", &session);
+        let id = one.send_prompt(&session, "mine");
+        client.overview_when(|overview| waiting(overview) == 1);
+        other.send_prompt(&session, "theirs");
+        client.overview_when(|overview| waiting(overview) == 2);
+        let params = json!({ "sessionId": session });
+        match way {
+            "lost" => drop(one),
+            "session/close" => assert!(one.ask(way, params)["result"].is_object()),
+            _ => one.send(json!({ "method": way, "params": params })),
+        }
+        if way != "lost" {
+            // Without its connection it can't be told.
+            client.overview_when(|overview| waiting(overview) <= 1);
+        }
+        if way != "session/cancel" {
+            // The turn of others goes on.
+            let state = client.request("tasks/get", json!({ "taskId": task }));
+            assert_eq!(state["status"], "working", "{way}");
+            let cancel = json!({ "agent": "queues", "session": session });
+            client.call("cancel_prompt", cancel);
+        }
+        client.wait(&task);
+        let last = if way == "lost" { 3 } else { 2 };
+        let said = other.read_until(&format!("theirs (prompt {last}, small, edit)"));
+        assert_eq!(said.contains("mine"), way == "lost", "{way}: {said}");
+        let _ = id;
+        client.overview_when(|overview| overview["prompts"] == json!([]));
+    }
+}
+
+#[test]
+fn a_prompt_stays_with_the_agent_it_is_for() {
+    let folder = folder();
+    let shared = Shared::start(&folder);
+    let mut client = shared.client("one");
+    client.finish("hello", json!({}));
+    let mut viewer = Viewer::new(&shared, "session-1");
+    let profiles = folder.path().join("agents.json");
+    let mut agents: Value =
+        serde_json::from_str(&std::fs::read_to_string(&profiles).unwrap()).unwrap();
+    let list = agents["agents"].as_array_mut().unwrap();
+    list.retain(|agent| agent["id"] != "fake");
+    let other = list.iter_mut().find(|agent| agent["id"] == "other");
+    other.unwrap()["name"] = json!("Fake");
+    std::fs::write(&profiles, agents.to_string()).unwrap();
+    let refused = viewer.prompt("session-1", "hello");
+    let why = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(why.contains("There is no agent `fake`"), "{refused}");
+    let params = json!({ "sessionId": "session-1", "configId": "model", "value": "large" });
+    let refused = viewer.ask("session/set_config_option", params);
+    let why = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(why.contains("There is no agent `fake`"), "{refused}");
 }

@@ -23,7 +23,7 @@ use convert::{
 };
 use hooked::Hooked;
 use hub::Hubbed;
-pub use hub::{Demand, Hub, Lobby, Start, Wanted};
+pub use hub::{Demand, Hub, Lobby, Start, Wanted, Withdrawn};
 pub use terminal_auth::spawn_terminal_auth;
 use v1_compat::V1Compat;
 
@@ -2049,6 +2049,19 @@ async fn run_connection_with_transport_and_bridge_with_options<T: ConnectTo<Clie
                                     )));
                                 }
                                 if blocks.is_empty() {
+                                    // Whoever waits for its turn must know that there is none.
+                                    emit_for_session(
+                                        &task_ctx.event_tx,
+                                        Some(&sid),
+                                        AgentEvent::PromptRejected {
+                                            error: "There is nothing in this prompt that can be sent."
+                                                .to_string(),
+                                            idempotency_key: idempotency_key
+                                                .unwrap_or_else(generate_idempotency_key),
+                                            fallback_content,
+                                            raw_blocks: Vec::new(),
+                                        },
+                                    );
                                     return Ok(());
                                 }
                                 let Some(active) = active else {
