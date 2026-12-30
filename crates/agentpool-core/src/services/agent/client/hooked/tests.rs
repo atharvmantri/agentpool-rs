@@ -420,6 +420,31 @@ fn messages_can_be_changed_and_keep_their_id() {
 }
 
 #[test]
+fn a_hook_knows_the_tool_call_of_a_command() {
+    smol::block_on(async {
+        let when = format!(r#"{PERMISSION} and (.tool.rawInput | tostring | test("git push"))"#);
+        let hook = json!({ "id": "no", "when": when, "run": "exit 2", "wait": true });
+        let mut wire = Wire::new(json!([hook])).await;
+        wire.update(
+            "a",
+            json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "t",
+                "rawInput": { "command": "git push" },
+            }),
+        );
+        wire.at_client().await;
+        // The command as it is shown can be another one than the agent has written.
+        let subject =
+            json!({ "type": "command", "command": "push", "cwd": "/", "toolCallId": "t" });
+        let options = json!([{ "optionId": "no", "kind": "reject_once" }]);
+        let params = json!({ "sessionId": "a", "subject": subject, "options": options });
+        wire.agent(json!({ "id": 7, "method": "session/request_permission", "params": params }));
+        let refused = json!({ "outcome": { "outcome": "selected", "optionId": "no" } });
+        assert_eq!(wire.at_agent().await, json!({ "id": 7, "result": refused }));
+    });
+}
+
+#[test]
 fn a_hook_that_fails_stops_nothing() {
     smol::block_on(async {
         let hook = |id: &str, run: &str| json!({ "id": id, "when": PERMISSION, "run": run, "wait": true, "timeout": 0.3 });

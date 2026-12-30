@@ -388,8 +388,10 @@ fn is_over(tool: &Value) -> bool {
 fn tool_id(message: &Value) -> Option<&str> {
     let params = &message["params"];
     let of_update = &params["update"]["toolCallId"];
-    let of_question = &params["subject"]["toolCall"]["toolCallId"];
-    let ids = [of_update, of_question, &params["toolCallId"]];
+    let subject = &params["subject"];
+    let of_question = &subject["toolCall"]["toolCallId"];
+    let of_command = &subject["toolCallId"];
+    let ids = [of_update, of_question, of_command, &params["toolCallId"]];
     ids.into_iter().find_map(Value::as_str)
 }
 
