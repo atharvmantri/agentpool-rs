@@ -22,7 +22,7 @@ use convert::{
     handle_session_update, llm_protocol_to_wire, permission_subject, register_announced_subagents,
 };
 use hooked::Hooked;
-pub use hooked::PromptPermissions;
+pub use hooked::{Permit, Permits};
 use hub::Hubbed;
 pub use hub::{Demand, Hub, Lobby, Start, Wanted, Withdrawn};
 pub use terminal_auth::spawn_terminal_auth;

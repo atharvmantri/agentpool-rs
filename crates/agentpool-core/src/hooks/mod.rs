@@ -189,10 +189,10 @@ impl Hook {
             .unwrap_or_else(|| ".".into())
     }
 
-    /// What its filter gives, if the hook fires. If the filter fails, it does not.
-    fn look(&self, value: &Input, input: &Value) -> Option<Value> {
+    /// What its filter gives, if the hook fires. If the filter fails or is off, it does not.
+    fn look(&self, value: &Input, input: &Value) -> Result<Option<Value>, Failed> {
         if self.too_long.load(Ordering::Relaxed) >= TOO_LONG {
-            return None;
+            return Err(Failed);
         }
         let start = Instant::now();
         let output = self.when.first(value, FILTER_LIMIT);
@@ -207,7 +207,7 @@ impl Hook {
                 self.report(input, outcome, true);
             }
         }
-        output.ok().flatten().filter(fires)
+        output.map(|it| it.filter(fires)).map_err(|_| Failed)
     }
 
     /// Keep what came of it: in the logs only what went wrong. Nothing of the message may be in
@@ -235,6 +235,8 @@ impl Hook {
         runs.push_back(run);
     }
 }
+
+struct Failed;
 
 /// Of a command that ended without an error.
 fn answer(output: &str) -> Result<Answer, String> {
@@ -289,23 +291,30 @@ fn answer(output: &str) -> Result<Answer, String> {
 }
 
 /// The first of `hooks` from `start` on that fires for `input`, and what its filter gave. A filter
-/// that fails does not fire.
+/// that fails does not fire; the second value says whether one of those before it has.
 pub async fn first_match(
     hooks: &Arc<[Arc<Hook>]>,
     start: usize,
     input: &Arc<Value>,
-) -> Option<(usize, Value)> {
+) -> (Option<(usize, Value)>, bool) {
     if start >= hooks.len() {
-        return None;
+        return (None, false);
     }
     let (hooks, input) = (Arc::clone(hooks), Arc::clone(input));
     let found = on_big_stack(move || {
         let value = Input::new(&input);
         let rest = hooks.iter().enumerate().skip(start);
-        let mut found = rest.filter_map(|(index, hook)| Some((index, hook.look(&value, &input)?)));
-        found.next()
+        let mut has_failed = false;
+        for (index, hook) in rest {
+            match hook.look(&value, &input) {
+                Ok(Some(matched)) => return (Some((index, matched)), has_failed),
+                Ok(None) => {}
+                Err(Failed) => has_failed = true,
+            }
+        }
+        (None, has_failed)
     });
-    found.await?
+    found.await.unwrap_or((None, true))
 }
 
 fn fires(output: &Value) -> bool {
@@ -384,6 +393,7 @@ pub struct HookFile {
     path: PathBuf,
     stamp: Option<Stamp>,
     hooks: Arc<[Arc<Hook>]>,
+    is_whole: bool,
 }
 
 impl HookFile {
@@ -393,6 +403,7 @@ impl HookFile {
             path,
             stamp: None,
             hooks: Arc::new([]),
+            is_whole: true,
         }
     }
 
@@ -402,24 +413,37 @@ impl HookFile {
         let stamp = stamp(&self.path);
         if stamp != self.stamp {
             self.stamp = stamp;
+            self.is_whole = true;
             match read(&self.path) {
                 Ok(entries) => {
                     let mut hooks = Vec::new();
-                    for Entry { id, hook, .. } in entries {
+                    for entry in entries {
+                        let Entry {
+                            id, hook, written, ..
+                        } = entry;
                         match hook {
                             Ok(hook) if hook.config.disabled => {}
                             Ok(hook) => hooks.push(Arc::new(hook)),
                             Err(error) => {
                                 tracing::warn!("Hook `{id}` in {}: {error}", self.path.display());
+                                self.is_whole &= written["disabled"] == true;
                             }
                         }
                     }
                     self.hooks = hooks.into();
                 }
-                Err(error) => tracing::warn!("The hooks stay as they are: {error:#}"),
+                Err(error) => {
+                    tracing::warn!("The hooks stay as they are: {error:#}");
+                    self.is_whole = false;
+                }
             }
         }
         &self.hooks
+    }
+
+    /// Whether [`Self::hooks`] had all that the user wants: nothing in the file was wrong.
+    pub fn is_whole(&self) -> bool {
+        self.is_whole
     }
 }
 

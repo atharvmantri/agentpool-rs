@@ -14,7 +14,7 @@ mod registry;
 pub use agent_client_protocol::{Channel, TransportFrame};
 pub use auto_approve::auto_approve_args;
 pub use client::{
-    Demand, Hub, Lobby, PromptPermissions, Start, Wanted, Withdrawn, run_acp_worker,
+    Demand, Hub, Lobby, Permit, Permits, Start, Wanted, Withdrawn, run_acp_worker,
     run_acp_worker_with_workspace_mcp, spawn_terminal_auth,
 };
 pub use config::AcpLaunchConfig;

@@ -457,7 +457,6 @@ impl Agents {
             worktree: None,
             session: Some(demand.session.clone()),
             delivery: None,
-            asks: false,
             options: BTreeMap::new(),
             meta: None,
             tool: None,
@@ -1088,7 +1087,6 @@ impl Task {
             worktree: self.worktree.clone(),
             session: self.session.clone(),
             delivery: self.delivery,
-            asks: self.asks,
             options,
             meta: self.meta.clone(),
             tool: match &self.schema {
@@ -1096,7 +1094,7 @@ impl Task {
                 None => None,
             },
             caller: self.caller.clone(),
-            record: Shared::default(),
+            record: Shared::new(self.asks),
             viewed: None,
         })
     }

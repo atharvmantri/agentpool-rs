@@ -163,6 +163,7 @@ fn main() {
                                 "toolCall": {
                                     "toolCallId": "call",
                                     "title": "Clean up",
+                                    "kind": "execute",
                                     "rawInput": { "command": ["rm", "-rf", "build"] },
                                 },
                                 "options": [

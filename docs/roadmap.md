@@ -127,8 +127,9 @@ What is agreed or waits for something, for `agentpool-mcp`. Next first.
   - `"permissions": "allow" | "ask"` for each agent in `agents.json`, `ask` without it. The core answers a permission request with the agent's own option to allow it once
     (`client/hooked/permissions.rs`), so it works for every agent, for the app too, and needs no flag of theirs. The file is read for each request.
   - **Hooks come first**: what a hook refuses stays refused, so "all but `rm -rf`" is a hook and no third value.
-  - **A choice is not answered**: a request about a change of mode (Claude Code and Codex have plans approved that way), one with several options to allow it once, or none to refuse,
-    or about nothing that ACP knows. The price: Codex asks for more permissions for a turn with two such options, and that still goes to the user.
+  - **Only what is known is allowed**, else the user is asked: a turn runs that a prompt has begun and nobody has cancelled, the session is its own or that of a subagent the agent has told of, the kind
+    of the tool call is known and no change of mode (Claude Code and Codex have plans approved that way), there is one option to allow it once and one to refuse, all hooks had their say, and
+    the file says it of the agent as it was started. The price: Codex asks for more permissions for a turn with two options to allow it once, and that still goes to the user.
   - **For one prompt** only `ask`, in `ask_agent` and in `ask` of `run_script`. `allow` as an argument was dropped: any model could give another agent free rein with it.
   - **To see it afterwards**: `permissions_allowed` in answers, `running_prompts` and scripts; `past_sessions` has the commands.
   - Not done: the switch in the app's dialog, which keeps the field meanwhile. `auto_approve.rs` stays as it is: some of its flags also turn the agent's sandbox off.

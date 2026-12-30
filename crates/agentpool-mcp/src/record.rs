@@ -2,10 +2,9 @@
 //! and sound. The prompt has it from the start, so that nobody has to ask the session, where other prompts run before and after.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use agentpool_core::services::agent::{AgentEvent, CostInfo, FieldPatch, format_tokens};
+use agentpool_core::services::agent::{AgentEvent, CostInfo, FieldPatch, Permit, format_tokens};
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -25,6 +24,15 @@ pub const PERMISSIONS_ALLOWED: &str = "permissions_allowed";
 pub struct Shared(Arc<Mutex<Record>>);
 
 impl Shared {
+    /// Of a prompt that `asks` the user for permissions, whatever they have set for the agent.
+    pub fn new(asks: bool) -> Self {
+        let record = Record {
+            asks,
+            ..Record::default()
+        };
+        Self(Arc::new(Mutex::new(record)))
+    }
+
     pub fn lock(&self) -> MutexGuard<'_, Record> {
         self.0.lock().expect("record of a prompt")
     }
@@ -35,8 +43,10 @@ pub struct Record {
     /// Where its entries begin in the session, once the agent gets it.
     start: Option<usize>,
     pub usage: Usage,
-    /// Permission requests that were allowed as the user has set it, also of subagents.
-    pub allowed: Arc<AtomicUsize>,
+    /// See [`Shared::new`].
+    asks: bool,
+    /// Of each of its turns.
+    permits: Vec<Arc<Permit>>,
     /// From tool calls, with their ID, the newest last.
     held: VecDeque<(String, Arc<[u8]>)>,
     /// How many of a tool call are no longer held.
@@ -53,8 +63,26 @@ fn find_call<'a>(entries: &'a [ThreadEntry], id: &str) -> Option<&'a ToolCallEnt
 }
 
 impl Record {
+    /// For its next turn.
+    pub fn permit(&mut self) -> Arc<Permit> {
+        let permit = Arc::new(Permit::new(self.asks));
+        self.permits.push(Arc::clone(&permit));
+        permit
+    }
+
+    pub fn asks(&self) -> bool {
+        self.asks
+    }
+
+    /// From now on the user is asked.
+    pub fn ask(&mut self) {
+        self.asks = true;
+        self.permits.iter().for_each(|permit| permit.ask());
+    }
+
+    /// How many permission requests were allowed as the user has set it, also of subagents.
     pub fn allowed(&self) -> usize {
-        self.allowed.load(Ordering::Relaxed)
+        self.permits.iter().map(|permit| permit.allowed()).sum()
     }
 
     /// What there is to say while it runs. Nothing if there is nothing yet.

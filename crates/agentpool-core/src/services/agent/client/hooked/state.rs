@@ -2,16 +2,18 @@
 //! comes in chunks, and a response does not name its method.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams};
 use serde_json::{Map, Value, json};
 
 use super::Side;
+use super::permissions::{Permits, Permitted, is_question};
 
 pub(super) struct State {
     agent: Value,
-    /// Whether the hooks want to know all this. Without them, only what can't be told later is kept:
-    /// a hook can be added at any time.
+    /// Whether the hooks want to know all this. Without them, only what can't be told later and the turns
+    /// are kept: a hook can be added at any time.
     is_wanted: bool,
     /// Those not answered yet, by who asked.
     requests: HashMap<(Side, RawJsonRpcId), Value>,
@@ -26,6 +28,10 @@ pub(super) struct State {
     turns: HashMap<String, Turn>,
     /// How many there were in each session.
     turn_counts: HashMap<String, u64>,
+    /// `None` if each prompt is the user's own, and needs none.
+    permits: Option<Permits>,
+    /// Sessions that were cancelled while no turn was known: the prompt may be on its way.
+    cancelled: HashSet<String>,
 }
 
 struct Turn {
@@ -34,6 +40,8 @@ struct Turn {
     begun: bool,
     /// What the agent says, by message.
     texts: Vec<(Value, String)>,
+    /// Only if a prompt has begun it, and until it is cancelled.
+    permitted: Option<Permitted>,
 }
 
 /// What a message is about.
@@ -47,7 +55,7 @@ pub(super) struct About {
 }
 
 impl State {
-    pub(super) fn new(agent: Value) -> Self {
+    pub(super) fn new(agent: Value, permits: Option<Permits>) -> Self {
         Self {
             agent,
             is_wanted: false,
@@ -58,6 +66,8 @@ impl State {
             tools: HashMap::new(),
             turns: HashMap::new(),
             turn_counts: HashMap::new(),
+            permits,
+            cancelled: HashSet::new(),
         }
     }
 
@@ -119,26 +129,27 @@ impl State {
         let is_update = matches!(message, RawJsonRpcMessage::Notification(it)
             if &*it.method == "session/update");
         if is_update && let Some(session) = session {
-            self.learn_parent(session, message);
+            self.learn_parents(session, message);
         }
         let is_past = is_update && session.is_some_and(|session| self.is_replaying(session));
         if let Some(request) = &about.request {
             self.answered(session, request, result(message).is_some());
         }
-        if !is_wanted {
-            return None;
-        }
+        let update = params(message).and_then(|params| params.get("update"));
+        let update = update.filter(|_| is_update).and_then(Value::as_object);
+        let updated = session.zip(update);
         let mut turn_text = Value::Null;
-        if is_update
-            && let Some(session) = session
-            && let Some(Value::Object(update)) = params(message).and_then(|it| it.get("update"))
-        {
-            self.tool_update(session, update, is_past);
-            if !is_past {
-                turn_text = self.turn_update(session, update);
-            }
+        if let Some((session, update)) = updated.filter(|_| !is_past) {
+            turn_text = self.turn_update(session, update);
+        } else if let Some(session) = session.filter(|_| is_question(message)) {
+            let subject = params(message).and_then(|params| params.get("subject"));
+            let call = subject.and_then(|subject| subject["toolCall"].as_object());
+            self.learn_kind(session, call);
         }
-        if is_past {
+        if let Some((session, update)) = updated.filter(|_| is_wanted) {
+            self.tool_update(session, update, is_past);
+        }
+        if is_past || !is_wanted {
             return None;
         }
         let message = serde_json::to_value(message).unwrap_or_default();
@@ -168,32 +179,61 @@ impl State {
         }))
     }
 
-    fn learn_parent(&mut self, session: &str, message: &RawJsonRpcMessage) {
+    /// An agent tells of a subagent by itself, or as what a tool call shows.
+    fn learn_parents(&mut self, session: &str, message: &RawJsonRpcMessage) {
         let Some(update) = params(message).and_then(|params| params.get("update")) else {
             return;
         };
-        if update["sessionUpdate"] == "subagent_update"
-            && let Some(child) = update["sessionId"].as_str()
-            // Neither known already nor one that `session` itself belongs to: that would be a circle.
-            && !self.parents.contains_key(child)
-            && self.root(session) != child
-        {
-            self.parents.insert(child.to_owned(), session.to_owned());
+        let content = match update["sessionUpdate"].as_str() {
+            Some("subagent_update") => std::slice::from_ref(update),
+            Some("tool_call_update") => update["content"].as_array().map_or(&[][..], Vec::as_slice),
+            Some("tool_call_content_chunk") => std::slice::from_ref(&update["content"]),
+            _ => return,
+        };
+        for told in content {
+            if (told["type"] == "session" || told["sessionUpdate"] == "subagent_update")
+                && let Some(child) = told["sessionId"].as_str()
+                // Neither known already nor one that `session` itself belongs to: that would be a circle.
+                && !self.parents.contains_key(child)
+                && self.root(session) != child
+            {
+                self.parents.insert(child.to_owned(), session.to_owned());
+            }
         }
     }
 
-    /// `session`, the one that it works for as a subagent, and so on.
-    pub(super) fn with_parents<'a>(
-        &'a self,
-        session: &'a str,
-    ) -> impl Iterator<Item = &'a str> + use<'a> {
-        let parent = |session: &&str| self.parents.get(*session).map(String::as_str);
-        std::iter::successors(Some(session), parent)
+    fn learn_kind(&mut self, session: &str, call: Option<&Map<String, Value>>) {
+        let root = self.root(session).to_owned();
+        let turn = self.turns.get_mut(&root);
+        if let (Some(permitted), Some(call)) = (turn.and_then(|it| it.permitted.as_mut()), call) {
+            permitted.learn(session, call);
+        }
     }
 
-    /// The session that the subagent of `session` works for in the end, or itself.
-    pub(super) fn root<'a>(&'a self, session: &'a str) -> &'a str {
-        self.with_parents(session).last().unwrap_or(session)
+    /// Of the turn that runs in `session`, or in the one it belongs to.
+    pub(super) fn permitted(&self, session: &str) -> Option<&Permitted> {
+        let turn = self.turns.get(self.root(session))?;
+        turn.permitted.as_ref().filter(|_| turn.begun)
+    }
+
+    /// What `session` does is cancelled, or what the one does that it belongs to.
+    pub(super) fn cancelled(&mut self, session: &str) {
+        let root = self.root(session).to_owned();
+        match self.turns.get_mut(&root) {
+            Some(turn) => turn.permitted = None,
+            None => drop(self.cancelled.insert(root)),
+        }
+    }
+
+    /// The session that the subagent of `session` works for in the end, or itself. One that the client has
+    /// opened is its own, wherever else it is shown.
+    fn root<'a>(&'a self, mut session: &'a str) -> &'a str {
+        while !self.folders.contains_key(session)
+            && let Some(parent) = self.parents.get(session)
+        {
+            session = parent;
+        }
+        session
     }
 
     /// Whether the agent repeats the past of a session, or of the one that its subagent works for.
@@ -213,7 +253,8 @@ impl State {
         let method = &*request.method;
         let session = params.and_then(|params| text(params, "sessionId"));
         let folder = params.and_then(|params| params.get("cwd"));
-        if self.is_wanted || folder.is_some() || is_end(method) {
+        let is_prompt = method == "session/prompt";
+        if self.is_wanted || folder.is_some() || is_end(method) || is_prompt {
             let id = (from, request.id.clone());
             let message = serde_json::to_value(message).unwrap_or_default();
             self.requests.insert(id, message);
@@ -231,8 +272,23 @@ impl State {
                     self.replaying.insert(session);
                 }
             }
-            "session/prompt" if self.is_wanted => drop(self.open_turn(&session)),
+            "session/prompt" => self.prompted(&session),
+            _ if is_end(method) => self.cancelled(&session),
             _ => {}
+        }
+    }
+
+    /// The agent gets a prompt: a new turn, if none runs.
+    fn prompted(&mut self, session: &str) {
+        let permit = match &self.permits {
+            Some(permits) => permits.take(session),
+            None => Some(Arc::default()),
+        };
+        let is_cancelled = self.cancelled.remove(session);
+        let is_new = !self.turns.contains_key(session);
+        let turn = self.open_turn(session);
+        if is_new && !is_cancelled {
+            turn.permitted = permit.map(Permitted::new);
         }
     }
 
@@ -260,7 +316,10 @@ impl State {
             }
             _ if is_ok && is_end(method) => {
                 self.folders.remove(session);
-                self.turns.remove(session);
+                self.cancelled.remove(session);
+                let mut turns = std::mem::take(&mut self.turns);
+                turns.retain(|of, _| self.root(of) != session);
+                self.turns = turns;
                 self.parents.retain(|_, parent| parent != session);
                 self.tools.retain(|(of, _), _| of != session);
             }
@@ -276,6 +335,7 @@ impl State {
                 number: *count,
                 begun: false,
                 texts: Vec::new(),
+                permitted: None,
             }
         })
     }
@@ -296,8 +356,12 @@ impl State {
                     Value::Null => &[],
                     block => std::slice::from_ref(block),
                 };
+                let is_wanted = self.is_wanted;
                 let turn = self.open_turn(session);
                 turn.begun = true;
+                if !is_wanted {
+                    return Value::Null;
+                }
                 let at = turn.texts.iter().rposition(|(it, _)| *it == id);
                 let at = at.unwrap_or_else(|| {
                     turn.texts.push((id, String::new()));
@@ -320,8 +384,15 @@ impl State {
                     let texts = texts.map(|(_, text)| text).filter(|text| !text.is_empty());
                     return texts.collect::<Vec<_>>().join("\n\n").into();
                 }
+                // Old news, or the end of a very short turn.
+                Some("idle") => {
+                    if let Some(turn) = self.turns.get_mut(session) {
+                        turn.permitted = None;
+                    }
+                }
                 _ => {}
             },
+            "tool_call_update" => self.learn_kind(session, Some(update)),
             _ => {}
         }
         Value::Null

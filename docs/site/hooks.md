@@ -94,7 +94,8 @@ With `wait`, the command says what is to happen, with its exit code or with JSON
 - Only requests can be answered. All messages can be held and changed.
 - Another exit code or no answer in time: the message goes on.
 - A permission request that no hook has answered is allowed if the agent has
-  [`"permissions": "allow"`](agents.md#permissions). So "all but this" is a hook that refuses this.
+  [`"permissions": "allow"`](agents.md#permissions). So "all but this" is a hook that refuses this. If one has failed on the request, its
+  filter included, or can't be used, or has changed it, you are asked instead: it could have been the one to refuse.
 
 ## Rules
 

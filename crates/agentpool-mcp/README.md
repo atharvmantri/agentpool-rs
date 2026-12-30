@@ -71,10 +71,13 @@ An agent with `"permissions": "allow"` in [`agents.json`](#agents) gets every pe
 repository clean, but it is no sandbox. Only a sandbox of the agent's own, such as that of Codex, still holds, until the agent
 asks to leave it.
 
-- Without it, or with anything but `allow`, you are asked. A change counts from the next request on, also in a turn that runs.
+- Without it, or with anything but `allow`, you are asked. A change counts from the next request on, also in a turn that runs. If
+  you change how the agent is started, that has to happen first.
 - It holds for the agent's subagents too, and in the [app](https://phil65.github.io/agentpool-rs/agents/).
 - **Questions still go to you**: forms, links, and requests that are a choice rather than a yes or no. These are the ones about a
   change of the agent's mode, such as to approve a plan, those with several ways to allow it once, and those that can't be refused.
+- **So does what is not clear**: a request outside of a turn, such as from something that goes on in the background after it, in a
+  turn that was cancelled, of a subagent that the agent has not told of, or about a tool call whose kind it doesn't say.
 - The request is allowed once. Only if the agent has nothing but an option for always, that is taken.
 - **"All but this" is a [hook](#hooks)**, as they come first. What one refuses stays refused:
 
@@ -87,7 +90,8 @@ asks to leave it.
   }]
   ```
 
-  It is no wall: it only knows the words, and a hook that fails lets the request pass, which is then allowed.
+  It is no wall, as it only knows the words. If a hook fails on a request, takes too long or can't be used because something is wrong
+  with it, you are asked.
 - **For one prompt**, `"permissions": "ask"` has you asked all the same. If it comes into a running turn (`delivery: "steer"`), that
   goes for the rest of the turn. The other way round is refused: only you can allow it, in the file.
 - An answer says how many requests were allowed, and so do `running_prompts` and scripts (`permissions_allowed`).

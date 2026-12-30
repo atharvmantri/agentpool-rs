@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 use super::between::{Side, between};
 use crate::hooks::{Answer, Hook, HookFile, Recent, first_match};
 use crate::services::agent::messages::HookSetup;
-use permissions::Allowing;
-pub use permissions::PromptPermissions;
+pub use permissions::{Permit, Permits};
+use permissions::{Started, Yes};
 use state::State;
 
 type Hooks = Arc<[Arc<Hook>]>;
@@ -115,6 +115,8 @@ struct Item {
     /// What the hooks get; `None` if they don't look at it.
     input: Option<Value>,
     hooks: Hooks,
+    /// If it asks for a permission that may be given without the user.
+    yes: Option<Yes>,
     /// It has already gone on: the hooks see it, but can't hold or change it.
     gone: bool,
     /// The turn it belongs to, which a hook can cancel.
@@ -160,7 +162,10 @@ enum Step {
         index: usize,
         input: Value,
         changed: Option<RawJsonRpcMessage>,
+        yes: Option<Yes>,
     },
+    /// The permission is given, as the user has set it.
+    Allow(Yes),
     /// The message goes on, changed or as it was.
     Pass(Option<RawJsonRpcMessage>),
     /// The answer to the request, which does not go on.
@@ -182,7 +187,7 @@ type AsideKey = (String, Option<String>);
 
 /// Something that took time.
 enum Done {
-    Step(Lane, Step),
+    Step(Lane, Box<Step>),
     Aside(AsideKey, Option<String>, Option<u64>, bool),
     /// It was ended, and what it was for is settled.
     Ended,
@@ -192,7 +197,8 @@ struct Relay {
     hooks: HookFile,
     recent: Option<Recent>,
     state: State,
-    allowing: Allowing,
+    /// `None` for an agent without a profile.
+    started: Option<Arc<Started>>,
     lanes: HashMap<Lane, Busy>,
     /// What waits behind the command that runs.
     asides: HashMap<AsideKey, VecDeque<Aside>>,
@@ -206,12 +212,14 @@ struct Relay {
 impl Relay {
     fn new(setup: HookSetup) -> Self {
         let agent = json!({ "id": setup.agent_id, "name": setup.agent_name });
-        let allowing = Allowing::new(setup.agents, setup.agent_id, setup.permissions);
+        let agents = setup.agents;
+        let started = setup.agent_id.zip(setup.source);
+        let started = started.map(|(id, source)| Started { agents, id, source });
         Self {
             hooks: HookFile::new(setup.file),
             recent: setup.recent,
-            state: State::new(agent),
-            allowing,
+            state: State::new(agent, setup.permits),
+            started: started.map(Arc::new),
             lanes: HashMap::new(),
             asides: HashMap::new(),
             count: 0,
@@ -238,10 +246,13 @@ impl Relay {
         }
         let session = about.session.as_deref();
         let turn = session.and_then(|session| self.state.turn_of(session, &message));
+        let is_agents = from == Side::Agent && self.hooks.is_whole();
+        let yes = is_agents.then(|| Yes::to(&message, &self.state, self.started.as_ref()));
         let mut item = Item {
             from,
             message,
             input: input.filter(|_| !hooks.is_empty()),
+            yes: yes.flatten(),
             hooks,
             gone: false,
             turn,
@@ -280,9 +291,10 @@ impl Relay {
         }
     }
 
-    /// Have the hooks look at `item`, or let it pass if they need not, and then the next ones.
+    /// Have the hooks look at `item` and see what is allowed, or let it pass if there is neither, and then the
+    /// next ones.
     fn start(&mut self, lane: Lane, mut item: Item, mut waiting: VecDeque<Item>) {
-        while item.input.is_none() {
+        while item.input.is_none() && item.yes.is_none() {
             self.pass(item);
             match waiting.pop_front() {
                 Some(next) => item = next,
@@ -290,9 +302,10 @@ impl Relay {
             }
         }
         let session = item.session();
-        let input = item.input.take().expect("looked at above");
+        let input = item.input.take().unwrap_or_default();
+        let yes = item.yes.take();
         let held = Arc::new(AtomicBool::new(false));
-        let abort = self.look(&lane, &item, Look::new(input), &held);
+        let abort = self.look(&lane, &item, Look::new(input, yes), &held);
         let busy = Busy {
             item,
             session,
@@ -312,7 +325,8 @@ impl Relay {
     ) -> AbortHandle {
         let (hooks, held, lane) = (Arc::clone(&item.hooks), Arc::clone(held), lane.clone());
         let (looking, abort) = abortable(look.run(hooks, held, item.gone));
-        let done = looking.map(|step| step.map_or(Done::Ended, |step| Done::Step(lane, step)));
+        let done =
+            looking.map(|step| step.map_or(Done::Ended, |step| Done::Step(lane, Box::new(step))));
         self.work.push(done.boxed());
         abort
     }
@@ -333,7 +347,7 @@ impl Relay {
                     None => drop(self.asides.remove(&key)),
                 }
             }
-            Done::Step(lane, step) => self.step(lane, step),
+            Done::Step(lane, step) => self.step(lane, *step),
         }
     }
 
@@ -346,6 +360,7 @@ impl Relay {
                 index,
                 input,
                 changed,
+                yes,
             } => {
                 let aside = Aside {
                     hook: Arc::clone(&busy.item.hooks[index]),
@@ -365,6 +380,7 @@ impl Relay {
                     start: index + 1,
                     input: without_match(input),
                     changed,
+                    yes,
                 };
                 busy.abort = self.look(&lane, &busy.item, next, &busy.held);
                 self.lanes.insert(lane, busy);
@@ -376,6 +392,15 @@ impl Relay {
                 }
                 self.pass(busy.item);
             }
+            Step::Allow(yes) => match yes.give() {
+                Some(result) => {
+                    // The client learns of the tool call what the question would have told.
+                    let known = call_of(&busy.item.message);
+                    self.outbox.extend(known.map(|it| frame(Side::Client, it)));
+                    self.answer(&busy.item, Ok(result));
+                }
+                None => self.pass(busy.item),
+            },
             Step::Answer(result) => self.answer(&busy.item, result),
             Step::Cancel => {
                 let session = busy.session.as_deref();
@@ -415,15 +440,6 @@ impl Relay {
         if item.gone {
             return;
         }
-        if item.from == Side::Agent
-            && let Some(answer) = self.allowing.answer(&self.state, &item.message)
-        {
-            // The client learns of the tool call what the question would have told.
-            let known = call_of(&item.message);
-            self.outbox.extend(known.map(|it| frame(Side::Client, it)));
-            return self.answer(&item, Ok(answer));
-        }
-        self.allowing.passed(&self.state, &item.message);
         self.state.passed(item.from, &item.message);
         self.outbox.push(frame(item.from.other(), item.message));
     }
@@ -477,7 +493,7 @@ impl Relay {
 
     /// The turn of a session is cancelled: end the hooks that hold it, and settle what they held.
     fn end_holds(&mut self, session: &str) {
-        self.allowing.cancelled(session);
+        self.state.cancelled(session);
         for from in [Side::Client, Side::Agent] {
             let lane = Lane::Session(from, session.to_owned());
             let Some(mut busy) = self.lanes.remove(&lane) else {
@@ -566,14 +582,17 @@ struct Look {
     start: usize,
     input: Value,
     changed: Option<RawJsonRpcMessage>,
+    /// Gone once a hook has failed: it could have been the one to refuse.
+    yes: Option<Yes>,
 }
 
 impl Look {
-    fn new(input: Value) -> Self {
+    fn new(input: Value, yes: Option<Yes>) -> Self {
         Self {
             start: 0,
             input,
             changed: None,
+            yes,
         }
     }
 
@@ -584,9 +603,15 @@ impl Look {
             mut start,
             input,
             mut changed,
+            mut yes,
         } = self;
         let mut input = Arc::new(input);
-        while let Some((index, matched)) = first_match(&hooks, start, &input).await {
+        loop {
+            let (found, has_failed) = first_match(&hooks, start, &input).await;
+            yes = yes.filter(|_| !has_failed);
+            let Some((index, matched)) = found else {
+                break;
+            };
             start = index + 1;
             let hook = &hooks[index];
             let mut with_match = Arc::unwrap_or_clone(input);
@@ -599,6 +624,7 @@ impl Look {
                     Err(_) => ("did not change the message: its `set` failed", true),
                 };
                 hook.report(&with_match, outcome, went_wrong);
+                yes = yes.filter(|_| !went_wrong);
             }
             if hook.config.run.is_some() {
                 if gone || !hook.config.wait {
@@ -606,17 +632,26 @@ impl Look {
                         index,
                         input: with_match,
                         changed,
+                        yes,
                     };
                 }
                 held.store(true, Ordering::Relaxed);
                 let answer = hook.run(&with_match).await;
                 held.store(false, Ordering::Relaxed);
+                let lets_go_on = matches!(answer, Ok(Answer::GoOn | Answer::Allow));
+                yes = yes.filter(|_| lets_go_on);
                 let end = follow(hook, answer, &mut with_match, &mut changed);
                 if let Some(end) = end {
                     return end;
                 }
             }
             input = Arc::new(without_match(with_match));
+        }
+        // One that was changed is not the one that was looked at.
+        if let Some(yes) = yes.filter(|_| changed.is_none())
+            && yes.is_allowed().await
+        {
+            return Step::Allow(yes);
         }
         Step::Pass(changed)
     }

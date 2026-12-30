@@ -10,8 +10,8 @@ use agentpool_core::secrets;
 use agentpool_core::services::agent::{
     AgentEvent, AgentLaunchTarget, AgentProfile, AgentRequest, AgentSource, ConfigCategoryUi,
     ConfigOptionKindUi, ConfigOptionUi, ConfigOptionValueUi, ConnectionStatus, FieldPatch,
-    HookSetup, Hub, McpServerConfig, PromptCapabilitiesInfo, PromptPermissions, QuotaPoolUi,
-    SessionActivity, SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
+    HookSetup, Hub, McpServerConfig, Permits, PromptCapabilitiesInfo, QuotaPoolUi, SessionActivity,
+    SessionSetupOptions, Start, Steered, ToolCallBlock, run_acp_worker,
 };
 use agentpool_core::thread::{AcpThread, ThreadEntry, ToolCallEntry};
 use agentpool_core::workspace::HeadlessConnection;
@@ -117,8 +117,6 @@ pub struct Prompt {
     pub session: Option<String>,
     /// Without it, a session that works already is an error.
     pub delivery: Option<Delivery>,
-    /// Have the user asked for permissions, whatever they have set for the agent.
-    pub asks: bool,
     /// Session options to set first, by ID or category (`model`, `mode`, `thought_level`).
     pub options: BTreeMap<String, Value>,
     /// `_meta` of the request that opens the session.
@@ -323,7 +321,7 @@ struct State {
     known: Sessions,
     /// Who looks at them.
     hub: Hub,
-    permissions: PromptPermissions,
+    permits: Permits,
     /// Sessions that were opened again and may not have their options yet.
     unset: HashSet<String>,
     /// Sessions asked for, by request.
@@ -510,11 +508,12 @@ impl Agent {
         profile: AgentProfile,
         cwd: &Path,
         known: Sessions,
-        hooks: HookSetup,
+        mut hooks: HookSetup,
         hub: Hub,
         events: Arc<Events>,
     ) -> Result<Self> {
-        let permissions = hooks.permissions.clone();
+        let permits = Permits::default();
+        hooks.permits = Some(permits.clone());
         let request = AgentRequest::Connect {
             target: profile.to_launch_target()?,
             cwd: cwd.to_path_buf(),
@@ -545,7 +544,7 @@ impl Agent {
             last_used: Instant::now(),
             known,
             hub,
-            permissions,
+            permits,
             unset: HashSet::new(),
             created: HashMap::new(),
             requests: 0,
@@ -880,7 +879,6 @@ impl Agent {
             worktree: None,
             session: Some(session.to_owned()),
             delivery: None,
-            asks: false,
             options: BTreeMap::from([option]),
             meta: None,
             tool: None,
@@ -951,12 +949,13 @@ impl Agent {
             }
             // If the turn has ended when it arrives, the agent can begin a new one with it. That is ours too.
             turn.may_go_on = true;
+            // Before the agent has it. Also if it does not take it: that does no harm.
+            if prompt.record.lock().asks() {
+                turn.record.lock().ask();
+            }
             let turn = turn.number;
             let id = state.next_request();
             let (text, files) = (prompt.text.clone(), prompt.files.clone());
-            if prompt.asks {
-                state.permissions.ask(session);
-            }
             state.steers.insert(id, Steer::new(session));
             state.conn.steer(session, id, text, files, prompt.blocks());
             Some(Ok(Some((Waiting { agent: self, id }, turn))))
@@ -1212,7 +1211,9 @@ impl Agent {
             let before = state.thread(session).map_or(0, |t| t.entries().len());
             let number = state.next_request();
             if let (Some(turn), Some(thread)) = (state.turns.get(session), state.thread(session)) {
-                turn.record.lock().begin(thread);
+                let mut record = turn.record.lock();
+                record.begin(thread);
+                state.permits.give(session, record.permit());
             }
             // Without what is left of the one before.
             if let Some(turn) = state.turns.get_mut(session) {
@@ -1669,6 +1670,7 @@ impl RunningTurn {
         for question in &turn.questions {
             state.respond(question.id(), question.cancelled());
         }
+        state.permits.take(&self.session);
         state.keep_values(&self.session);
         if turn.sent && turn.end.is_none() {
             if !turn.begun {
@@ -1899,8 +1901,6 @@ impl State {
             title: start_of(&prompt.text),
         };
         self.hub.started(session, start);
-        let allowed = prompt.record.lock().allowed.clone();
-        self.permissions.begin(session, prompt.asks, allowed);
         for (name, value) in [("client", client), ("script", script)] {
             if let Some(value) = value {
                 about.insert(name.into(), json!(value));

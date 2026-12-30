@@ -35,7 +35,7 @@ What an agent asks permission for is yours to allow. If you trust one, write `"p
 
 It then gets every permission without a question, here and in `agentpool-mcp`, **and does all that your account may, outside of
 its folder too**. Questions, links and the approval of a plan still come to you, and what a [hook](hooks.md) refuses stays
-refused. It counts from the next request on. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions)
+refused; if one fails, you are asked. It counts from the next request on. [More](https://github.com/phil65/agentpool-rs/tree/main/crates/agentpool-mcp#permissions)
 
 **Auto-approve** of a registry agent goes further: it starts the agent with a flag of its own, which can also turn its sandbox off.
 What the app's [Local tools](tools.md#this-machine-for-remote-agents) ask is a setting of theirs.

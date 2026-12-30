@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use smol::future::or;
 
 use super::*;
+use crate::services::agent::AgentSource;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -18,6 +19,11 @@ struct Wire {
     connection: smol::Task<()>,
 }
 
+fn started_with(command: &str) -> AgentSource {
+    let source = json!({ "type": "custom", "command": command });
+    serde_json::from_value(source).unwrap()
+}
+
 fn setup(folder: &Path) -> HookSetup {
     HookSetup {
         file: folder.join("hooks.json"),
@@ -25,7 +31,8 @@ fn setup(folder: &Path) -> HookSetup {
         agent_name: Some("Codex".into()),
         recent: None,
         agents: folder.join("agents.json"),
-        permissions: PromptPermissions::default(),
+        source: Some(started_with("x")),
+        permits: None,
     }
 }
 
@@ -36,11 +43,15 @@ impl Wire {
     }
 
     async fn with(hooks: Value, recent: Option<Recent>) -> Self {
+        Self::set_up(hooks, |setup| setup.recent = recent).await
+    }
+
+    async fn set_up(hooks: Value, change: impl FnOnce(&mut HookSetup)) -> Self {
         let folder = tempfile::tempdir().unwrap();
         let (client, outside) = Channel::duplex();
         let (agent, inside) = Channel::duplex();
         let mut setup = setup(folder.path());
-        setup.recent = recent;
+        change(&mut setup);
         let relay = Relay::new(setup);
         let mut wire = Self {
             client,
@@ -854,99 +865,305 @@ fn cost_of_a_chunk() {
     }
 }
 
-fn allow(wire: &Wire, permissions: &str) {
-    let source = json!({ "type": "custom", "command": "x" });
-    let agents = json!([
-        { "id": "codex", "name": "Codex", "source": source, "permissions": permissions },
-    ]);
-    let file = json!({ "agents": agents }).to_string();
-    std::fs::write(wire.path("agents.json"), file).unwrap();
+/// Those that write the file and have a turn run, and ask in it.
+impl Wire {
+    /// Without hooks and with a turn in `a`.
+    async fn allowing() -> Self {
+        let mut wire = Self::new(json!([])).await;
+        wire.write_agents(json!([agent(json!({}))]));
+        wire.run("a").await;
+        wire
+    }
+
+    fn write_agents(&self, agents: Value) {
+        let file = json!({ "agents": agents }).to_string();
+        std::fs::write(self.path("agents.json"), file).unwrap();
+    }
+
+    async fn run(&mut self, session: &str) {
+        self.prompt(3, session, "go");
+        assert_eq!(self.at_agent().await["method"], "session/prompt");
+        self.agent(json!({ "id": 3, "result": { "messageId": "p" } }));
+        self.state(session, "running");
+        self.at_client().await;
+        self.at_client().await;
+    }
+
+    async fn update_seen(&mut self, session: &str, kind: &str, more: Value) {
+        let mut update = json!({ "sessionUpdate": kind });
+        for (key, value) in more.as_object().unwrap() {
+            update[key] = value.clone();
+        }
+        self.update(session, update);
+        self.at_client().await;
+    }
+
+    fn ask_about(&self, session: &str, subject: Value) {
+        let params = json!({ "sessionId": session, "subject": subject, "options": [
+            { "optionId": "always", "kind": "allow_always" },
+            { "optionId": "yes", "kind": "allow_once" },
+            { "optionId": "no", "kind": "reject_once" },
+        ] });
+        self.agent(json!({ "id": 7, "method": "session/request_permission", "params": params }));
+    }
+
+    /// Ask to run something, and say who gets that: `None` is the user.
+    async fn asked(&mut self, session: &str) -> Option<String> {
+        self.ask_about(session, execute("t"));
+        self.decided().await
+    }
+
+    /// What the agent hears, or `None` if the user is asked.
+    async fn decided(&mut self) -> Option<String> {
+        // It learns of the call that was allowed before the agent hears of it.
+        let (agent, client) = (next(&mut self.agent), next(&mut self.client));
+        let mut message = or(agent, client).await.unwrap();
+        if message["method"] == "session/update" {
+            message = self.at_agent().await;
+        }
+        assert_eq!(message["id"], 7);
+        if message["method"].is_string() {
+            return None;
+        }
+        // If that was seen first, the update is still there.
+        let _ = self.client.rx.next().now_or_never();
+        let option = message["result"]["outcome"]["optionId"].as_str();
+        Some(option.expect("an option").to_owned())
+    }
 }
 
-fn chosen(option: &str) -> Value {
-    json!({ "outcome": { "outcome": "selected", "optionId": option } })
+fn agent(more: Value) -> Value {
+    let mut agent = json!({
+        "id": "codex", "name": "Codex", "source": started_with("x"), "permissions": "allow",
+    });
+    for (key, value) in more.as_object().unwrap() {
+        agent[key] = value.clone();
+    }
+    agent
+}
+
+fn execute(call: &str) -> Value {
+    json!({ "type": "tool_call", "toolCall": { "toolCallId": call, "kind": "execute" } })
 }
 
 #[test]
-fn a_permission_is_allowed_if_the_file_says_so() {
+fn a_permission_is_allowed_if_the_file_says_so_of_this_agent() {
     smol::block_on(async {
-        // Without hooks, as mostly
-        let mut wire = Wire::new(json!([])).await;
-        wire.ask(json!(7), "a");
-        assert_eq!(wire.at_client().await["id"], 7);
-        for unknown in ["ask", "yes"] {
-            allow(&wire, unknown);
-            wire.ask(json!(8), "a");
-            assert_eq!(wire.at_client().await["id"], 8);
-        }
-        allow(&wire, "allow");
-        wire.ask(json!(9), "a");
-        assert_eq!(
-            wire.at_agent().await,
-            json!({ "id": 9, "result": chosen("yes") })
-        );
-        // The client only learns of the call.
-        let update = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t" });
+        let mut wire = Wire::allowing().await;
+        wire.ask_about("a", execute("t"));
+        let yes = json!({ "outcome": { "outcome": "selected", "optionId": "yes" } });
+        assert_eq!(wire.at_agent().await, json!({ "id": 7, "result": yes }));
+        let update = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "t", "kind": "execute",
+        });
         assert_eq!(wire.at_client().await["params"]["update"], update);
 
-        // To let it change its mode is a choice, also if the question does not repeat that it is one.
-        wire.update(
-            "a",
-            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "kind": "switch_mode" }),
-        );
-        wire.at_client().await;
-        wire.ask(json!(10), "a");
-        assert_eq!(wire.at_client().await["id"], 10);
-        wire.ask(json!(11), "b");
-        assert_eq!(wire.at_agent().await["id"], 11);
+        let allowed = agent(json!({}));
+        for unclear in [
+            json!([agent(json!({ "permissions": "ask" }))]),
+            json!([agent(json!({ "permissions": "yes" }))]),
+            json!([agent(json!({ "id": "other" }))]),
+            json!([agent(json!({ "disabled": true }))]),
+            json!([agent(json!({ "source": started_with("y") }))]),
+            // The first one is started.
+            json!([agent(json!({ "permissions": "ask" })), allowed]),
+            json!([]),
+        ] {
+            wire.write_agents(unclear.clone());
+            assert_eq!(wire.asked("a").await, None, "{unclear}");
+        }
         std::fs::remove_file(wire.path("agents.json")).unwrap();
+        assert_eq!(wire.asked("a").await, None);
+        // It counts at once.
+        wire.write_agents(json!([allowed]));
+        assert_eq!(wire.asked("a").await.as_deref(), Some("yes"));
+    });
+}
+
+#[test]
+fn nothing_is_allowed_without_a_turn() {
+    smol::block_on(async {
+        let mut wire = Wire::allowing().await;
+        // Not begun by a prompt
+        wire.state("b", "running");
         wire.at_client().await;
-        wire.ask(json!(12), "b");
-        assert_eq!(wire.at_client().await["id"], 12);
+        assert_eq!(wire.asked("b").await, None);
+        wire.state("a", "idle");
+        wire.at_client().await;
+        assert_eq!(wire.asked("a").await, None);
+        wire.state("a", "running");
+        wire.at_client().await;
+        assert_eq!(wire.asked("a").await, None);
+        wire.state("a", "idle");
+        wire.at_client().await;
+        wire.run("a").await;
+        assert_eq!(wire.asked("a").await.as_deref(), Some("yes"));
+
+        let params = json!({ "sessionId": "c", "cwd": "/", "replayFrom": { "type": "start" } });
+        wire.client(json!({ "id": 4, "method": "session/resume", "params": params }));
+        wire.at_agent().await;
+        assert_eq!(wire.asked("c").await, None);
+        wire.client(json!({ "id": 5, "method": "session/close", "params": { "sessionId": "a" } }));
+        wire.at_agent().await;
+        assert_eq!(wire.asked("a").await, None);
+    });
+}
+
+#[test]
+fn a_cancelled_turn_is_asked_for_also_if_the_prompt_comes_later() {
+    smol::block_on(async {
+        let mut wire = Wire::allowing().await;
+        wire.update_seen("a", "subagent_update", json!({ "sessionId": "child" }))
+            .await;
+        assert_eq!(wire.asked("child").await.as_deref(), Some("yes"));
+        wire.cancel("a");
+        wire.at_agent().await;
+        for session in ["a", "child"] {
+            assert_eq!(wire.asked(session).await, None, "{session}");
+        }
+        // Another prompt before it has ended does not change that.
+        wire.run("a").await;
+        assert_eq!(wire.asked("a").await, None);
+        wire.state("a", "idle");
+        wire.at_client().await;
+        wire.run("a").await;
+        assert_eq!(wire.asked("a").await.as_deref(), Some("yes"));
+
+        wire.cancel("b");
+        wire.at_agent().await;
+        wire.run("b").await;
+        assert_eq!(wire.asked("b").await, None);
+        wire.state("b", "idle");
+        wire.at_client().await;
+        wire.run("b").await;
+        assert_eq!(wire.asked("b").await.as_deref(), Some("yes"));
+    });
+}
+
+#[test]
+fn a_prompt_needs_its_permit_and_so_do_all_its_subagents() {
+    smol::block_on(async {
+        let permits = Permits::default();
+        let of_agent = permits.clone();
+        let mut wire = Wire::set_up(json!([]), |setup| setup.permits = Some(of_agent)).await;
+        wire.write_agents(json!([agent(json!({}))]));
+        wire.run("a").await;
+        assert_eq!(wire.asked("a").await, None);
+        wire.state("a", "idle");
+        wire.at_client().await;
+
+        let permit = Arc::new(Permit::default());
+        permits.give("a", Arc::clone(&permit));
+        wire.run("a").await;
+        assert!(permits.take("a").is_none());
+        // Nobody knows whose it is.
+        assert_eq!(wire.asked("one").await, None);
+        let session = |id: &str| json!({ "type": "session", "sessionId": id });
+        let update = json!({ "toolCallId": "s", "content": [session("one")] });
+        wire.update_seen("a", "tool_call_update", update).await;
+        let chunk = json!({ "toolCallId": "s", "content": session("two") });
+        wire.update_seen("one", "tool_call_content_chunk", chunk)
+            .await;
+        for session in ["a", "one", "two"] {
+            assert_eq!(wire.asked(session).await.as_deref(), Some("yes"));
+        }
+        assert_eq!(permit.allowed(), 3);
+        // One of the client's own is no subagent, wherever it is shown.
+        let update = json!({ "toolCallId": "s", "content": [session("b")] });
+        wire.update_seen("a", "tool_call_update", update).await;
+        assert_eq!(wire.asked("b").await, None);
+        permit.ask();
+        for session in ["a", "one", "two"] {
+            assert_eq!(wire.asked(session).await, None, "{session}");
+        }
+        assert_eq!(permit.allowed(), 3);
+    });
+}
+
+#[test]
+fn what_a_call_is_has_to_be_known() {
+    smol::block_on(async {
+        let mut wire = Wire::allowing().await;
+        let about = |call: &str| json!({ "type": "tool_call", "toolCall": { "toolCallId": call } });
+        let command = json!({ "type": "command", "command": "x", "cwd": "/", "toolCallId": "t" });
+        let plan = json!({
+            "type": "tool_call", "toolCall": { "toolCallId": "plan", "kind": "switch_mode" },
+        });
+        // What was asked before is known, although it was refused.
+        for subject in [about("t"), command.clone(), plan, about("plan")] {
+            wire.ask_about("a", subject.clone());
+            assert_eq!(wire.decided().await, None, "{subject}");
+        }
+        for (kind, expected) in [
+            (json!("switch_mode"), None),
+            (json!("_new"), None),
+            (json!("edit"), Some("yes")),
+            (Value::Null, None),
+        ] {
+            let update = json!({ "toolCallId": "t", "kind": kind });
+            wire.update_seen("a", "tool_call_update", update).await;
+            wire.ask_about("a", about("t"));
+            assert_eq!(wire.decided().await.as_deref(), expected, "{kind}");
+        }
+        let update = json!({ "toolCallId": "t", "kind": "execute" });
+        wire.update_seen("a", "tool_call_update", update).await;
+        wire.ask_about("a", command);
+        assert_eq!(wire.at_agent().await["id"], 7);
     });
 }
 
 #[test]
 fn hooks_come_before_what_is_allowed() {
     smol::block_on(async {
-        let hook = |id: &str, session: &str, run: &str| {
-            let when = format!(r#"{PERMISSION} and .session.id == "{session}""#);
-            json!({ "id": id, "when": when, "run": run, "wait": true })
-        };
         let other =
             r#"echo '{"result": {"outcome": {"outcome": "selected", "optionId": "always"}}}'"#;
-        let hooks = json!([hook("no", "a", "exit 2"), hook("other", "b", other)]);
-        let mut wire = Wire::new(hooks).await;
-        allow(&wire, "allow");
-        for (session, expected) in [("a", "no"), ("b", "always")] {
-            wire.ask(json!(7), session);
-            let answer = json!({ "id": 7, "result": chosen(expected) });
-            assert_eq!(wire.at_agent().await, answer);
+        let run = |run: &str| json!({ "id": "h", "when": PERMISSION, "run": run, "wait": true });
+        let mut late = run("sleep 60");
+        late["timeout"] = json!(0.2);
+        let wrong_filter =
+            json!({ "id": "h", "when": ".message.x.y | test(\"a\")", "run": "exit 2" });
+        let changes =
+            json!({ "id": "h", "when": PERMISSION, "set": ".message | .params.title = \"x\"" });
+        let off = json!({ "id": "h", "when": "lenght", "run": "x", "disabled": true });
+        let mut wire = Wire::allowing().await;
+        for (hook, expected) in [
+            (run("exit 2"), Some("no")),
+            (run(other), Some("always")),
+            (run("exit 0"), Some("yes")),
+            (off, Some("yes")),
+            // What has failed could have been a no.
+            (run("exit 1"), None),
+            (run("no-such-command"), None),
+            (run("echo '{\"decision\": \"perhaps\"}'"), None),
+            (late, None),
+            (wrong_filter, None),
+            (changes, None),
+            (
+                json!({ "id": "h", "when": "lenght", "run": "exit 2" }),
+                None,
+            ),
+        ] {
+            wire.write(&json!([hook]).to_string());
+            assert_eq!(wire.asked("a").await.as_deref(), expected, "{hook}");
         }
+        wire.write("[{");
+        assert_eq!(wire.asked("a").await, None);
     });
 }
 
 #[test]
-fn nothing_is_allowed_for_a_cancelled_turn() {
+fn what_a_hook_holds_belongs_to_the_turn_it_came_in() {
     smol::block_on(async {
-        let mut wire = Wire::new(json!([])).await;
-        allow(&wire, "allow");
-        wire.update(
-            "a",
-            json!({ "sessionUpdate": "subagent_update", "sessionId": "child" }),
-        );
-        wire.at_client().await;
-        wire.cancel("a");
-        assert_eq!(wire.at_agent().await["method"], "session/cancel");
-        for session in ["a", "child"] {
-            wire.ask(json!(7), session);
-            assert_eq!(wire.at_client().await["id"], 7);
-        }
-        wire.prompt(3, "a", "go on");
-        assert_eq!(wire.at_agent().await["id"], 3);
-        for session in ["a", "child"] {
-            wire.ask(json!(8), session);
-            assert_eq!(wire.at_agent().await["id"], 8);
-        }
+        let wait = "until [ -e go ]; do sleep 0.02; done";
+        let hook = json!({ "id": "h", "when": PERMISSION, "run": wait, "wait": true });
+        let mut wire = Wire::allowing().await;
+        wire.write(&json!([hook]).to_string());
+        wire.ask_about("a", execute("t"));
+        wire.state("a", "idle");
+        wire.prompt(3, "a", "go");
+        wire.at_agent().await;
+        wire.agent(json!({ "id": 3, "result": { "messageId": "p" } }));
+        std::fs::write(wire.path("go"), "").unwrap();
+        assert_eq!(wire.decided().await, None);
     });
 }
