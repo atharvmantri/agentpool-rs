@@ -1,7 +1,7 @@
 # Prompts to an agent that is working
 
-Status: planned (2026-12-30), nothing built. For whoever builds it: read `agentpool-mcp/src/agent.rs` (`ask`,
-`RunningTurn::claim`), `prompts.rs`, and `agentpool-core/src/thread/queue.rs`.
+Status: steps 1, 2 and 4 are built (2026-12-30): `Agent::steer` and `Agent::queue` in `agentpool-mcp/src/agent.rs`, `steer` in
+`agentpool-core/src/services/agent/client/mod.rs`. Open: a try with each real agent, and the release.
 
 An agent that asks another one often learns something while that one works: "leave the good ones alone", "the other
 branch has changed that file". Today `ask_agent` answers `Session … is still busy with another prompt`, so the only way is to
@@ -15,7 +15,8 @@ what we need in one field of `session/prompt`, with a capability `session.prompt
 - `delivery: "steer"`: into the running turn, at its next safe point;
 - `delivery: "queue"`: held until the turn ends, then a turn of its own.
 
-The response means "inserted", `$/cancel_request` takes back what still waits. The schema crate (1.26.1) and the agents don't have it yet;
+v2 as it is lets a client prompt during a turn, but leaves it to the agent whether that steers or waits
+([prompts during active work](https://agentclientprotocol.com/protocol/v2/prompt-lifecycle#prompts-during-active-work)). The response means "inserted", `$/cancel_request` takes back what still waits. The schema crate (1.26.1) and the agents don't have it yet;
 aclientp has the types. What agents do today (asked with `initialize`, and read in their code, 2026-12-30; nothing sent into a running turn yet):
 
 | Agent | Into the running turn |
@@ -51,9 +52,9 @@ ask_agent {agent, session, prompt, cwd, delivery: "steer" | "queue"}
 
 - **core**: one function, `steer(session, blocks) -> Injected | NoTurn | Unsupported`, which picks by what the agent tells, in this order: `session.prompt.delivery.steer` (as soon as the schema has it),
   `_meta.steering.supported`, a plain prompt for Claude in v2 (by its name and version, the only such case; goes when it tells `delivery`). The rest of agentpool only knows the words of ACP.
-- **The app** has steer and queue already, but its steer cancels the turn and prompts again. It uses the same function where the agent can, the cancel stays for the others.
+- **The app** needs nothing: its *Send now* sends a plain prompt during the turn, which steers Codex and Claude in v2.
 - **Hooks** see it as a message from the client as all others.
-- **`run_script`**: `session.steer(text)`, and `delivery` in `ask`.
+- **`run_script`**: `delivery` in `ask`.
 - **`running_prompts`** shows what waits in a queue, and what was steered in: the first words of each, with the time.
 - **A steer that comes too late**: with Claude in v2 it may begin a turn of its own. The call that has just ended is over then, so the steer waits for that turn and gives its answer.
 

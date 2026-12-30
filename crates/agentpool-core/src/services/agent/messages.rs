@@ -1034,7 +1034,8 @@ pub struct SessionCapabilitiesInfo {
     pub prompt: PromptCapabilitiesInfo,
 }
 
-/// How an agent takes a prompt into the turn that runs. ACP has no word for it yet
+/// How an agent takes a prompt into the turn that runs. In ACP v2 a prompt can come during a turn, but
+/// what it means then is up to the agent, which can't tell yet
 /// (<https://github.com/agentclientprotocol/agent-client-protocol/pull/1261>).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Steering {

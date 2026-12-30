@@ -384,11 +384,15 @@ A session has one turn at a time. A prompt for one that works already needs a `d
 - **`queue`** waits until the turn is over, however it ends, and then has a turn and an answer of its own.
   Several wait in order. Cancelling the call takes it back.
 
-If nothing runs, both are ordinary prompts. It doesn't matter who has asked what runs: all clients of a shared server can steer
-it. `delivery` in `agent_info` tells what an agent can have. `queue` always works, as the server holds the prompt. Steering
-has no word in ACP yet ([a draft](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) has
-these two); Codex and Claude Code have ways of their own for it, Antigravity has none. Then `steer` is an error:
-nothing is cancelled for it, and it is not queued instead.
+If nothing runs, both are ordinary prompts. It doesn't matter who has asked what runs: all clients of a shared
+server can steer it. `delivery` in `agent_info` tells what an agent can have.
+
+`queue` always works, as the server holds the prompt. ACP v2 lets a client send a prompt during a turn, too, but
+leaves it to the agent whether that steers or waits, and has no way yet to tell or to ask for it
+([a draft](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) has these two words). So `steer` is there for
+agents that tell of the extension `_session/steering` (Codex, Claude Code in v1), and for Claude Code in v2, where
+a prompt during a turn is known to steer. For others, such as Antigravity, it is an error: nothing is cancelled
+for it, and it is not queued instead.
 
 ## Running prompts
 
