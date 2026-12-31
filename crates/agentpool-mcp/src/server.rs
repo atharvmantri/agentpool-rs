@@ -2030,7 +2030,8 @@ impl ServerHandler for Server {
         let running = Tool::new(
             RUNNING_PROMPTS,
             "The prompts that agents work on right now, with the client they came from, and the \
-             agents that have a process. One with `waits_for_answer` waits for its user, one that is \
+             agents that have a process. One with `waits_for_answer` waits for its user (with \
+             `question` giving its message, options and `since` / `seconds` when asked here), one that is \
              `queued` for others in its session; `steered` is what came into the turn later. `usage` is \
              there if the agent tells it: `context` of `context_size` tokens in the session, `tokens` \
              used by the prompt so far, and the `session_cost` as of its last turn. `permissions_allowed` \
